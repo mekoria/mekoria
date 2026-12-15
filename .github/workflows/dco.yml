@@ -1,0 +1,39 @@
+name: DCO
+
+# pull_request_target runs this workflow and the script from the default
+# branch, so a pull request cannot change the check that judges it. The job
+# checks out the default branch only. It fetches the pull request's commits to
+# read their messages and never checks them out or runs anything from them.
+on:
+  pull_request_target:
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The ref is outside refs/remotes/origin/, so it cannot take the place
+      # of a branch, such as one named pull-request.
+      - name: Fetch the pull request's commits
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            fetch --no-tags origin "+refs/pull/$PR/head:refs/dco/pull-request"
+      # The range starts at the current tip of the branch the pull request
+      # targets, which the checkout fetched with every other branch. Commits
+      # already on that branch are not checked again when the pull request
+      # has merged it in.
+      - name: Check Signed-off-by on every commit
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: sh .github/scripts/check-dco.sh "refs/remotes/origin/$BASE_REF" "$HEAD"
