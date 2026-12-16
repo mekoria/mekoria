@@ -63,3 +63,5 @@ No spec version is published yet. The first is `spec-v0.1`. Drafted so far:
   same characters.
 - The `uri` of a `referenced` pointer has only the characters that RFC 3986
   allows. The schema checks them with a pattern and not with `format`.
+- The golden bag, a whole example export with content, in
+  `examples/golden-bag/`.

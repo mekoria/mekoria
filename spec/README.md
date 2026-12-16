@@ -10,7 +10,7 @@ specified.
 | [`schema/`](schema/) | JSON Schema (draft 2020-12) for each record type and for the two export files |
 | [`context.jsonld`](context.jsonld) | JSON-LD context that maps record fields to W3C PROV |
 | [`vocab.ttl`](vocab.ttl) | The Mekoria classes and their PROV superclasses |
-| [`examples/`](examples/) | One valid record of each type, and the manifest and chain file of an export that holds them |
+| [`examples/`](examples/) | One valid record of each type, the manifest and chain file of an export that holds them, and a whole example export, the golden bag |
 
 The tests in [`../python/tests/`](../python/tests/) whose names start with
 `test_spec_` check the schemas, the context and the vocabulary against the

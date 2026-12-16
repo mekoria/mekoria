@@ -40,7 +40,7 @@ The files that define the format:
 | [`schema/`](schema/) | One JSON Schema (draft 2020-12) per record type, `common.schema.json` for shared definitions, `record.schema.json`, which accepts any record, and `manifest.schema.json` and `chain.schema.json` for the two export files of [section 6](#6-export) |
 | [`context.jsonld`](context.jsonld) | A JSON-LD 1.1 context that maps record fields to PROV terms |
 | [`vocab.ttl`](vocab.ttl) | The Mekoria classes and how they relate to PROV classes |
-| [`examples/`](examples/) | One valid record of each type, and in `export/` the manifest and chain file of an export that holds those records |
+| [`examples/`](examples/) | One valid record of each type, in `export/` the manifest and chain file of an export that holds those records, and in `golden-bag/` a whole export with content |
 
 A record conforms to this specification when it satisfies both its schema and
 every rule in this document. The schemas cannot express every rule: they

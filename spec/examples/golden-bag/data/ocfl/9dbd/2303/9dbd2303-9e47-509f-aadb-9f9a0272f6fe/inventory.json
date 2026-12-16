@@ -1,0 +1,34 @@
+{
+  "id": "urn:uuid:9dbd2303-9e47-509f-aadb-9f9a0272f6fe",
+  "type": "https://ocfl.io/1.1/spec/#inventory",
+  "digestAlgorithm": "sha512",
+  "head": "v2",
+  "manifest": {
+    "3861285038ce1f5b8090b5848b8f8ff4e5bbb98359c4c38b74af3c74f5abea45ce7290793368d62bf210152f17615c4f3d2f6d4f9e425e6140ac6b36c2cbaa45": [
+      "v1/content/見積書_v3.xlsx"
+    ],
+    "d0b1bfcadd5b7061a36c16d39954acfa6dc909d9eff398f8f43b485fe485b3945be519ae4eee0ebce33f4d81d7f00ee08867a3526346f1785246ac95a4639f21": [
+      "v2/content/見積書_v3.xlsx"
+    ]
+  },
+  "versions": {
+    "v1": {
+      "created": "2026-11-02T10:05:00+09:00",
+      "message": "5cdba59f-0432-5bd7-8256-06619ef69470",
+      "state": {
+        "3861285038ce1f5b8090b5848b8f8ff4e5bbb98359c4c38b74af3c74f5abea45ce7290793368d62bf210152f17615c4f3d2f6d4f9e425e6140ac6b36c2cbaa45": [
+          "見積書_v3.xlsx"
+        ]
+      }
+    },
+    "v2": {
+      "created": "2026-11-06T16:45:00+09:00",
+      "message": "062b364d-bbee-5d19-b52b-458c1dd37081",
+      "state": {
+        "d0b1bfcadd5b7061a36c16d39954acfa6dc909d9eff398f8f43b485fe485b3945be519ae4eee0ebce33f4d81d7f00ee08867a3526346f1785246ac95a4639f21": [
+          "見積書_v3.xlsx"
+        ]
+      }
+    }
+  }
+}

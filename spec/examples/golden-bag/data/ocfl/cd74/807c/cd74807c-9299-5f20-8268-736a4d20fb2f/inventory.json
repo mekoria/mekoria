@@ -1,0 +1,14 @@
+{
+  "id": "urn:uuid:cd74807c-9299-5f20-8268-736a4d20fb2f",
+  "type": "https://ocfl.io/1.1/spec/#inventory",
+  "digestAlgorithm": "sha512",
+  "head": "v1",
+  "manifest": {},
+  "versions": {
+    "v1": {
+      "created": "2026-10-20T14:05:00+09:00",
+      "message": "45b84aff-f7bd-5446-82fa-231e725840f9",
+      "state": {}
+    }
+  }
+}

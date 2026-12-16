@@ -1,0 +1,8 @@
+{
+  "extensionName": "0007-n-tuple-omit-prefix-storage-layout",
+  "delimiter": ":",
+  "tupleSize": 4,
+  "numberOfTuples": 2,
+  "zeroPadding": "left",
+  "reverseObjectRoot": false
+}

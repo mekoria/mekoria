@@ -1,0 +1,22 @@
+{
+  "id": "urn:uuid:316e5ced-3d6a-5a20-ae0f-330f1fd1bb2d",
+  "type": "https://ocfl.io/1.1/spec/#inventory",
+  "digestAlgorithm": "sha512",
+  "head": "v1",
+  "manifest": {
+    "94ac81f181c89e42882cab9445810941db0c829cf10620d00e5284c8a68ad543ca116ac5e66305e68cf5ae581544c1ab757d0c4a6bbe57600d3dfa3eece710c5": [
+      "v1/content/message.eml"
+    ]
+  },
+  "versions": {
+    "v1": {
+      "created": "2026-11-05T10:15:00+09:00",
+      "message": "c9c1f4ca-8738-5508-a01b-0919ddb5479f",
+      "state": {
+        "94ac81f181c89e42882cab9445810941db0c829cf10620d00e5284c8a68ad543ca116ac5e66305e68cf5ae581544c1ab757d0c4a6bbe57600d3dfa3eece710c5": [
+          "message.eml"
+        ]
+      }
+    }
+  }
+}

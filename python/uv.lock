@@ -12,6 +12,12 @@ wheels = [
 ]
 
 [[package]]
+name = "bagit"
+version = "1.9.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a1/a0/8866b4c6f894af0eb10e4964157f3241dd4117700fc010e7825471d51a13/bagit-1.9.0.tar.gz", hash = "sha256:9455006c2d1df88be95ec1fccabc5ea623389589ea4c85b3d85bd256f29d7656", size = 23443, upload-time = "2025-06-13T17:44:26.969Z" }
+
+[[package]]
 name = "cachetools"
 version = "8.0.5"
 source = { registry = "https://pypi.org/simple" }
@@ -213,6 +219,7 @@ source = { editable = "." }
 
 [package.dev-dependencies]
 dev = [
+    { name = "bagit" },
     { name = "jsonschema" },
     { name = "pyld" },
     { name = "pytest" },
@@ -226,6 +233,7 @@ dev = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "bagit", specifier = ">=1.9" },
     { name = "jsonschema", specifier = ">=4.18" },
     { name = "pyld", specifier = ">=2" },
     { name = "pytest", specifier = ">=8" },

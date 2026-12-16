@@ -1,0 +1,4 @@
+# The bag's manifests hold a checksum of every file in it, so a checkout must not
+# change a line ending. The bag also holds an exact copy of context.jsonld.
+spec/examples/golden-bag/** -text
+spec/context.jsonld text eol=lf

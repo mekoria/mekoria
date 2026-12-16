@@ -1,0 +1,22 @@
+{
+  "id": "urn:uuid:07973270-62f1-524f-a4ce-cf697aca5263",
+  "type": "https://ocfl.io/1.1/spec/#inventory",
+  "digestAlgorithm": "sha512",
+  "head": "v1",
+  "manifest": {
+    "d0b1bfcadd5b7061a36c16d39954acfa6dc909d9eff398f8f43b485fe485b3945be519ae4eee0ebce33f4d81d7f00ee08867a3526346f1785246ac95a4639f21": [
+      "v1/content/見積書_v3.xlsx"
+    ]
+  },
+  "versions": {
+    "v1": {
+      "created": "2026-11-06T17:05:00+09:00",
+      "message": "83c926d3-784e-5508-92dc-3cbaa90c9955",
+      "state": {
+        "d0b1bfcadd5b7061a36c16d39954acfa6dc909d9eff398f8f43b485fe485b3945be519ae4eee0ebce33f4d81d7f00ee08867a3526346f1785246ac95a4639f21": [
+          "見積書_v3.xlsx"
+        ]
+      }
+    }
+  }
+}

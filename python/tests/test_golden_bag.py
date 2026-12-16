@@ -1,0 +1,396 @@
+"""Checks the golden example bag, spec/examples/golden-bag, as it is on disk."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import uuid
+from pathlib import Path
+
+import bagit
+import pytest
+from golden_bag import GOLDEN_BAG, build
+from spec_support import (
+    RECORD_TYPES,
+    SPEC,
+    body_digest,
+    chain_problems,
+    next_chain_hash,
+    validator,
+)
+from spec_tables import table_references, values
+
+DATA = GOLDEN_BAG / "data"
+OCFL = DATA / "ocfl"
+MANIFEST = json.loads((DATA / "manifest.json").read_text(encoding="utf-8"))
+
+
+def lines(name: str) -> list[dict]:
+    """Return the JSON objects of a JSON Lines file, read as section 6.1 says."""
+    text = (DATA / name).read_bytes().decode("utf-8")
+    assert text == "" or text.endswith("\n")
+    found = text.split("\n")[:-1]
+    assert all(line.startswith("{") and line.endswith("}") for line in found)
+    return [json.loads(line) for line in found]
+
+
+RECORDS = {name: lines(f"records/{name}.jsonl") for name in RECORD_TYPES}
+BY_ID = {r["id"]: r for records in RECORDS.values() for r in records}
+DESTROYED = {r["target_id"] for r in RECORDS["tombstone"]}
+# The embedded Versions of each Document that has one, in the order of the file.
+EMBEDDED: dict[str, list[dict]] = {}
+for record in RECORDS["version"]:
+    if record["content"]["kind"] == "embedded":
+        EMBEDDED.setdefault(record["document_id"], []).append(record)
+
+
+def files(directory: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes()
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+
+
+def object_root(document_id: str) -> Path:
+    return OCFL / document_id[:4] / document_id[4:8] / document_id
+
+
+def stored(version: dict) -> bytes | None:
+    """Return the bytes that the bag holds for an embedded Version, or None."""
+    pointer = version["content"]
+    root = object_root(version["document_id"])
+    path = root / pointer["version"] / "content" / pointer["path"]
+    return path.read_bytes() if path.exists() else None
+
+
+def content_state(version: dict) -> str:
+    """Return the state of section 6.6 for a Version of this full export."""
+    kind = version["content"]["kind"]
+    data = stored(version) if kind == "embedded" else None
+    if data is not None:
+        digest = f"sha512:{hashlib.sha512(data).hexdigest()}"
+        if digest != version["content"]["digest"]:
+            return "corrupt"
+    elif kind == "embedded" and version["id"] not in DESTROYED:
+        return "missing"
+    if version["id"] in DESTROYED:
+        return "intentionally destroyed"
+    return {
+        "fingerprint": "fingerprint only",
+        "referenced": "unverified external",
+        "embedded": "verified",
+    }[kind]
+
+
+def test_the_bag_on_disk_is_what_the_builder_writes(tmp_path):
+    build(tmp_path / "bag")
+    built, kept = files(tmp_path / "bag"), files(GOLDEN_BAG)
+    assert sorted(built) == sorted(kept)
+    changed = [name for name in built if built[name] != kept[name]]
+    assert changed == [], "run: uv run python tests/golden_bag.py"
+
+
+def test_a_bagit_library_accepts_the_bag():
+    bagit.Bag(str(GOLDEN_BAG)).validate()
+
+
+def test_an_ocfl_validator_accepts_the_storage_root():
+    rocfl = shutil.which("rocfl")
+    if rocfl is None:
+        # CI installs rocfl, the one validator known to accept layout 0007.
+        # An assert would print the environment, secrets included, to the log.
+        if os.environ.get("CI"):
+            pytest.fail("rocfl is not installed", pytrace=False)
+        pytest.skip("rocfl is not installed")
+
+    def run(*arguments: str) -> str:
+        command = [rocfl, "-r", str(OCFL), *arguments]
+        result = subprocess.run(command, capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    report = run("validate")
+    assert f"Total objects:   {len(EMBEDDED)}\n" in report
+    assert "Invalid objects: 0\n" in report
+    # validate accepts an object in the wrong directory. info looks for the
+    # object in the directory that the layout gives.
+    for document in EMBEDDED:
+        run("info", f"urn:uuid:{document}")
+
+
+def test_the_storage_root_has_the_layout_of_section_7_1():
+    layout = "0007-n-tuple-omit-prefix-storage-layout"
+    found = files(OCFL)
+    in_objects = {
+        name
+        for name in found
+        for document in EMBEDDED
+        if name.startswith(object_root(document).relative_to(OCFL).as_posix() + "/")
+    }
+    assert set(found) - in_objects == {
+        "0=ocfl_1.1",
+        "ocfl_layout.json",
+        f"extensions/{layout}/config.json",
+    }
+    assert found["0=ocfl_1.1"] == b"ocfl_1.1\n"
+    description = json.loads(found["ocfl_layout.json"])
+    assert description.keys() == {"extension", "description"}
+    assert description["extension"] == layout
+    assert json.loads(found[f"extensions/{layout}/config.json"]) == {
+        "extensionName": layout,
+        "delimiter": ":",
+        "tupleSize": 4,
+        "numberOfTuples": 2,
+        "zeroPadding": "left",
+        "reverseObjectRoot": False,
+    }
+
+
+def test_the_bag_holds_only_the_files_of_the_layout():
+    assert {path.name for path in GOLDEN_BAG.iterdir()} == {
+        "bagit.txt",
+        "bag-info.txt",
+        "manifest-sha512.txt",
+        "tagmanifest-sha512.txt",
+        "data",
+    }
+    assert {name for name in files(DATA) if not name.startswith("ocfl/")} == {
+        "manifest.json",
+        "chain.jsonl",
+        "context.jsonld",
+        *(f"records/{name}.jsonl" for name in RECORD_TYPES),
+    }
+    assert not any(path.is_symlink() for path in GOLDEN_BAG.rglob("*"))
+    assert (DATA / "context.jsonld").read_bytes() == (
+        SPEC / "context.jsonld"
+    ).read_bytes()
+
+
+def test_the_tag_manifest_lists_the_other_three_tag_files():
+    text = (GOLDEN_BAG / "tagmanifest-sha512.txt").read_text(encoding="utf-8")
+    assert sorted(line.split("  ", 1)[1] for line in text.splitlines()) == [
+        "bag-info.txt",
+        "bagit.txt",
+        "manifest-sha512.txt",
+    ]
+
+
+def test_bag_info_agrees_with_the_manifest():
+    text = (GOLDEN_BAG / "bag-info.txt").read_text(encoding="utf-8")
+    info = dict(line.split(": ", 1) for line in text.splitlines())
+    payload = files(DATA).values()
+    assert info == {
+        "Bagging-Date": MANIFEST["created_at"][:10],
+        "External-Identifier": f"urn:uuid:{MANIFEST['export_id']}",
+        "Mekoria-Spec-Version": "0.1",
+        "Mekoria-Cell-Id": MANIFEST["cell_id"],
+        "Mekoria-Created-At": MANIFEST["created_at"],
+        "Mekoria-Export-Scope": "full",
+        "Payload-Oxum": f"{sum(map(len, payload))}.{len(payload)}",
+    }
+
+
+def test_the_manifest_and_every_record_match_their_schemas():
+    assert list(validator("manifest").iter_errors(MANIFEST)) == []
+    for name, records in RECORDS.items():
+        assert len(records) == MANIFEST["record_counts"][name] > 0
+        for record in records:
+            assert list(validator(name).iter_errors(record)) == []
+            assert record["cell_id"] == MANIFEST["cell_id"]
+    assert len(BY_ID) == sum(MANIFEST["record_counts"].values())
+
+
+def test_identifiers_follow_section_3_1():
+    def uuid5(namespace: str, name: str) -> str:
+        return str(uuid.uuid5(uuid.UUID(namespace), name))
+
+    cell = MANIFEST["cell_id"]
+    for r in RECORDS["source"]:
+        assert r["id"] == uuid5(cell, f"source:{r['kind']}:{r['account']}")
+    for r in RECORDS["document"]:
+        assert r["id"] == uuid5(r["source_id"], f"document:{r['native_id']}")
+    for r in RECORDS["version"]:
+        assert r["id"] == uuid5(r["document_id"], f"version:{r['native_id']}")
+    for r in RECORDS["person"]:
+        first = r["identifiers"][0]
+        name = f"person:{first['scheme']}:{first['value']}"
+        assert r["id"] == uuid5(r["source_id"], name)
+    for r in RECORDS["edge"]:
+        name = f"edge:{r['relation']}:{r['subject_id']}:{r['object_id']}"
+        assert r["id"] == uuid5(cell, name)
+    for r in RECORDS["tombstone"]:
+        assert r["id"] == uuid5(cell, f"tombstone:{r['method']}:{r['target_id']}")
+    for r in RECORDS["event"]:
+        assert uuid.UUID(r["id"]).version == (5 if "source_id" in r else 7)
+    assert [uuid.UUID(r["id"]).version for r in RECORDS["decision"]] == [7, 5]
+    assert uuid.UUID(cell).version == uuid.UUID(MANIFEST["export_id"]).version == 7
+
+
+def test_every_reference_names_a_record_of_the_right_type():
+    used = set()
+    for field, types in table_references().items():
+        owner, *path = field.split(".")
+        for record in [MANIFEST] if owner == "manifest" else RECORDS[owner]:
+            for value in values(record, path):
+                used.add(field)
+                assert value in BY_ID, field
+                # A relabeled Event can target a record of any type.
+                if (field, record.get("action")) != ("event.target_id", "relabeled"):
+                    assert BY_ID[value]["type"] in types, field
+    # The bag has an example of every field but these two.
+    assert set(table_references()) - used == {
+        "edge.decided_by.person_id",
+        "edge.evidence[].record_id",
+    }
+
+
+def test_each_source_has_its_own_documents_and_persons():
+    for event in RECORDS["event"]:
+        if "source_id" not in event:
+            continue
+        target = BY_ID[event["target_id"]]
+        document = BY_ID[target.get("document_id", target["id"])]
+        persons = [event["actor_id"], *event.get("recipients", [])]
+        for record in [document, *(BY_ID[person] for person in persons)]:
+            assert record["source_id"] == event["source_id"]
+    for version in RECORDS["version"]:
+        for entry in version.get("access", []):
+            if "person_id" in entry:
+                document = BY_ID[version["document_id"]]
+                person = BY_ID[entry["person_id"]]
+                assert person["source_id"] == document["source_id"]
+
+
+def test_a_duplicate_has_the_bytes_of_the_version_it_duplicates():
+    [edge] = [r for r in RECORDS["edge"] if r["relation"] == "duplicate_of"]
+    subject, duplicated = BY_ID[edge["subject_id"]], BY_ID[edge["object_id"]]
+    assert subject["document_id"] != duplicated["document_id"]
+    assert stored(subject) == stored(duplicated) is not None
+
+
+def test_the_hash_chain_is_whole_and_in_time_order():
+    chained = RECORDS["event"] + RECORDS["tombstone"]
+    chain = lines("chain.jsonl")
+    assert chain_problems(MANIFEST, chain, chained) == []
+    # Every timestamp of the bag has the same offset and whole seconds, so the
+    # order of the strings is the order of the times.
+    times = [r[f] for r in BY_ID.values() for f in ("occurred_at", "recorded_at")]
+    times.append(MANIFEST["created_at"])
+    assert all(len(t) == 25 and t.endswith("+09:00") for t in times)
+    assert max(times) == MANIFEST["created_at"]
+    assert all(r["occurred_at"] <= r["recorded_at"] for r in BY_ID.values())
+    recorded = {
+        next_chain_hash(r["prev_hash"], body_digest(r)): r["recorded_at"]
+        for r in chained
+    }
+    in_chain_order = [recorded[line["hash"]] for line in chain]
+    assert in_chain_order == sorted(in_chain_order)
+
+
+def test_the_tombstone_follows_the_retention_label():
+    [tombstone] = RECORDS["tombstone"]
+    target = BY_ID[tombstone["target_id"]]
+    label = target["labels"]["retention"]
+    assert tombstone["policy"] == {"kind": "retention", "reference": label["policy"]}
+    assert label["delete_after"] <= tombstone["recorded_at"]
+    assert tombstone["occurred_at"] <= tombstone["recorded_at"]
+    assert target["recorded_at"] <= tombstone["recorded_at"]
+    assert BY_ID[tombstone["actor_id"]]["display_name"] == "佐藤 健"
+    # The one relabeled Event holds another Document, so the labels below are the
+    # effective ones.
+    [hold] = [r for r in RECORDS["event"] if r["action"] == "relabeled"]
+    assert hold["changes"].keys() == {"set"} and "hold" in hold["changes"]["set"]
+    assert BY_ID[hold["target_id"]]["type"] == "document"
+    assert hold["target_id"] != target["document_id"]
+    assert "hold" not in target["labels"]
+    assert "hold" not in BY_ID[target["document_id"]]["labels"]
+
+
+def test_the_bag_shows_each_content_state_that_is_not_an_error():
+    found = {
+        (BY_ID[v["document_id"]]["native_id"], v["content"].get("version")): (
+            v.get("filename"),
+            content_state(v),
+        )
+        for v in RECORDS["version"]
+    }
+    assert len(found) == len(RECORDS["version"])
+    assert found == {
+        ("AAMkGOLDENSENT/attachment/1", "v1"): ("見積書_v3.xlsx", "verified"),
+        ("01GOLDENCUSTOMERS", "v1"): ("顧客名簿.csv", "intentionally destroyed"),
+        ("tools/price.py", None): ("price.py", "unverified external"),
+        ("01GOLDENQUOTE", "v1"): ("見積書_v3.xlsx", "verified"),
+        ("01GOLDENQUOTE", "v2"): ("見積書_v3.xlsx", "verified"),
+        ("AAMkGOLDENRECEIVED", "v1"): (None, "verified"),
+        ("01GOLDENTERMS", None): ("最新版_修正.docx", "fingerprint only"),
+        ("01GOLDENTERMS", "v1"): ("最新版_修正.docx", "verified"),
+    }
+
+
+@pytest.mark.parametrize("document", EMBEDDED)
+def test_an_object_holds_what_its_version_records_say(document):
+    """Work out every file of the object from the records, and compare."""
+    found = files(object_root(document))
+    assert found.pop("0=ocfl_object_1.1") == b"ocfl_object_1.1\n"
+    manifest: dict[str, list[str]] = {}
+    versions = {}
+    recorded = [v["recorded_at"] for v in EMBEDDED[document]]
+    assert recorded == sorted(recorded)
+    for number, v in enumerate(EMBEDDED[document], start=1):
+        name, pointer = f"v{number}", v["content"]
+        assert pointer["ocfl_object"] == f"urn:uuid:{document}"
+        assert pointer["version"] == name
+        state = {}
+        if v["id"] not in DESTROYED:
+            digest = pointer["digest"].removeprefix("sha512:")
+            path = f"{name}/content/{pointer['path']}"
+            assert hashlib.sha512(found.pop(path)).hexdigest() == digest
+            state = {digest: [pointer["path"]]}
+            manifest.setdefault(digest, []).append(path)
+        versions[name] = {
+            "created": v["recorded_at"],
+            "message": v["id"],
+            "state": state,
+        }
+        inventory = found.pop(f"{name}/inventory.json")
+        assert json.loads(inventory) == {
+            "id": f"urn:uuid:{document}",
+            "type": "https://ocfl.io/1.1/spec/#inventory",
+            "digestAlgorithm": "sha512",
+            "head": name,
+            "manifest": manifest,
+            "versions": versions,
+        }
+        assert b"\\u" not in inventory
+        sidecar = f"{hashlib.sha512(inventory).hexdigest()}  inventory.json\n"
+        assert found.pop(f"{name}/inventory.json.sha512") == sidecar.encode()
+    # The root has a copy of the last version's inventory, and nothing is left.
+    assert found == {
+        "inventory.json": inventory,
+        "inventory.json.sha512": sidecar.encode(),
+    }
+
+
+def test_the_decisions_are_one_stated_and_one_inferred():
+    # Both Decisions led to their subject, so neither is later than it. That is
+    # not a rule for every Decision: one can be about an older record.
+    made = [r["occurred_at"] for r in RECORDS["decision"]]
+    led_to = [BY_ID[r["subject_id"]]["occurred_at"] for r in RECORDS["decision"]]
+    assert made[0] < led_to[0] and made[1] == led_to[1]
+    stated, inferred = (r["reason"] for r in RECORDS["decision"])
+    assert (stated["kind"], inferred["kind"]) == ("stated", "inferred")
+    assert BY_ID[stated["stated_by"]]["display_name"] == "田中 花子"
+    assert inferred["evidence"] and inferred["confidence"] == "medium"
+
+
+def test_the_email_is_kept_as_it_was_sent():
+    [message] = [
+        v for v in RECORDS["version"] if v["content"].get("path") == "message.eml"
+    ]
+    data = stored(message)
+    assert data.isascii()
+    assert b"charset=ISO-2022-JP\r\n" in data
+    assert b"\n" not in data.replace(b"\r\n", b"")
+    assert "納期を6週間から4週間に短縮" in data.decode("iso2022_jp")

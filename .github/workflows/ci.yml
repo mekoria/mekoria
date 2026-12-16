@@ -26,6 +26,16 @@ jobs:
         with:
           version: "0.13.13"
           python-version: ${{ matrix.python }}
+      - name: Install rocfl, which validates the OCFL root of the golden bag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA256: 1b459da6e88771c54303cecc9e383b082c2b7a4d689827ee7331f1f9412ccb40
+        run: |
+          gh release download v1.7.0 --repo pwinckles/rocfl \
+            --pattern rocfl-linux-x86_64-no-s3.zip --output "$RUNNER_TEMP/rocfl.zip"
+          echo "$SHA256  $RUNNER_TEMP/rocfl.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/rocfl.zip" -d "$RUNNER_TEMP/rocfl"
+          echo "$RUNNER_TEMP/rocfl" >> "$GITHUB_PATH"
       - run: uv sync --locked
       - run: uv run ruff check
       - run: uv run ruff format --check

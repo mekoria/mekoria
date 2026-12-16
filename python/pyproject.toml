@@ -25,6 +25,7 @@ Repository = "https://github.com/mekoria/mekoria"
 
 [dependency-groups]
 dev = [
+    "bagit>=1.9",
     "jsonschema>=4.18",
     "pyld>=2",
     "pytest>=8",
@@ -43,8 +44,9 @@ packages = ["src/mekoria"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# The test modules share helpers in tests/spec_support.py.
+# The test modules share helpers, such as tests/spec_support.py.
 pythonpath = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning:bagit"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
