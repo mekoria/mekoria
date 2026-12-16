@@ -30,6 +30,7 @@ dev = [
     "pytest>=8",
     "rdflib>=7",
     "rfc3339-validator>=0.1.4",
+    "rfc8785>=0.1.4",
     "ruff>=0.8",
 ]
 

@@ -1,0 +1,36 @@
+{
+  "id": "34615527-eb06-584b-ac5b-0791ce9cf5f6",
+  "type": "version",
+  "spec_version": "0.1",
+  "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
+  "occurred_at": "2026-11-06T16:40:00+09:00",
+  "recorded_at": "2026-11-06T16:45:10+09:00",
+  "labels": {
+    "confidentiality": "confidential",
+    "retention": {
+      "policy": "quotes-7y",
+      "delete_after": "2033-11-06T16:40:00+09:00"
+    },
+    "x-consent": "granted",
+    "x-project": "A-104"
+  },
+  "document_id": "3c751b80-182d-5bf6-9388-5d6b35d3b992",
+  "native_id": "2.0",
+  "location": "/営業/見積",
+  "filename": "見積書_v3.xlsx",
+  "content": {
+    "kind": "embedded",
+    "ocfl_object": "urn:uuid:3c751b80-182d-5bf6-9388-5d6b35d3b992",
+    "version": "v2",
+    "path": "見積書_v3.xlsx",
+    "digest": "sha512:e0dd8d9d3384ab555d26d110d47ab0878b9a9cad3f30f3bd209b466b731c8df3be3d84f5e5ece0b507cf90fc704ea4e6ebff8feb2bb2cc861ef39f54345774d0"
+  },
+  "access": [
+    {
+      "principal_kind": "user",
+      "principal": "tanaka@example.co.jp",
+      "person_id": "6ed73242-89da-596e-9850-79ed55a0790d"
+    },
+    { "principal_kind": "group", "principal": "sales-team@example.co.jp" }
+  ]
+}

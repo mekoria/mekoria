@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/record.schema.json",
+  "title": "Record",
+  "description": "Any record of spec v0.1. Validates a line of a JSON Lines file without knowing its type in advance.",
+  "type": "object",
+  "required": ["type"],
+  "oneOf": [
+    { "$ref": "source.schema.json" },
+    { "$ref": "document.schema.json" },
+    { "$ref": "version.schema.json" },
+    { "$ref": "edge.schema.json" },
+    { "$ref": "event.schema.json" },
+    { "$ref": "person.schema.json" },
+    { "$ref": "decision.schema.json" },
+    { "$ref": "tombstone.schema.json" }
+  ]
+}

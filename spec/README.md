@@ -1,0 +1,31 @@
+# Mekoria spec
+
+The open format. Version 0.1 is a draft. It defines the record types, the
+export, the content layer and the checks a validator makes. Encryption is not
+specified.
+
+| File | Contents |
+|---|---|
+| [`spec.md`](spec.md) | The specification |
+| [`schema/`](schema/) | JSON Schema (draft 2020-12) for each record type and for the two export files |
+| [`context.jsonld`](context.jsonld) | JSON-LD context that maps record fields to W3C PROV |
+| [`vocab.ttl`](vocab.ttl) | The Mekoria classes and their PROV superclasses |
+| [`examples/`](examples/) | One valid record of each type, and the manifest and chain file of an export that holds them |
+
+The tests in [`../python/tests/`](../python/tests/) whose names start with
+`test_spec_` check the schemas, the context and the vocabulary against the
+examples, and the validation tables of `spec.md` against the schemas.
+
+## Versioning
+
+The spec has its own version, separate from software releases.
+
+- Spec versions are tagged `spec-vMAJOR.MINOR`, for example `spec-v0.1`.
+- [CHANGELOG.md](CHANGELOG.md) lists what changed in each spec version.
+- Every record carries a `spec_version` field, so a reader knows which version
+  of the spec a record follows.
+- A software release states which spec versions it reads and writes.
+
+This folder moves to its own repository, with its history, when the first of
+these happens: the spec reaches 1.0, someone else writes a reader or writer, or
+governance moves to a neutral body.

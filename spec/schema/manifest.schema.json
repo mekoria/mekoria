@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/manifest.schema.json",
+  "title": "Export manifest",
+  "description": "data/manifest.json in an export: what the export covers and what a reader checks it against.",
+  "type": "object",
+  "properties": {
+    "spec_version": { "const": "0.1" },
+    "export_id": {
+      "description": "The export's identifier. A version 7 UUID.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "cell_id": {
+      "description": "The cell the records come from.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "created_at": {
+      "description": "When the cell wrote the export.",
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "actor_id": {
+      "description": "The Person who ran the export.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "scope": {
+      "description": "Which records and content the export holds.",
+      "type": "object",
+      "properties": {
+        "range": {
+          "description": "full: from the cell's first record. incremental: adds to the export named by previous_export_id.",
+          "enum": ["full", "incremental"]
+        },
+        "previous_export_id": {
+          "description": "The export an incremental export builds on. Required for incremental and not allowed for full.",
+          "$ref": "common.schema.json#/$defs/uuid"
+        },
+        "content": {
+          "description": "included: data/ocfl/ holds embedded content. omitted: the export holds records only.",
+          "enum": ["included", "omitted"]
+        },
+        "filter": {
+          "description": "Present in every export of a filtered series, which may leave out records that its range covers. Not allowed with content included.",
+          "type": "object",
+          "properties": {
+            "description": {
+              "description": "What was left out, for a person to read.",
+              "$ref": "common.schema.json#/$defs/text"
+            }
+          },
+          "required": ["description"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["range", "content"],
+      "if": {
+        "properties": { "range": { "const": "incremental" } },
+        "required": ["range"]
+      },
+      "then": {
+        "required": ["previous_export_id"]
+      },
+      "else": {
+        "not": { "required": ["previous_export_id"] }
+      },
+      "additionalProperties": false
+    },
+    "record_counts": {
+      "description": "The number of records of each type in the export.",
+      "type": "object",
+      "properties": {
+        "source": { "$ref": "#/$defs/count" },
+        "document": { "$ref": "#/$defs/count" },
+        "version": { "$ref": "#/$defs/count" },
+        "edge": { "$ref": "#/$defs/count" },
+        "event": { "$ref": "#/$defs/count" },
+        "person": { "$ref": "#/$defs/count" },
+        "decision": { "$ref": "#/$defs/count" },
+        "tombstone": { "$ref": "#/$defs/count" }
+      },
+      "required": [
+        "source",
+        "document",
+        "version",
+        "edge",
+        "event",
+        "person",
+        "decision",
+        "tombstone"
+      ],
+      "additionalProperties": false
+    },
+    "chain": {
+      "description": "The part of the cell's hash chain the export covers.",
+      "type": "object",
+      "properties": {
+        "base": {
+          "description": "The chain hash of the chained record just before the first one the export covers. Null for a full export.",
+          "$ref": "common.schema.json#/$defs/prev_hash"
+        },
+        "head": {
+          "description": "The chain hash of the last chained record the export covers. Equal to base when it covers none.",
+          "$ref": "common.schema.json#/$defs/prev_hash"
+        },
+        "length": {
+          "description": "The number of chained records the export covers, omitted ones included.",
+          "$ref": "#/$defs/count"
+        },
+        "omitted": {
+          "description": "How many of those records the export leaves out.",
+          "$ref": "#/$defs/count"
+        }
+      },
+      "required": ["base", "head", "length", "omitted"],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "spec_version",
+    "export_id",
+    "cell_id",
+    "created_at",
+    "scope",
+    "record_counts",
+    "chain"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "description": "A filtered export holds records only.",
+      "if": {
+        "properties": {
+          "scope": { "required": ["filter"] }
+        },
+        "required": ["scope"]
+      },
+      "then": {
+        "properties": {
+          "scope": {
+            "properties": { "content": { "const": "omitted" } }
+          }
+        }
+      }
+    },
+    {
+      "description": "A full export starts at the beginning of the chain.",
+      "if": {
+        "properties": {
+          "scope": {
+            "properties": { "range": { "const": "full" } },
+            "required": ["range"]
+          }
+        },
+        "required": ["scope"]
+      },
+      "then": {
+        "properties": {
+          "chain": {
+            "properties": { "base": { "type": "null" } }
+          }
+        }
+      }
+    },
+    {
+      "description": "Only a filtered export leaves chained records out.",
+      "if": {
+        "properties": {
+          "scope": {
+            "not": { "required": ["filter"] }
+          }
+        },
+        "required": ["scope"]
+      },
+      "then": {
+        "properties": {
+          "chain": {
+            "properties": { "omitted": { "const": 0 } }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

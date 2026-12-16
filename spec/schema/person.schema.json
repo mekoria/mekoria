@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/person.schema.json",
+  "title": "Person",
+  "description": "Someone who acts on, receives or can read documents. A prov:Agent.",
+  "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
+  "properties": {
+    "type": { "const": "person" },
+    "labels": { "$ref": "common.schema.json#/$defs/no_hold" },
+    "display_name": { "$ref": "common.schema.json#/$defs/text" },
+    "identifiers": {
+      "description": "How source systems identify the person. A value may be a pseudonym.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scheme": {
+            "description": "The kind of identifier. Known values: email, entra_oid, git_author, pseudonym. Other values are allowed.",
+            "$ref": "common.schema.json#/$defs/name"
+          },
+          "value": { "$ref": "common.schema.json#/$defs/text" }
+        },
+        "required": ["scheme", "value"],
+        "additionalProperties": false
+      },
+      "minItems": 1
+    },
+    "source_id": {
+      "description": "The Source the person was read from.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    }
+  },
+  "required": ["display_name", "identifiers"],
+  "unevaluatedProperties": false
+}

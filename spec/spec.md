@@ -1,0 +1,1363 @@
+# Mekoria spec v0.1
+
+**Status:** draft. This document covers the records (metadata), the export
+(BagIt), the content (OCFL) and how an export is validated. Two kinds of
+encryption are not specified; see [Not yet specified](#not-yet-specified).
+
+The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
+
+## 1. Overview
+
+A **cell** is one Mekoria installation and the data it holds. A cell stores
+two kinds of thing:
+
+- **Records** describe documents, their versions, what people did with them
+  and why. Records are JSON objects. This document defines them.
+- **Content** is the bytes of files. Content is stored apart from records, and
+  a record points to it.
+
+There are eight record types. Six map to a term of
+[W3C PROV](https://www.w3.org/TR/prov-o/). Source and Decision have no PROV
+equivalent. Decision and Tombstone are the two types Mekoria adds for what no
+existing standard records: the reason for a decision, and the deliberate
+destruction of content.
+
+| Record | PROV term | What it is |
+|---|---|---|
+| [Source](#41-source) | none | One account in one source system, read by one connector |
+| [Document](#42-document) | `prov:Entity` | The logical thing that exists across versions |
+| [Version](#43-version) | `prov:Entity` | One version of a Document |
+| [Edge](#44-edge) | `prov:Derivation` | A relation between two Versions |
+| [Event](#45-event) | `prov:Activity` | Something a person did to a Document or Version, or a change to a record's labels |
+| [Person](#46-person) | `prov:Agent` | Someone who acts on, receives or can read documents |
+| [Decision](#47-decision) | none | What was decided about a record, and why |
+| [Tombstone](#48-tombstone) | `prov:Activity` | The deliberate destruction of a Version's content |
+
+The files that define the format:
+
+| File | Contents |
+|---|---|
+| [`schema/`](schema/) | One JSON Schema (draft 2020-12) per record type, `common.schema.json` for shared definitions, `record.schema.json`, which accepts any record, and `manifest.schema.json` and `chain.schema.json` for the two export files of [section 6](#6-export) |
+| [`context.jsonld`](context.jsonld) | A JSON-LD 1.1 context that maps record fields to PROV terms |
+| [`vocab.ttl`](vocab.ttl) | The Mekoria classes and how they relate to PROV classes |
+| [`examples/`](examples/) | One valid record of each type, and in `export/` the manifest and chain file of an export that holds those records |
+
+A record conforms to this specification when it satisfies both its schema and
+every rule in this document. The schemas cannot express every rule: they
+check one record at a time, and some rules compare records. A record that a
+schema accepts and this document forbids does not conform. Where a schema
+rejects a record that this document allows, one of the two has a bug.
+
+## 2. Serialization
+
+- A record is a JSON object encoded as UTF-8 with no byte order mark.
+- A record MUST be an I-JSON message
+  ([RFC 7493](https://www.rfc-editor.org/rfc/rfc7493)), with I-JSON's advice
+  on numbers made a requirement:
+  - No object has two members with the same name.
+  - No string contains an unpaired surrogate or a Unicode noncharacter.
+  - Every number is within the range and precision of an IEEE 754 double, and
+    its value as a double is between −(2⁵³−1) and 2⁵³−1, however it is
+    written. A number outside that range can be given as a string.
+
+  Two JSON parsers can read anything else differently, which would break the
+  hash chain ([3.5](#35-hash-chain)).
+- Records are stored as JSON Lines: one record per line.
+- A record MUST NOT contain a field that its schema does not define. The only
+  place for custom data is a label whose name starts with `x-`.
+- Text taken from a source is kept exactly as the source gives it, apart
+  from the encoding in the next rule. A writer MUST NOT normalize it: no
+  Unicode normalization, no case folding, no rewriting of spelling variants.
+  Normalization belongs to indexes built from the records.
+- A source can give text that I-JSON forbids: a file system can give a name
+  with an unpaired surrogate, for example. For each field of a source that
+  can give such text, a connector MUST encode every text it takes from that
+  field, not only the texts that I-JSON forbids, in a reversible way that it
+  documents. One such way is to percent-encode each `%`, each byte that is
+  not valid UTF-8 and each character that I-JSON forbids. An unpaired
+  surrogate has no UTF-8 bytes, and this way takes the three bytes that the
+  UTF-8 bit pattern gives it: `%ED%A0%80` for U+D800. Encoding only the texts
+  that I-JSON forbids is not enough, because an encoded text could equal a
+  real name such as `report%80.txt`. A connector MUST NOT replace the
+  forbidden characters with U+FFFD or drop them: two source names would then
+  become one, and identifiers are made from these names
+  ([3.1](#31-identifiers)).
+- A record is immutable. A cell never rewrites or deletes a record, and an
+  `id` appears once in a cell. A change in the world is recorded as a new
+  record: a new Version, Event, Edge, Decision or Tombstone. A change to a
+  record's labels is recorded as a `relabeled` Event ([3.4](#34-labels)).
+
+## 3. Fields every record carries
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | UUID | The record's identifier. See [3.1](#31-identifiers). |
+| `type` | string | `source`, `document`, `version`, `edge`, `event`, `person`, `decision` or `tombstone` |
+| `spec_version` | string | `"0.1"` |
+| `cell_id` | UUID | The cell the record belongs to. A version 7 UUID chosen when the cell is created. |
+| `occurred_at` | timestamp | When the thing the record describes happened or came to exist, as the source reports it |
+| `recorded_at` | timestamp | When the cell wrote the record |
+| `labels` | object | See [3.4](#34-labels). May be empty. |
+
+All seven are required.
+
+### 3.1 Identifiers
+
+An identifier is a UUID in lowercase canonical form, such as
+`3c751b80-182d-5bf6-9388-5d6b35d3b992`.
+
+**Records made by software use UUID version 5**, so that reading the same
+source twice produces the same identifiers and no duplicates. The name is a
+UTF-8 string:
+
+| Record | Namespace | Name |
+|---|---|---|
+| Source | `cell_id` | `source:` + `kind` + `:` + `account` |
+| Document | its `source_id` | `document:` + `native_id` |
+| Version | its `document_id` | `version:` + `native_id` |
+| Event read from a source | its `source_id` | `event:` + `action` + `:` + a key the connector documents |
+| Person read from a source | its `source_id` | `person:` + `scheme` + `:` + `value` of its first identifier |
+| Edge decided by a rule | `cell_id` | `edge:` + `relation` + `:` + `subject_id` + `:` + `object_id` |
+| Tombstone written by a retention job | `cell_id` | `tombstone:` + `method` + `:` + `target_id` |
+
+A Version's namespace is its Document, because source systems number versions
+per file: two Documents in one Source can both have a version `2.0`.
+
+An Event or Person read from a source MUST carry `source_id`, so that a reader
+can recompute its identifier.
+
+Any other record made by software uses `cell_id` as the namespace. Its name
+starts with the record's `type` and a colon, and is the same on every run.
+
+**Records made by a person use UUID version 7.** Examples: a Decision or an
+Edge a person enters, and a Tombstone for a deletion request, also when
+software carries the request out. A Decision or an Edge that a connector reads from a source is made by
+software, also when a person stated the reason or decided the Edge. A
+Tombstone that a retention job writes is made by software too, although its
+`actor_id` names a Person ([4.8](#48-tombstone)).
+
+### 3.2 Timestamps
+
+A timestamp is an [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339)
+date-time, narrowed as follows:
+
+- It has an uppercase `T` and a time zone, which is `Z` or a numeric offset:
+  `2026-11-06T17:02:31+09:00`.
+- It names a real date and time. `2026-02-30` is not one.
+- Seconds run from `00` to `59`. A leap second is written as `59`.
+- Fractional seconds are allowed, with at most nine digits.
+
+A writer SHOULD keep the source's offset and not convert to UTC.
+
+Wherever this document compares the times of two timestamps, such as when one
+must not be earlier than another, it compares the instants they name, with
+every fractional digit. `2026-11-06T17:00:00+09:00` and `2026-11-06T08:00:00Z` are
+the same instant, and `2026-11-06T08:00:00.000000001Z` is later than both. A
+reader whose date type keeps fewer than nine digits needs another way to
+compare them.
+
+The schemas check the shape and the ranges with a pattern, and the calendar
+with `format: date-time`. JSON Schema validators ignore `format` unless told
+to assert it, so a validator of this format MUST assert it or check the date
+another way.
+
+### 3.3 Digests
+
+A digest is `sha512:` followed by 128 lowercase hexadecimal digits. SHA-512 is
+the only algorithm in v0.1 and is used everywhere: content digests, the hash
+chain, OCFL inventories and BagIt manifests.
+
+### 3.4 Labels
+
+`labels` holds what policy acts on.
+
+| Label | Values |
+|---|---|
+| `confidentiality` | `public`, `internal`, `confidential`, `restricted` |
+| `retention` | An object, below |
+| `hold` | An array of one or more distinct text values, below |
+| `x-…` | Any value an I-JSON message allows ([2](#2-serialization)). A custom label's name is `x-` followed by lowercase letters, digits, hyphens or underscores, starting with a letter or digit: `x-project`. |
+
+No other label names are allowed. v0.1 defines no consent label; a cell that
+records consent uses `x-consent`.
+
+**Retention.** The `retention` label names the retention policy that applies
+to the record's content.
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `policy` | yes | text | The policy's name. The cell's operator chooses the names. |
+| `delete_after` | no | timestamp | The content is kept until this time, and the policy calls for its destruction after it. Absent when the policy sets no such time. |
+
+A Tombstone that destroys content under a retention policy cites this label;
+see [4.8](#48-tombstone).
+
+**Hold.** The `hold` label lists the holds on a record, each by a reference
+the cell's operator chooses, such as the identifier of a legal matter. Only a
+Version or a Document may have a `hold` label, in its `labels` or through a
+`relabeled` Event. A hold on a Version covers that Version. A hold on a
+Document covers every Version of the Document, including Versions written
+after the hold was placed.
+
+While a hold covers a Version, its content MUST NOT be destroyed, whatever
+its `retention` label says and whoever asks; see [4.8](#48-tombstone). A hold
+is placed, extended and released with `relabeled` Events. Releasing one of
+two holds sets `hold` to the reference that remains; releasing the last one
+unsets the label.
+
+**Effective labels.** The `labels` field holds the labels a record had when
+it was written. A `relabeled` Event ([4.5](#45-event)) changes them later
+without rewriting the record. A record's effective labels at a point in the
+hash chain ([3.5](#35-hash-chain)) are its `labels` with the `changes` of
+every `relabeled` Event that targets it and comes before that point, applied
+in chain order:
+
+1. Remove each label named in `unset`.
+2. Add each label in `set`, replacing a label of the same name.
+
+A record's effective labels, with no point named, are those at the end of the
+chain. Wherever this specification makes a rule depend on a record's labels,
+it means the effective labels. A `relabeled` Event changes the one record it
+targets: relabelling a Document does not change the labels of its Versions.
+
+### 3.5 Hash chain
+
+The Events and Tombstones of a cell form one hash chain. It fixes the order
+in which they were written, and it lets a reader who knows the last hash
+detect that an earlier one was changed or removed.
+
+A chained record has two hashes. Both are written as digests
+([3.3](#33-digests)).
+
+- Its **body digest** is the SHA-512 digest of the UTF-8 bytes of the record
+  with its `prev_hash` member removed, serialized with the JSON
+  Canonicalization Scheme
+  ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)).
+- Its **chain hash** is the SHA-512 digest of two byte strings joined: the 64
+  bytes of the previous record's chain hash, then the 64 bytes of this
+  record's body digest. The first record of the chain has no previous record,
+  and its chain hash is the SHA-512 digest of the 64 bytes of its body digest
+  alone.
+
+Every Event and Tombstone has a `prev_hash`: the chain hash of the Event or
+Tombstone the cell wrote just before it, or `null` for the first one in the
+cell. A reader computes a record's chain hash from the record alone, since
+the record carries `prev_hash`.
+
+The two-step form lets a reader follow the chain past a record it does not
+have. It needs only that record's body digest
+([6.4](#64-the-hash-chain-in-an-export)).
+
+Every Event and Tombstone also has a `salt`: 64 lowercase hexadecimal
+characters that encode 32 bytes from a cryptographically secure random
+generator, drawn anew for each record. The salt is part of the body, so the
+body digest of a record cannot be found by guessing the record's other
+fields. Without it, someone who holds a body digest could confirm a guess at
+a record whose identifier and timestamps are predictable.
+
+The chain of a cell is one line:
+
+- Every `prev_hash` is `null` or the chain hash of another Event or Tombstone
+  of the cell.
+- If the cell has any Event or Tombstone, exactly one has a `prev_hash` of
+  `null`.
+- No two records have the same `prev_hash`.
+- `recorded_at` never decreases along the chain: a record's `recorded_at`
+  MUST NOT be earlier than that of the record its `prev_hash` names.
+
+A cell's clock can step back. A cell therefore never writes a `recorded_at`,
+on any record, or a `created_at` on an export, that is earlier than the
+latest of those times it has already written. It writes that latest time
+again instead. Three cases need a later time still:
+
+- After a cell writes an export, every `recorded_at` it writes is later than
+  that export's `created_at`. The `created_at` of an export is its cut
+  point: a record is at or before it, or after it ([6.3](#63-scope)). In
+  this document, a cell writes an export at its cut point. Copying the
+  export's files can take longer, and what the cell does while it copies
+  them is after the export.
+- When a cell destroys content after it writes an export, the Tombstone's
+  `occurred_at` is later than that export's `created_at`, also when the
+  cell's clock gave the same time or an earlier one.
+- A Tombstone's `recorded_at` is not earlier than its `occurred_at`, nor,
+  under a retention policy, than the `delete_after` of the label it cites
+  ([4.8](#48-tombstone)).
+
+This keeps every rule that compares two of these times.
+
+**Chain order** is the order the `prev_hash` links give: a record comes after
+the record its `prev_hash` names. A reader MUST use chain order, and not
+`recorded_at`, `occurred_at` or the position of a record in a records file,
+wherever this specification says one Event or Tombstone comes before another.
+
+The other record types are not in the chain.
+
+## 4. Record types
+
+Each table lists the fields a type adds to those in section 3. "Text" means a
+string with at least one character.
+
+### 4.1 Source
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `kind` | yes | string | The source system. Known values: `m365_mail`, `onedrive`, `box`, `gmail`, `git`, `fs`. Other values matching `[a-z][a-z0-9_]*` are allowed. |
+| `account` | yes | text | The account, mailbox, repository or root folder inside the source system |
+| `connector` | yes | object | `name` and `version` of the connector that reads the source |
+
+### 4.2 Document
+
+A Document belongs to one Source. The same file found in two Sources is two
+Documents, which Edges between their Versions can link.
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `source_id` | yes | UUID | The Source the document lives in |
+| `native_id` | yes | text | The source's own identifier for the document |
+
+### 4.3 Version
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `document_id` | yes | UUID | The Document this is a version of |
+| `native_id` | yes | text | The source's own identifier for the version. It need only be unique within the Document. |
+| `location` | yes | text | Where the version sits in the source, such as a folder path or a mailbox folder |
+| `filename` | no | text | The original filename, as the source gives it ([2](#2-serialization)) |
+| `content` | yes | object | A content pointer, below |
+| `access` | no | array | Who can read the version in the source, below |
+
+**Content pointer.** `kind` says which of three forms it is. Every form has a
+`digest`, which is the digest of the plaintext bytes.
+
+| `kind` | Other fields | Use |
+|---|---|---|
+| `embedded` | `ocfl_object`, `version`, `path`, `digest` | The bytes are copied into the cell's OCFL store ([7](#7-content)). `ocfl_object` MUST be `urn:uuid:` + the Version's `document_id`. `version` is the OCFL version directory name, such as `v2`: `v` and a number with no leading zero. `path` is the file's logical path in that version: one file name that Linux, macOS, Windows and BagIt tools accept ([7.3](#73-filled-and-empty-versions)). |
+| `referenced` | `uri`, `version_id`, `digest`, optional `path` | The bytes stay in a system the customer controls. For git: `uri` is the repository, `version_id` the commit and `path` the file. For a versioned bucket: `uri` is the object and `version_id` its version ID. |
+| `fingerprint` | `digest` | The bytes are not kept. |
+
+A `uri` is a URI as [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986)
+defines it, so any other character, such as a Japanese one, is
+percent-encoded. At least one character MUST follow the colon after the
+scheme. The schema checks this, the scheme and the characters, and not the
+rest of the syntax.
+
+The `path` of a `referenced` pointer is text taken from the source, so it can
+carry a connector's encoding ([2](#2-serialization)). A reader decodes it as
+the Source's connector documents before it fetches the bytes.
+
+**Access list.** Each entry names one principal that can read the version:
+`principal_kind` is `user`, `group`, `domain` or `anyone`; `principal` is the
+source's identifier for it and is required unless the kind is `anyone`;
+`person_id` MAY give the Person record for a user. An absent `access` means
+the source reported no access list. It does not mean everyone can read the
+version.
+
+### 4.4 Edge
+
+An Edge reads "`subject_id` `relation` `object_id`". Both are Versions, and
+they MUST be two different Versions.
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `relation` | yes | string | `derived_from`, `duplicate_of` or `near_duplicate_of` |
+| `subject_id` | yes | UUID | The Version the relation is stated about |
+| `object_id` | yes | UUID | The Version the subject is derived from or duplicates |
+| `similarity` | see below | number | From 0 to 1. Required for `near_duplicate_of`, not allowed for the other relations. |
+| `evidence` | yes | array | At least one evidence item |
+| `decided_by` | yes | object | `{"kind": "rule", "rule", "rule_version"?}` or `{"kind": "person", "person_id"}` |
+
+An **evidence item** is an object with a `record_id` (a record in the cell
+that supports the claim), a `description` (text), or both.
+
+### 4.5 Event
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `action` | yes | string | `created`, `modified`, `sent_external`, `shared_link`, `received`, `approved` or `relabeled` |
+| `actor_id` | yes | UUID | The Person who acted |
+| `target_id` | yes | UUID | The Version or Document acted on. For `relabeled`: the record whose labels change, which may be of any type. |
+| `recipients` | no | array of UUID | The Persons a send or share went to, each listed once |
+| `source_id` | no | UUID | The Source the event was read from |
+| `changes` | see below | object | Required for `relabeled`, not allowed for the other actions |
+| `prev_hash` | yes | digest or null | The record's link in the hash chain ([3.5](#35-hash-chain)) |
+| `salt` | yes | string | 64 lowercase hexadecimal characters of random data ([3.5](#35-hash-chain)) |
+
+**Relabelling.** A `relabeled` Event changes the labels of its target
+([3.4](#34-labels)). `changes` has `set`, `unset` or both:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `set` | object | Labels to add or replace, each with its new value. It follows the same rules as `labels` and has at least one label. |
+| `unset` | array of string | Names of labels to remove. At least one name, none repeated. |
+
+- A label name MUST NOT appear in both `set` and `unset`.
+- The target MUST already be written. A target that is an Event or a
+  Tombstone MUST come before the Event in chain order. For any other target,
+  its `recorded_at` MUST NOT be later than the Event's `recorded_at`.
+- `set` MUST NOT give a `hold` label to a record that is not a Version or a
+  Document.
+- A `relabeled` Event MUST NOT target itself.
+
+This Event places a hold on a Version:
+
+```json
+{
+  "action": "relabeled",
+  "target_id": "34615527-eb06-584b-ac5b-0791ce9cf5f6",
+  "changes": { "set": { "hold": ["LH-12"] } }
+}
+```
+
+The other Event fields are left out here. A Decision whose `subject_id` is the
+Event can record why the labels changed.
+
+### 4.6 Person
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `display_name` | yes | text | The name as the source shows it |
+| `identifiers` | yes | array | At least one `{"scheme", "value"}`. Known schemes: `email`, `entra_oid`, `git_author`, `pseudonym`. Other schemes matching `[a-z][a-z0-9_]*` are allowed. |
+| `source_id` | no | UUID | The Source the person was read from |
+
+`display_name` and identifier values MAY be pseudonyms.
+
+### 4.7 Decision
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `subject_id` | yes | UUID | The Version, Document or Event the decision is about |
+| `statement` | yes | text | What was decided |
+| `reason` | yes | object | A stated or an inferred reason, below |
+
+A stated reason and an inferred reason are different things and are never
+merged.
+
+| `kind` | Other fields | Meaning |
+|---|---|---|
+| `stated` | `text`, `stated_by` | A person gave the reason. `stated_by` is that Person and is required. |
+| `inferred` | `text`, `evidence`, `confidence` | Software worked the reason out. `evidence` has at least one evidence item ([4.4](#44-edge)). `confidence` is `low`, `medium` or `high`. |
+
+`occurred_at` is when the decision was made, which can be earlier than when
+someone stated its reason or software inferred it. A writer that does not know
+the time gives the latest time the decision can have been made. That is the
+`occurred_at` of the Version or Event that the decision led to. If the cell has
+no such record, it is the time when the reason was stated or inferred.
+
+### 4.8 Tombstone
+
+A Tombstone records that a Version's content was destroyed on purpose. The
+Version record and everything that points to it stay.
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `target_id` | yes | UUID | The Version whose content was destroyed |
+| `method` | yes | string | `key_deleted`: the content's encryption key was deleted. `content_purged`: the stored bytes were removed. |
+| `actor_id` | yes | UUID | The Person who ordered the destruction. When a retention job destroyed the content: the Person responsible for the policy. |
+| `policy` | yes | object | `kind` is `retention` or `deletion_request`, with a `reference`, below |
+| `prev_hash` | yes | digest or null | The record's link in the hash chain ([3.5](#35-hash-chain)) |
+| `salt` | yes | string | 64 lowercase hexadecimal characters of random data ([3.5](#35-hash-chain)) |
+
+`occurred_at` is when the content was destroyed. It MUST NOT be later than
+the Tombstone's `recorded_at`, and it MUST be later than the `created_at` of
+every export the cell wrote before it destroyed the content
+([3.5](#35-hash-chain)).
+
+The target MUST already be written: its `recorded_at` MUST NOT be later than
+the Tombstone's `recorded_at`.
+
+The rules below use effective labels at the Tombstone's place in the hash
+chain ([3.4](#34-labels)): a record's `labels` with the `relabeled` Events
+that come before the Tombstone in chain order.
+
+For every Tombstone:
+
+- The target Version and its Document MUST NOT have a `hold` label. A hold
+  blocks destruction under a retention policy and under a deletion request
+  alike.
+
+When `policy.kind` is `retention`:
+
+- The target MUST have a `retention` label.
+- `reference` is required and MUST equal the `policy` of that label.
+- If that label has a `delete_after`, the Tombstone's `recorded_at` MUST NOT
+  be earlier than it. `recorded_at` is the cell's own clock. It never
+  decreases along the chain ([3.5](#35-hash-chain)), and in an export it is
+  never later than the export's `created_at` ([6.2](#62-manifestjson)).
+
+When `policy.kind` is `deletion_request`, `reference` MAY give the request's
+identifier. A deletion request can destroy content before `delete_after`.
+
+## 5. Reading records as PROV
+
+Adding `context.jsonld` as the `@context` of a record makes it JSON-LD.
+The context maps:
+
+| Record field | PROV property |
+|---|---|
+| Version `document_id` | `prov:specializationOf` |
+| Document and Version `occurred_at` | `prov:generatedAtTime` |
+| Event and Tombstone `occurred_at` | `prov:startedAtTime` |
+| Event and Tombstone `actor_id` | `prov:wasAssociatedWith` |
+| Edge `subject_id` | the subject's `prov:qualifiedDerivation` is the Edge |
+| Edge `object_id` | `prov:entity` |
+| Tombstone `target_id` | `prov:invalidated` |
+
+Every other field maps to a term in the namespace `https://mekoria.dev/ns#`
+with the field's own name. There are two exceptions, because `version` is
+also the name of a record type: `version` inside `connector` maps to
+`connector_version`, and `version` inside a content pointer maps to
+`ocfl_version`. `labels` and `changes` are carried as JSON literals.
+
+`vocab.ttl` declares each Mekoria class and the PROV class it is a subclass
+of.
+
+Record identifiers are bare UUIDs, so a JSON-LD processor resolves them
+against a base IRI that the reader supplies.
+
+## 6. Export
+
+An **export** is a copy of a cell's records, and optionally its embedded
+content, that can be read and checked without Mekoria. It is a BagIt bag
+([RFC 8493](https://www.rfc-editor.org/rfc/rfc8493)), so tools that archives
+already use can verify that nothing in it changed.
+
+### 6.1 Layout
+
+```
+<any directory name>/
+  bagit.txt
+  bag-info.txt
+  manifest-sha512.txt
+  tagmanifest-sha512.txt
+  data/
+    manifest.json
+    chain.jsonl
+    context.jsonld
+    records/
+      source.jsonl
+      document.jsonl
+      version.jsonl
+      edge.jsonl
+      event.jsonl
+      person.jsonl
+      decision.jsonl
+      tombstone.jsonl
+    ocfl/
+```
+
+| File | Contents |
+|---|---|
+| `bagit.txt` | `BagIt-Version: 1.0` and `Tag-File-Character-Encoding: UTF-8` |
+| `bag-info.txt` | Facts about the export for a person to read ([6.5](#65-bag-infotxt)) |
+| `manifest-sha512.txt` | The SHA-512 checksum of every file under `data/`. It is the only payload manifest. |
+| `tagmanifest-sha512.txt` | The SHA-512 checksum of `bagit.txt`, `bag-info.txt` and `manifest-sha512.txt`. Required, so that a change to those files is detected. |
+| `data/manifest.json` | What the export covers ([6.2](#62-manifestjson)) |
+| `data/chain.jsonl` | The hash chain the export covers, in order ([6.4](#64-the-hash-chain-in-an-export)) |
+| `data/context.jsonld` | A copy of this spec version's `context.jsonld` |
+| `data/records/<type>.jsonl` | The records of one type, one per line. All eight files are present; a file with no records is empty. |
+| `data/ocfl/` | The OCFL storage root with the embedded content ([7](#7-content)). Absent when `scope.content` is `omitted`. |
+
+In a records file every line is one record followed by a line feed, with no
+blank lines. A line has no white space before or after the record, so it
+does not end in a carriage return. The order of the lines has no meaning.
+
+The top level of the bag holds the four tag files and `data/`, and nothing
+else. No other file may be under `data/`, apart from what is inside
+`data/ocfl/`. Everything in the bag is a regular file or a directory: it
+holds no symbolic links. The bag MUST NOT have a `fetch.txt`: every file the
+manifests list is in the bag, so an export never depends on a download.
+
+### 6.2 manifest.json
+
+`data/manifest.json` is the file software reads to learn what an export
+holds. Its schema is `manifest.schema.json`.
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `spec_version` | yes | string | `"0.1"` |
+| `export_id` | yes | UUID | The export's identifier, a version 7 UUID |
+| `cell_id` | yes | UUID | The cell the records come from. Every record in the export has this `cell_id`. |
+| `created_at` | yes | timestamp | When the cell wrote the export. No record in the export has a `recorded_at` later than it. |
+| `actor_id` | no | UUID | The Person who ran the export |
+| `scope` | yes | object | Which records and content the export holds ([6.3](#63-scope)) |
+| `record_counts` | yes | object | For each of the eight record types, the number of records in its file |
+| `chain` | yes | object | The part of the hash chain the export covers ([6.4](#64-the-hash-chain-in-an-export)) |
+
+### 6.3 Scope
+
+`scope` has three parts.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `range` | `full` | The export covers the cell from its first record. |
+| | `incremental` | The export adds to the export named by `previous_export_id`, which is required. |
+| `content` | `included` | `data/ocfl/` holds the content of every embedded Version in the export. Not allowed with a `filter`, below. |
+| | `omitted` | The export holds records only. This is a metadata-only export. |
+| `filter` | absent | The export holds every record its range covers. |
+| | an object | The export belongs to a filtered series and may leave out records its range covers: for example those above a confidentiality level, or those a named reader cannot access. `description` says what the filter leaves out, for a person to read. |
+
+A filtered export MUST have `content` of `omitted`. An OCFL object numbers
+its versions without gaps, and its inventory lists every version. An object
+for a Document with a left-out Version would have to show that Version's
+place, and v0.1 does not define how (open question 8).
+
+**Series.** A full export and the incremental exports that build on it, each
+naming the one before as `previous_export_id`, form a series. A reader that
+holds a whole series reads the union of its records. Two incremental exports
+can name the same export, for example when a cell writes one again. They then
+belong to two series that share the exports up to that one.
+
+- A record appears in at most one export of a series.
+- Either every export of a series has a `filter` or none has.
+- Every export of a series has the same `content`. An OCFL object needs every
+  version directory from `v1`, so a series that included content in some
+  exports only would hold objects with versions missing.
+
+**What an export covers.** An export covers part of the hash chain, and it
+holds records:
+
+- A full export covers the chain from its first record. An incremental export
+  covers the chain after the `head` of the export before it. Both cover the
+  chain up to the last Event or Tombstone the cell wrote before the export,
+  so `chain.head` is the cell's chain hash at `created_at`. The chained
+  records an export holds are among those it covers, so an Event or Tombstone
+  that an earlier export of the series left out stays out of the series.
+- Of the records that are not chained, an unfiltered export holds every
+  record the cell has that is not in an earlier export of the series.
+- A filtered full export holds the records that are not chained and that its
+  filter keeps. A filtered incremental export holds, of those its filter
+  keeps, only records whose `recorded_at` is later than the `created_at` of
+  the export before it. A record that an export of a filtered series left
+  out therefore stays out of the series, whatever happens to its labels
+  later. To export it, start a new series with a full export.
+
+The `created_at` of an export is its cut point. A cell writes every later
+record with a later `recorded_at` ([3.5](#35-hash-chain)), so each record is
+on one side of it. A reader that holds the export before an incremental
+export checks that every record in the incremental export has a
+`recorded_at` later than the earlier export's `created_at`.
+
+In an incremental export with content, `data/ocfl/` holds only what was
+added ([7.4](#74-the-storage-root-of-an-incremental-export)).
+
+**What a filter may leave out.** A filter chooses whole records. A filter
+MUST keep a series readable. In these rules, "in the series so far" means in
+the export or in an earlier export of its series:
+
+- If a Version is in the export, its Document is in the series so far. If a
+  Document is in the export, its Source is in the series so far.
+- If a record is in the series so far, the export holds every `relabeled`
+  Event and every Tombstone that targets it, among the chained records the
+  export covers.
+
+The second rule takes precedence over what the filter is meant to hide. A
+record enters a filtered series in the first export written after the record
+itself, so every `relabeled` Event and Tombstone that targets it is among
+the chained records that this export and the later ones cover. A reader of
+the series therefore computes the right effective labels for every record it
+has, and does not take destroyed content for lost content.
+
+**References.** In an unfiltered export, every identifier that a record or
+`manifest.json` uses to refer to a record MUST name a record in the series so
+far. In a filtered export it MAY name a record that was left out; a reader
+reports such a reference as *not in this export*, and it is not an error.
+[8.3](#83-checks-on-one-run) lists the fields.
+
+### 6.4 The hash chain in an export
+
+`data/chain.jsonl` has one line, in chain order ([3.5](#35-hash-chain)), for
+every Event and Tombstone the export covers. Its lines are written as those of
+a records file are ([6.1](#61-layout)). Each line is one JSON object, and its
+schema is `chain.schema.json`:
+
+| Line | Meaning |
+|---|---|
+| `{"hash": …}` | An Event or Tombstone that is in the export, by its chain hash |
+| `{"omitted": …}` | An Event or Tombstone that a filter left out, by its body digest |
+
+An `omitted` line appears only in a filtered export.
+
+The `chain` object in `manifest.json` summarizes the file:
+
+| Field | Meaning |
+|---|---|
+| `base` | The chain hash of the chained record just before the first one the export covers. `null` for a full export. For an incremental export, the `head` of the export it builds on. |
+| `head` | The chain hash of the last chained record the export covers. Equal to `base` when it covers none. |
+| `length` | The number of chained records the export covers, which is the number of lines |
+| `omitted` | How many of those the export leaves out, which is the number of `omitted` lines |
+
+A reader checks the chain like this:
+
+1. Compute the chain hash of every Event and Tombstone in the export.
+2. Set *previous* to `chain.base`. For a full export, `chain.base` MUST be
+   `null`. For an incremental export, if the reader holds the export named
+   by `previous_export_id`, `chain.base` MUST equal that export's
+   `chain.head`.
+3. Take the lines of `chain.jsonl` in order.
+   - For a `hash` line: exactly one record in the export MUST have that chain
+     hash, and its `prev_hash` MUST equal *previous*. Set *previous* to the
+     hash.
+   - For an `omitted` line: the export MUST have a `filter`. Set *previous*
+     to the chain hash computed from *previous* and the line's body digest,
+     as [3.5](#35-hash-chain) defines it.
+4. At the end:
+   - *previous* MUST equal `chain.head`.
+   - Every Event and Tombstone in the export MUST have been matched by
+     exactly one line.
+   - The number of lines MUST equal `chain.length`, and the number of
+     `omitted` lines MUST equal `chain.omitted`.
+   - `chain.length` minus `chain.omitted` MUST equal the `event` and
+     `tombstone` record counts added together.
+
+The order of the lines is the chain order a reader uses for the effective
+labels and the Tombstone rules. Step 3 recomputes every chain hash from
+`chain.base` to `chain.head`, across the records the export leaves out.
+
+What the check proves depends on what the reader already holds:
+
+- The check alone shows that the export is consistent with itself. It does
+  not show that the export is the cell's real history, because someone who
+  rewrites every record can also rewrite every hash.
+- A reader who holds the cell's chain hash at the time of the export from
+  somewhere else, such as a note the cell's operator keeps or the `base` of a
+  later export, can compare it with `chain.head`. If they match and
+  `chain.base` is known to be right, the lines are the cell's chain from
+  `base` to `head`, one line for each chained record and in chain order.
+  `chain.base` is known to be right when the export is full, or when the
+  reader holds the export before it or its `chain.head`. Each Event and
+  Tombstone the export holds is then one of the cell's, unchanged and in its
+  place, and no chained record was added. The chain says nothing about the
+  other record types (open question 6).
+- A match does not show that the export holds every record its writer chose
+  to keep. Anyone who has the export can take a chained record out and
+  replace its `hash` line with an `omitted` line that gives the record's body
+  digest, and the chain hashes stay the same. Whether an export has a
+  `filter` is not covered by the chain either. A reader who needs to know
+  that nothing was taken out afterwards relies on how it received the bag,
+  such as a digest of `tagmanifest-sha512.txt` that it got separately. The
+  bag's manifests alone do not show it, because whoever changes the bag can
+  write them again.
+- An incremental export whose `chain.base` the reader cannot check may start
+  later in the chain than it says.
+- For an omitted record the reader learns its place in the chain and its body
+  digest, and nothing else. The `salt` keeps the body digest from confirming
+  a guess at the record ([3.5](#35-hash-chain)). The reader cannot check the
+  rules of this specification against a record it does not have.
+
+### 6.5 bag-info.txt
+
+`bag-info.txt` repeats a few facts from `manifest.json` for a person or an
+archive's catalogue. Software reads `manifest.json`. Where the two disagree,
+the export is invalid.
+
+| Label | Required | Value |
+|---|---|---|
+| `Bagging-Date` | yes | The first ten characters of `created_at`, which are its date |
+| `External-Identifier` | yes | `urn:uuid:` + `export_id` |
+| `Mekoria-Spec-Version` | yes | `0.1` |
+| `Mekoria-Cell-Id` | yes | `cell_id` |
+| `Mekoria-Created-At` | yes | `created_at`, character for character |
+| `Mekoria-Export-Scope` | yes | `scope.range`, then `, metadata-only` when `scope.content` is `omitted`, then `, filtered` when `scope.filter` is present: `full, metadata-only, filtered` |
+| `Payload-Oxum` | no | As RFC 8493 defines it. A writer SHOULD include it. |
+
+### 6.6 Content states
+
+A reader gives the content of every Version in an export one state. It takes
+the first row of this table that applies. Only *missing* and *corrupt* are
+errors.
+
+| State | When |
+|---|---|
+| *corrupt* | The pointer is `embedded`, `data/ocfl/` holds bytes for the Version, and their digest does not match. A Tombstone does not excuse this. |
+| *missing* | The pointer is `embedded`, the export that holds the Version has `scope.content` of `included` and holds no Tombstone that targets the Version, and `data/ocfl/` holds no bytes for it. A Tombstone in a later export does not excuse this. |
+| *intentionally destroyed* | A Tombstone targets the Version, in the series so far or in a later export of the series that the reader holds. This holds whatever the pointer's kind, and whether or not bytes are present. A reader does not need to fetch the bytes of a `referenced` pointer here. |
+| *fingerprint only* | The pointer is `fingerprint`. There is nothing to check. |
+| *unverified external* | The pointer is `referenced`, and the reader did not or could not fetch the bytes. |
+| *corrupt* | The pointer is `referenced`, the reader fetched the bytes, and their digest does not match. |
+| *verified* | The reader has the bytes and their digest matches. |
+| *intentionally omitted* | The pointer is `embedded`, and the export that holds the Version has `scope.content` of `omitted`. |
+
+The bytes of an embedded Version are in the export that holds the Version
+record ([7.3](#73-filled-and-empty-versions)), so a reader never needs an
+earlier export to find them. A filtered export has `scope.content` of `omitted`
+([6.3](#63-scope)), so none of its embedded Versions is *missing*.
+
+## 7. Content
+
+The bytes of an embedded Version are kept in an OCFL object
+([OCFL 1.1](https://ocfl.io/1.1/spec/)). OCFL gives each object numbered
+versions that are not rewritten and a JSON inventory of digests, and tools
+other than Mekoria can read and validate it.
+
+There are two places with OCFL objects, and this section defines them to
+different depths:
+
+- The storage root in an export, `data/ocfl/`. It is defined in full
+  ([7.1](#71-the-storage-root-in-an-export) to
+  [7.4](#74-the-storage-root-of-an-incremental-export)), because an export is
+  how content leaves a cell.
+- The cell's own store. Only what the records depend on is defined
+  ([7.5](#75-the-cells-own-store)).
+
+### 7.1 The storage root in an export
+
+`data/ocfl/` is an OCFL 1.1 storage root. The files in it are plaintext: an
+export is defined in the clear ([Not yet specified](#not-yet-specified)).
+
+```
+data/ocfl/
+  0=ocfl_1.1
+  ocfl_layout.json
+  extensions/
+    0007-n-tuple-omit-prefix-storage-layout/
+      config.json
+  3c75/
+    1b80/
+      3c751b80-182d-5bf6-9388-5d6b35d3b992/
+        0=ocfl_object_1.1
+        inventory.json
+        inventory.json.sha512
+        v1/
+          inventory.json
+          inventory.json.sha512
+          content/
+            見積書_v2.xlsx
+        v2/
+          inventory.json
+          inventory.json.sha512
+          content/
+            見積書_v3.xlsx
+```
+
+| File | Contents |
+|---|---|
+| `0=ocfl_1.1` | The line `ocfl_1.1` |
+| `ocfl_layout.json` | `{"extension": "0007-n-tuple-omit-prefix-storage-layout", "description": …}`. The description is free text. |
+| `extensions/0007-n-tuple-omit-prefix-storage-layout/config.json` | `{"extensionName": "0007-n-tuple-omit-prefix-storage-layout", "delimiter": ":", "tupleSize": 4, "numberOfTuples": 2, "zeroPadding": "left", "reverseObjectRoot": false}` |
+
+The layout is the OCFL community extension
+[0007](https://ocfl.github.io/extensions/0007-n-tuple-omit-prefix-storage-layout.html)
+with the configuration above. It places the object `urn:uuid:` + a Document's
+`id` in the directory named by the first four characters of the `id`, then
+the next four, then the whole `id`. A person who knows a Document's `id` can
+find its directory without a tool. The storage root holds these three files,
+the two `extensions` directories that contain the third, and the directories
+the layout makes for the objects, and nothing else. A reader compares the
+two JSON files with the table above as JSON values, so white space and the
+order of the members do not matter.
+
+### 7.2 Objects and their inventories
+
+There is one object for each Document that has an embedded Version. Its OCFL
+identifier is `urn:uuid:` + the Document's `id`, which is the `ocfl_object`
+of every embedded Version of the Document ([4.3](#43-version)).
+
+The embedded Versions of a Document name the OCFL versions `v1`, `v2` and so
+on, with no gaps and no leading zeros, in the order the cell wrote the
+Versions. Each names a different OCFL version, and `recorded_at` never
+decreases as the number rises. The order is the cell's, not the source's: if
+a connector reads an older version of a file later, that version gets the
+higher number, and an OCFL tool shows it as the object's current state.
+
+The object's inventory follows OCFL 1.1, with these values:
+
+| Key | Value |
+|---|---|
+| `id` | The object's identifier |
+| `type` | `https://ocfl.io/1.1/spec/#inventory` |
+| `digestAlgorithm` | `sha512` |
+| `head` | The highest version the object has in the series so far |
+| `contentDirectory` | Absent, so the content directory is `content` |
+| `fixity` | Absent |
+| `manifest` | One key for each digest, listing the content path of every content file with that digest, below |
+| `versions` | One block for each version from `v1` to `head`, below |
+
+The block of a version has:
+
+| Key | Value |
+|---|---|
+| `created` | The `recorded_at` of the Version that names this OCFL version, character for character |
+| `message` | The `id` of that Version |
+| `state` | One file or none, below |
+
+A version block has no `user`. An OCFL validator reports that as a warning,
+which is not an error.
+
+The object root holds `0=ocfl_object_1.1` with the line `ocfl_object_1.1`,
+`inventory.json` and its digest file `inventory.json.sha512`. Every version
+directory holds the inventory as it was when that version was the head, with
+its digest file. The head version's directory holds a byte-for-byte copy of
+the root inventory. The object root holds nothing else: an object in an export
+has no `logs` or `extensions` directory, which OCFL allows.
+
+An inventory is UTF-8 JSON that escapes only the characters RFC 8259
+requires it to escape. A file name such as `見積書_v3.xlsx` is written as
+those characters, not as `\u` escapes, which some OCFL validators reject in
+a path.
+
+### 7.3 Filled and empty versions
+
+An OCFL version is **filled** or **empty**. Which one is decided once, in the
+export that holds the Version record, and later exports of the series do not
+change it:
+
+- It is empty if a Tombstone that targets the Version is in that export. The
+  content was destroyed before the export's cut point.
+- It is filled otherwise.
+
+Three rules make the records and the bytes agree in every export:
+
+- A cell stores a Version's bytes before it writes the Version record.
+- Between destroying a Version's content and writing the Tombstone that
+  records it, a cell writes no export, and no `relabeled` Event that targets
+  the Version or its Document. The labels that allowed the destruction are
+  then the effective labels at the Tombstone's place in the chain
+  ([4.8](#48-tombstone)).
+- Until a cell has copied the files of an export, it destroys no content that
+  the export holds in a filled version.
+
+A crash can interrupt the first two. Before the cell stores another version
+of the same object, writes a `relabeled` Event that targets the Version or
+its Document, or writes an export, it repairs the gap:
+
+- If it stored a version's bytes and did not write the Version record, it
+  writes the record, or replaces the object with one that does not have that
+  version.
+- If it destroyed a Version's content and did not write the Tombstone, it
+  writes the Tombstone.
+
+With these rules and the clock rules of [3.5](#35-hash-chain), a Tombstone's
+`occurred_at` and `recorded_at` are on the same side of every export's
+`created_at`. A reader that holds an export and a Tombstone of the same cell,
+in the same series or not, checks this: if the Tombstone's `recorded_at` is
+later than the export's `created_at`, its `occurred_at` MUST be later too.
+
+OCFL 1.1 does not mention a version with an empty `state`. The validators
+ocfl-py 2.1.0 and rocfl 1.7.0 both accept one.
+
+| | Filled | Empty |
+|---|---|---|
+| `state` | `{<digest>: [<path>]}`, with the 128 hexadecimal digits of the pointer's `digest` and the pointer's `path` | `{}` |
+| Version directory | `content/<path>` holds the bytes | No `content` directory |
+| `manifest` | `<digest>` lists `<version>/content/<path>` | Nothing for this version |
+
+A filled version stores its own copy of the bytes, also when another version
+of the object has the same bytes. The manifest then lists both content paths
+under the one digest. Each Version's bytes are therefore in the export that
+holds its record, and destroying one Version's content never touches
+another's.
+
+A Tombstone written after the export does not empty the version in later
+exports of the series. The bytes are already in the earlier export, which the
+cell cannot change. The Tombstone records that the cell destroyed its own
+copy. A reader that holds both exports reports the content as *intentionally
+destroyed*, or as *corrupt* or *missing* if the bytes in the earlier export
+do not match or are not there ([6.6](#66-content-states)). Whoever holds the
+earlier export decides what to do with the copy in it.
+
+A writer chooses `path` when it writes the Version record, and every export
+uses it as a file name. It MUST therefore be a name that Linux, macOS,
+Windows and BagIt tools all accept:
+
+- at most 255 bytes in UTF-8;
+- no character below U+0020, no U+007F, U+0085, U+2028 or U+2029, and none of
+  `" * / : < > ? \ | %`;
+- not ending in a `.`, or in a space of any width: U+0020, U+00A0, U+1680,
+  U+2000 to U+200A, U+202F, U+205F or U+3000;
+- not `CON`, `PRN`, `AUX`, `NUL`, `CONIN$` or `CONOUT$`, nor `COM` or `LPT`
+  with one of `1` to `9`, `¹`, `²` or `³` after it, in any letter case, alone
+  or followed by a `.` and more.
+
+All three systems accept a `%`. It is excluded because a BagIt manifest
+writes it as `%25` (RFC 8493, section 2.1.3), and not every BagIt tool does:
+bagit-python 1.9.0 rejects a valid bag that has a `%` in a file name. It also
+rejects one with U+0085, U+2028 or U+2029 in a file name, where it ends the
+line of the manifest, or with any of the spaces above at the end of one, which
+it removes.
+
+These rules cover the name alone. By default, Windows also limits a whole
+path to 260 characters, and the directories of a bag take at least 68 of
+them, so a long `path` can fail to unpack there. A writer can choose a
+shorter one.
+
+`path` SHOULD be the Version's `filename` when that meets these rules, and
+SHOULD be in Unicode Normalization Form C, because some file systems change
+other forms. Otherwise the writer chooses another `path`, and the `filename`
+field keeps the original.
+
+For every embedded Version in a series with content, a reader checks that:
+
+- the storage root is a valid OCFL 1.1 storage root, once the exports of the
+  series are put together ([7.4](#74-the-storage-root-of-an-incremental-export));
+- the object and the version that the pointer names exist, and the version
+  block's `message` is the Version's `id`;
+- the version is filled or empty as this section requires;
+- for a filled version, the `state` has the pointer's `path` under the
+  pointer's `digest`, and the bytes have that digest.
+
+### 7.4 The storage root of an incremental export
+
+An incremental export with content holds the three storage root files of
+[7.1](#71-the-storage-root-in-an-export) and, for each object that gained a
+version in this export:
+
+- the object root's `0=ocfl_object_1.1`, `inventory.json` and
+  `inventory.json.sha512`, as they are after the new versions;
+- the directories of the new versions.
+
+It does not hold the directories of earlier versions, so `data/ocfl/` in an
+incremental export alone is in general not a valid OCFL storage root: the
+inventory of an object that had versions in an earlier export lists version
+directories and content files that are in those exports. Copying each
+export's `data/ocfl/` over the one before, in series order, gives a valid
+storage root.
+
+### 7.5 The cell's own store
+
+A cell keeps embedded content in OCFL objects of its own. They have the
+identifiers, version names and logical paths of
+[7.2](#72-objects-and-their-inventories) and
+[7.3](#73-filled-and-empty-versions), which the content pointers name. The
+stored bytes and their digests differ. So can whether a version is empty: in
+the store, a version is empty only after `content_purged`. The records
+depend on four properties of that store:
+
+- **Encryption.** The stored bytes of each embedded Version are encrypted
+  under a key that no other Version's bytes use. Two Versions with the same
+  plaintext are stored as two files under two keys.
+- **Fixity without keys.** The digests in the store's OCFL inventories cover
+  the stored, encrypted bytes, so the store can be checked for damage by
+  someone who has no key. The pointer's `digest` covers the plaintext, and
+  only someone who can decrypt the bytes can check it.
+- **`key_deleted`.** A Tombstone with this method records that the cell
+  destroyed the Version's key and every copy of the key it controls. The
+  stored bytes stay, and the object still passes OCFL validation. An export
+  written earlier still holds the plaintext
+  ([7.3](#73-filled-and-empty-versions)).
+- **`content_purged`.** A Tombstone with this method records that the cell
+  removed the stored bytes. OCFL has no operation that removes content from
+  an earlier version, so the cell replaces the object with one in which that
+  version is empty ([7.3](#73-filled-and-empty-versions)).
+
+The cipher, the form of the stored bytes and where the keys are kept are not
+part of v0.1. A cell's content is read by another system through an export.
+
+## 8. Validation
+
+A **validator** is a reader that checks exports against this document. This
+section names each check, says when a check cannot be made, and separates
+errors from gaps that are intended. It adds no rule about exports: the
+"Section" column of each table links to the rule itself.
+
+### 8.1 Input and result
+
+A validator is given one or more exports. Two bags are **copies**, and count
+as one export, if they hold the same directories, the same files with the same
+bytes, and the same names of anything else, such as a symbolic link. An export
+and its backup are an example.
+
+The validator puts the exports together into runs: in a **run**, each export
+after the first names the one before it as `previous_export_id`, and the first
+is a full export or names an export that the validator was not given. The
+validator makes every such run that cannot be made longer. Where two exports
+name the same one, there is a run for each of them, and the runs share the
+exports before. A run that starts with a full export is **whole**. The checks
+of [8.3](#83-checks-on-one-run) are made on each run, and those of
+[8.5](#85-checks-across-runs-of-one-cell) on all the runs of one cell.
+
+The validator gives one of three results:
+
+| Result | When |
+|---|---|
+| *invalid* | At least one check failed. |
+| *incomplete* | No check failed, and at least one check was not made. |
+| *valid* | Every check was made, and none failed. |
+
+- For each check that failed, a validator MUST report the check's name and
+  where it failed: the record's `id`, or the file and, in a JSON Lines file,
+  the line.
+- For each check it did not make, it MUST report the name and the reason. The
+  reasons are that the run is not whole ([8.4](#84-a-run-that-is-not-whole)),
+  that the check needs something that failed another check, that the check
+  reached a limit ([8.2](#82-validating-an-export-from-someone-else)), and
+  that the validator does not have the check or was told to leave it out.
+- A check with nothing to apply to counts as made. So does a check that needs
+  a record that a filter left out of a whole run, such as `tombstone-hold`
+  for a Tombstone whose target is not in the run. The note
+  `reference-omitted` reports the field that names the record.
+- It reports the notes of [8.6](#86-notes). A note never changes the result.
+- It SHOULD go on after a failed check and make every check it still can. One
+  fault can fail several checks: a changed content file fails `bag-checksum`,
+  `ocfl-valid` and `content-corrupt`.
+
+A result is about the exports the validator was given. A full export can be
+*valid* alone, and a later export of its series can still show a Tombstone
+that changes a content state ([6.6](#66-content-states)). The form of a
+report is not specified.
+
+If `data/manifest.json` has a `spec_version` other than `0.1`, the export
+follows another version of this specification. A validator that does not
+support that version says so and gives no result.
+
+### 8.2 Validating an export from someone else
+
+An export can come from someone the reader does not trust.
+
+- A validator MUST NOT read or write a file outside the bag because a path in
+  a manifest or an OCFL inventory, or a symbolic link, leads there.
+- A validator MUST NOT fetch a `referenced` pointer unless the person who
+  runs it asks for that. A fetch tells the other system that the export is
+  being read, and the `uri` is the export writer's choice.
+- A validator MAY set limits, such as on the size of a file or the depth of a
+  JSON value, so that an export cannot use up the machine it runs on. A check
+  that reaches a limit is not made, and the validator reports the limit.
+
+### 8.3 Checks on one run
+
+Where a check compares an export with earlier ones, "earlier" means earlier
+in the run.
+
+**The bag.**
+
+| Check | Fails when | Section |
+|---|---|---|
+| `bag-valid` | The directory is not a complete BagIt 1.0 bag: a tag file is missing or malformed, a manifest lists a file that is not there, or a file under `data/` is in no manifest. | [6](#6-export) |
+| `bag-checksum` | A file does not have the checksum that a manifest gives it. | [6.1](#61-layout) |
+| `bag-files` | A file of the layout is missing, there is a file that section 6.1 forbids, `tagmanifest-sha512.txt` does not list the three other tag files, or something in the bag is neither a regular file nor a directory. | [6.1](#61-layout) |
+| `bag-context` | `data/context.jsonld` is not the same bytes as this spec version's file. | [6.1](#61-layout) |
+| `bag-info` | A required label of `bag-info.txt` is missing or repeated, or its value disagrees with `manifest.json`. | [6.5](#65-bag-infotxt) |
+
+**The manifest and the records.**
+
+| Check | Fails when | Section |
+|---|---|---|
+| `manifest-schema` | `manifest.json` is not an I-JSON message, its schema rejects it, or a timestamp in it names a date that does not exist. | [3.2](#32-timestamps), [6.2](#62-manifestjson) |
+| `record-json` | A line of a records file is not one I-JSON object, has white space before or after it, or is blank, the file has a byte order mark, or the file is not empty and does not end with a line feed. An empty file has no lines and passes. | [2](#2-serialization), [6.1](#61-layout) |
+| `record-schema` | The schema of the file's record type rejects a record, or a timestamp in it names a date that does not exist. | [3.2](#32-timestamps), [4](#4-record-types) |
+| `record-count` | A records file does not have the number of records in `record_counts`. | [6.2](#62-manifestjson) |
+| `record-cell` | A record's `cell_id` is not the manifest's. | [6.2](#62-manifestjson) |
+| `record-time` | A record's `recorded_at` is later than the export's `created_at`. | [6.2](#62-manifestjson) |
+| `record-id-unique` | Two records have the same `id`, in one export or in two. | [2](#2-serialization), [6.3](#63-scope) |
+| `id-version` | An identifier has the wrong UUID version. Version 5: a Source, a Document, a Version, an Event or Person with a `source_id`, and an Edge decided by a rule. Version 7: `cell_id`, `export_id` and a Tombstone with a `policy.kind` of `deletion_request`. For any other record the validator cannot tell which version is right. | [3](#3-fields-every-record-carries), [3.1](#31-identifiers), [6.2](#62-manifestjson) |
+| `id-name` | The `id` of a Source, a Document, a Version, a Person with a `source_id`, an Edge decided by a rule, or a Tombstone with a version 5 `id` and a `policy.kind` of `retention` is not the one that the table in section 3.1 gives. An Event's name has a key that only the connector knows, so its `id` is not checked. | [3.1](#31-identifiers) |
+| `version-pointer` | An `embedded` pointer's `ocfl_object` is not `urn:uuid:` + the `document_id`, or its `path` is longer than 255 bytes in UTF-8. | [4.3](#43-version), [7.3](#73-filled-and-empty-versions) |
+| `version-numbers` | Two embedded Versions of a Document name the same OCFL version, `recorded_at` decreases as the number rises, or, in an unfiltered run, the numbers do not start at `v1` or have a gap. This applies also when `scope.content` is `omitted`. | [7.2](#72-objects-and-their-inventories) |
+| `edge-ends` | An Edge's `subject_id` and `object_id` are the same. | [4.4](#44-edge) |
+
+**References.** The table gives every field that names a record, and the types
+the record can have.
+
+| Field | Names |
+|---|---|
+| Document, Event and Person `source_id` | Source |
+| Version `document_id` | Document |
+| Version `access[].person_id` | Person |
+| Edge `subject_id` and `object_id` | Version |
+| Edge `decided_by.person_id` | Person |
+| Edge `evidence[].record_id` | Any type |
+| Event `actor_id` and `recipients[]` | Person |
+| Event `target_id` | Version or Document; any type when `action` is `relabeled` |
+| Decision `subject_id` | Version, Document or Event |
+| Decision `reason.stated_by` | Person |
+| Decision `reason.evidence[].record_id` | Any type |
+| Tombstone `target_id` | Version |
+| Tombstone `actor_id` | Person |
+| `manifest.json` `actor_id` | Person |
+
+| Check | Fails when | Section |
+|---|---|---|
+| `reference-found` | In an unfiltered export, a field names a record that is not in the series so far. | [6.3](#63-scope) |
+| `reference-type` | The record a field names has a type the table does not give. | [4](#4-record-types) |
+| `filter-parent` | In a filtered export, a Version's Document or a Document's Source is not in the series so far. | [6.3](#63-scope) |
+
+**The hash chain.** These checks are the reader's check of
+[6.4](#64-the-hash-chain-in-an-export) and the rules of
+[3.5](#35-hash-chain).
+
+| Check | Fails when | Section |
+|---|---|---|
+| `chain-schema` | A line of `chain.jsonl` is not one I-JSON object that its schema accepts, or the file breaks a rule that `record-json` checks for a records file. | [6.4](#64-the-hash-chain-in-an-export) |
+| `chain-base` | `chain.base` is not `null` in a full export, or is not the `chain.head` of the export before in an incremental one. | [6.4](#64-the-hash-chain-in-an-export) |
+| `chain-match` | A `hash` line does not match exactly one Event or Tombstone in the export, or one of those records is not matched by exactly one line. | [6.4](#64-the-hash-chain-in-an-export) |
+| `chain-link` | A record's `prev_hash` is not the chain hash before its line. | [6.4](#64-the-hash-chain-in-an-export) |
+| `chain-head` | The last chain hash is not `chain.head`. | [6.4](#64-the-hash-chain-in-an-export) |
+| `chain-count` | `chain.length`, `chain.omitted` or the record counts disagree with the lines. | [6.4](#64-the-hash-chain-in-an-export) |
+| `chain-omitted` | There is an `omitted` line in an export with no `filter`. | [6.4](#64-the-hash-chain-in-an-export) |
+| `chain-time` | A chained record's `recorded_at` is earlier than that of a chained record before it. | [3.5](#35-hash-chain) |
+| `chain-known-head` | The person who runs the validator gave it the cell's chain hash at the time of an export, and that export's `chain.head` is another. | [6.4](#64-the-hash-chain-in-an-export) |
+
+**Labels and Tombstones.** `relabel-target`, `tombstone-hold`,
+`tombstone-policy` and `tombstone-early` use chain order, so they are not
+made on a run in which a chain check failed.
+
+| Check | Fails when | Section |
+|---|---|---|
+| `relabel-names` | A label name is in both `set` and `unset`. | [4.5](#45-event) |
+| `relabel-target` | A `relabeled` Event targets itself or a record that was not written yet, or gives a `hold` label to a record that is not a Version or a Document. | [4.5](#45-event) |
+| `tombstone-time` | A Tombstone's `occurred_at`, or its target's `recorded_at`, is later than the Tombstone's `recorded_at`. | [4.8](#48-tombstone) |
+| `tombstone-hold` | The target Version or its Document has a `hold` label at the Tombstone's place in the chain. | [4.8](#48-tombstone) |
+| `tombstone-policy` | `policy.kind` is `retention`, and the target has no `retention` label there or the label's `policy` is not the `reference`. | [4.8](#48-tombstone) |
+| `tombstone-early` | `policy.kind` is `retention`, and the Tombstone's `recorded_at` is earlier than the label's `delete_after`. | [4.8](#48-tombstone) |
+
+**The series.**
+
+| Check | Fails when | Section |
+|---|---|---|
+| `series-links` | Two exports that are not copies ([8.1](#81-input-and-result)) have one `export_id`, or the `previous_export_id` links of an export lead back to it. This check is made on all the exports given, before they are put into runs. | [6.2](#62-manifestjson), [6.3](#63-scope) |
+| `series-cell` | An export and the one before it have different `cell_id`s. | [6.3](#63-scope) |
+| `series-scope` | One of them has a `filter` and the other has none, or their `content` differs. | [6.3](#63-scope) |
+| `series-time` | An export's `created_at` is earlier than that of the one before it, or a record in it has a `recorded_at` that is not later than the earlier `created_at`. | [3.5](#35-hash-chain), [6.3](#63-scope) |
+
+**The content.** These checks apply to a run whose `scope.content` is
+`included`, except `content-corrupt`, which also applies to a `referenced`
+pointer the validator fetched.
+
+| Check | Fails when | Section |
+|---|---|---|
+| `ocfl-valid` | The storage roots of the run, put together in order, are not a valid OCFL 1.1 storage root. | [7.3](#73-filled-and-empty-versions), [7.4](#74-the-storage-root-of-an-incremental-export) |
+| `ocfl-layout` | The three files of the storage root are not as section 7.1 gives them, an object is not where the layout places it, an export does not hold the three files that section 7.4 asks for in the root of each object that gained a version, as they are after its new versions, or an export's storage root holds something else, such as the directory of a version that an earlier export holds. | [7.1](#71-the-storage-root-in-an-export), [7.4](#74-the-storage-root-of-an-incremental-export) |
+| `ocfl-inventory` | An inventory has a value that section 7.2 does not give, or escapes a character it need not. Or a version directory has no inventory, or one that is not the inventory as it was when that version was the head. | [7.2](#72-objects-and-their-inventories) |
+| `ocfl-versions` | The embedded Versions of a Document and the OCFL versions of its object do not match one to one. | [7.2](#72-objects-and-their-inventories) |
+| `ocfl-state` | A version is filled where it must be empty or the reverse, or its `state` is not the pointer's `path` under the pointer's `digest`. | [7.3](#73-filled-and-empty-versions) |
+| `content-missing` | A Version's content state is *missing*. | [6.6](#66-content-states) |
+| `content-corrupt` | A Version's content state is *corrupt*. | [6.6](#66-content-states) |
+
+### 8.4 A run that is not whole
+
+A reader can hold an incremental export and not the exports before it. The
+validator still checks what it has. It does not make these checks, and the
+result is therefore *incomplete* or *invalid*, never *valid*:
+
+- `chain-base`, `series-cell`, `series-scope` and `series-time`, for the first
+  export of the run;
+- `reference-found`, `reference-type` and `filter-parent`, for a field that
+  names a record the run does not hold. The record can be in an export the
+  reader does not have;
+- `record-id-unique`, against the exports the reader does not have;
+- `chain-time`, against the chained records of those exports;
+- the checks on labels and Tombstones, for a target or a target's Document
+  that the run does not hold;
+- `version-numbers` and the `ocfl-` checks, for a Document that the run does
+  not hold, against its Versions in exports the reader does not have. An
+  unfiltered run that holds a Document holds all its Versions up to the run's
+  last export, because a Document is never in a later export than its
+  Versions.
+
+For a record the run does hold, the effective labels are always known. A
+`relabeled` Event is written after its target, so it is in the export that
+holds the target or in a later one.
+
+### 8.5 Checks across runs of one cell
+
+A reader can hold two series of one cell, for example a full export from each
+month. Each then checks the other. The chain hashes of a run, in order, are
+its first `chain.base`, which is `null` in a whole run, and the one that each
+line of its `chain.jsonl` files gives, `omitted` lines included.
+`cell-chain`, `cell-chain-kept` and `cell-filter-kept` are not made on a run
+in which a chain check failed.
+
+| Check | Fails when | Section |
+|---|---|---|
+| `cell-record` | Two records in different runs have the same `id` and are not the same JSON value. A record is never rewritten. | [2](#2-serialization) |
+| `cell-record-kept` | A whole, unfiltered run does not have a record that another run has, and the record's `recorded_at` is not later than the `created_at` of the first run's last export. Such a run holds every record the cell wrote up to that time. | [2](#2-serialization), [6.3](#63-scope) |
+| `cell-chain` | One chain hash, or `null`, is followed by different chain hashes in two runs. A cell has one chain. | [3.5](#35-hash-chain) |
+| `cell-chain-kept` | A whole run whose last export has the `created_at` *T* does not have a chain hash that it must have: the `chain.head` of any export with a `created_at` not later than *T*, or the chain hash of any Event or Tombstone with a `recorded_at` not later than *T*. | [3.5](#35-hash-chain), [6.3](#63-scope) |
+| `cell-filter-kept` | An `omitted` line of a filtered run has the body digest of a `relabeled` Event or a Tombstone that another run has, and the filtered run has the record it targets. | [6.3](#63-scope) |
+| `cell-destroyed` | A Tombstone has a `recorded_at` later than an export's `created_at` and an `occurred_at` that is not. This check is also made inside one run. | [7.3](#73-filled-and-empty-versions) |
+
+### 8.6 Notes
+
+These are intended gaps or facts for the person who reads the report. None is
+an error.
+
+| Note | Meaning | Section |
+|---|---|---|
+| `content-destroyed` | A Version's content state is *intentionally destroyed*. | [6.6](#66-content-states) |
+| `content-fingerprint` | The state is *fingerprint only*. | [6.6](#66-content-states) |
+| `content-external` | The state is *unverified external*. | [6.6](#66-content-states) |
+| `content-omitted` | The state is *intentionally omitted*. | [6.6](#66-content-states) |
+| `reference-omitted` | In a filtered export, a field names a record that the run does not hold: it is *not in this export*. | [6.3](#63-scope) |
+| `ocfl-warning` | An OCFL validator gave a warning, such as the one for a version with no `user`. | [7.2](#72-objects-and-their-inventories) |
+
+A validator MAY add notes of its own, for example where an export departs
+from a SHOULD.
+
+### 8.7 What a valid export does not show
+
+Some rules bind the writer, and an export does not hold what a reader would
+need to check them. A validator cannot tell:
+
+- whether the export is the cell's real history, unless the reader has the
+  cell's chain hash from somewhere else and gives it to the validator
+  (`chain-known-head`);
+- whether a record outside the chain was changed or removed, unless the
+  reader holds another export of the cell that has it (open question 6);
+- whether a filter left out a `relabeled` Event or a Tombstone that targets a
+  record in the series, which section 6.3 forbids. The validator sees only an
+  `omitted` line, unless another run has the record (`cell-filter-kept`);
+- in a filtered run, whether a check that needs a record the filter left out
+  would pass. The note `reference-omitted` shows where that is so;
+- whether text was kept as the source gave it, whether a `salt` is random,
+  and whether an `occurred_at` is true;
+- whether a record that was read from a source has the `source_id` it must
+  have, and whether the name behind a version 5 `id` is right where `id-name`
+  does not cover it;
+- whether a cell wrote a `relabeled` Event between destroying content and
+  writing the Tombstone ([7.3](#73-filled-and-empty-versions));
+- whether the cell destroyed what a Tombstone says it destroyed, or anything
+  else about the cell's own store ([7.5](#75-the-cells-own-store)).
+
+## Not yet specified
+
+v0.1 leaves these parts open:
+
+- **Encryption in the cell's store:** the cipher, the form of the stored
+  bytes and where the keys are kept ([7.5](#75-the-cells-own-store)).
+- **Export encryption:** an export is defined here in the clear. Encrypting
+  one with the customer's key, for storage or transfer, wraps the whole bag
+  and is not specified.
+
+## Open questions
+
+1. **Plaintext digest.** A content pointer's `digest` covers the plaintext, so
+   anyone who holds a candidate file can confirm the cell stored it. A keyed
+   hash would prevent that and would also stop two cells from comparing
+   digests.
+2. **Filters are described in prose only.** `scope.filter` says that records
+   were left out and describes them for a person. A reader cannot tell from
+   the export which rule chose them. A filtered export also discloses how
+   many chained records it left out, where they sit in the chain, and a
+   digest of each.
+3. **Sources and Persons that change.** A record is immutable and its
+   identifier is deterministic, so v0.1 cannot record that a connector was
+   upgraded or that a person's display name changed. The Source record keeps
+   the connector version it was first written with.
+4. **The same person in two Sources.** Two Sources produce two Person records
+   for one human. v0.1 has no record that links them.
+5. **Duplicates as derivations.** The context maps every Edge to
+   `prov:Derivation`, including `duplicate_of` and `near_duplicate_of`. PROV
+   has `prov:alternateOf` for two entities that present the same thing, and a
+   PROV reader takes a derivation to have a direction that duplicates lack.
+6. **What the chain covers.** Only Events and Tombstones are in the hash
+   chain, so a reader cannot detect that a Decision, Edge or Version record
+   was removed.
+7. **Record identifiers as IRIs.** A bare UUID becomes a relative IRI in
+   JSON-LD. Writing identifiers as `urn:uuid:` IRIs would remove the need for a
+   base IRI and would make every reference longer.
+8. **Content in a filtered export.** A filtered export holds records only.
+   To carry content, the object of a Document with a left-out Version could
+   give that Version an empty OCFL version, as
+   [7.3](#73-filled-and-empty-versions) does for destroyed content. The export
+   would then disclose how many embedded Versions each Document has.
+9. **A Version whose bytes matter later.** A Version's content pointer is
+   fixed when the record is written. v0.1 cannot record that a Version first
+   kept as a fingerprint was embedded afterwards.
+10. **Tool support for the layout.** Not every OCFL tool knows the layout
+    extension 0007. Of three validators tried on a storage root built as
+    section 7 says, rocfl 1.7.0 accepted all of it, ocfl-py 2.1.0 validated
+    the objects and rejected the layout as unknown, and gocfl 2.0.5 failed.
+    rocfl finds an object through the layout, but its `validate` command also
+    accepts an object in a directory that the layout does not give.
+    The extension 0004 is more widely supported, and it names an object's
+    directory by a hash, so a person cannot find a Document's directory from
+    its `id`.

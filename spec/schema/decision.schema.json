@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/decision.schema.json",
+  "title": "Decision",
+  "description": "What was decided about a record, and why. A Mekoria extension with no PROV equivalent.",
+  "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
+  "properties": {
+    "type": { "const": "decision" },
+    "labels": { "$ref": "common.schema.json#/$defs/no_hold" },
+    "subject_id": {
+      "description": "The Version, Document or Event the decision is about.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "statement": {
+      "description": "What was decided.",
+      "$ref": "common.schema.json#/$defs/text"
+    },
+    "reason": {
+      "oneOf": [
+        { "$ref": "#/$defs/stated_reason" },
+        { "$ref": "#/$defs/inferred_reason" }
+      ]
+    }
+  },
+  "required": ["subject_id", "statement", "reason"],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "stated_reason": {
+      "description": "A reason a person gave.",
+      "type": "object",
+      "properties": {
+        "kind": { "const": "stated" },
+        "text": { "$ref": "common.schema.json#/$defs/text" },
+        "stated_by": {
+          "description": "The Person who gave the reason.",
+          "$ref": "common.schema.json#/$defs/uuid"
+        }
+      },
+      "required": ["kind", "text", "stated_by"],
+      "additionalProperties": false
+    },
+    "inferred_reason": {
+      "description": "A reason software worked out from evidence.",
+      "type": "object",
+      "properties": {
+        "kind": { "const": "inferred" },
+        "text": { "$ref": "common.schema.json#/$defs/text" },
+        "evidence": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/evidence" },
+          "minItems": 1
+        },
+        "confidence": {
+          "enum": ["low", "medium", "high"]
+        }
+      },
+      "required": ["kind", "text", "evidence", "confidence"],
+      "additionalProperties": false
+    }
+  }
+}

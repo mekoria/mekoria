@@ -1,0 +1,44 @@
+@prefix mek:  <https://mekoria.dev/ns#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+# How the record types of Mekoria spec v0.1 relate to W3C PROV.
+# context.jsonld maps record fields to these terms.
+
+mek:Source a rdfs:Class ;
+    rdfs:label "Source" ;
+    rdfs:comment "One account in one source system, read by one connector." .
+
+mek:Document a rdfs:Class ;
+    rdfs:subClassOf prov:Entity ;
+    rdfs:label "Document" ;
+    rdfs:comment "The logical thing that exists across versions, in one Source." .
+
+mek:Version a rdfs:Class ;
+    rdfs:subClassOf prov:Entity ;
+    rdfs:label "Version" ;
+    rdfs:comment "One version of a Document. A prov:specializationOf its Document." .
+
+mek:Edge a rdfs:Class ;
+    rdfs:subClassOf prov:Derivation ;
+    rdfs:label "Edge" ;
+    rdfs:comment "A qualified derivation between two Versions." .
+
+mek:Event a rdfs:Class ;
+    rdfs:subClassOf prov:Activity ;
+    rdfs:label "Event" ;
+    rdfs:comment "Something a person did to a Document or Version, or a change to a record's labels." .
+
+mek:Person a rdfs:Class ;
+    rdfs:subClassOf prov:Agent ;
+    rdfs:label "Person" ;
+    rdfs:comment "Someone who acts on, receives or can read documents." .
+
+mek:Decision a rdfs:Class ;
+    rdfs:label "Decision" ;
+    rdfs:comment "What was decided about a record, and why. No PROV equivalent." .
+
+mek:Tombstone a rdfs:Class ;
+    rdfs:subClassOf prov:Activity ;
+    rdfs:label "Tombstone" ;
+    rdfs:comment "The deliberate destruction of a Version's content. It prov:invalidated the Version." .

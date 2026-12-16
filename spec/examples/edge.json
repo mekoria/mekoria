@@ -1,0 +1,16 @@
+{
+  "id": "da76c4de-af01-5788-8390-a323bede7770",
+  "type": "edge",
+  "spec_version": "0.1",
+  "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
+  "occurred_at": "2026-11-06T16:40:00+09:00",
+  "recorded_at": "2026-11-06T16:45:12+09:00",
+  "labels": {},
+  "relation": "derived_from",
+  "subject_id": "34615527-eb06-584b-ac5b-0791ce9cf5f6",
+  "object_id": "e9a2e813-b6e2-51e4-a3ba-fd33f363ec70",
+  "evidence": [
+    { "description": "Consecutive versions of the same OneDrive item." }
+  ],
+  "decided_by": { "kind": "rule", "rule": "source-version-order", "rule_version": "1" }
+}

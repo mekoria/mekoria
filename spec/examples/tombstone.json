@@ -1,0 +1,15 @@
+{
+  "id": "01a27850-45b9-7415-8a64-4231c0394f68",
+  "type": "tombstone",
+  "spec_version": "0.1",
+  "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
+  "occurred_at": "2026-12-01T00:00:00+09:00",
+  "recorded_at": "2026-12-01T00:00:04+09:00",
+  "labels": {},
+  "target_id": "e9a2e813-b6e2-51e4-a3ba-fd33f363ec70",
+  "method": "key_deleted",
+  "actor_id": "6ed73242-89da-596e-9850-79ed55a0790d",
+  "policy": { "kind": "deletion_request", "reference": "REQ-2026-031" },
+  "prev_hash": "sha512:d7fd64d67edbc26355163af15b1c7c3c819bc4ec54fb018341eb7e225c01c3c6d8d56732570ec4b18bc45df4795b7cacd8ecb1703d378ea3f9ba1feb1fddf162",
+  "salt": "f359f220abb28f8baf8c70c4c9b38f2ec254b569ced567193843b474e809c5ec"
+}

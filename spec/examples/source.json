@@ -1,0 +1,12 @@
+{
+  "id": "a6e10aaa-480f-5c58-bf8c-f7d1fa905566",
+  "type": "source",
+  "spec_version": "0.1",
+  "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
+  "occurred_at": "2026-11-02T09:00:00+09:00",
+  "recorded_at": "2026-11-02T09:00:00+09:00",
+  "labels": {},
+  "kind": "onedrive",
+  "account": "sales@example.co.jp",
+  "connector": { "name": "mekoria-onedrive", "version": "0.1.0" }
+}

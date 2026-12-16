@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/chain.schema.json",
+  "title": "Chain entry",
+  "description": "One line of data/chain.jsonl in an export. The lines list, in chain order, one entry for every chained record the export covers.",
+  "oneOf": [
+    {
+      "description": "An Event or Tombstone that is in the export, by its chain hash.",
+      "type": "object",
+      "properties": {
+        "hash": { "$ref": "common.schema.json#/$defs/digest" }
+      },
+      "required": ["hash"],
+      "additionalProperties": false
+    },
+    {
+      "description": "An Event or Tombstone that the export leaves out, by its body digest.",
+      "type": "object",
+      "properties": {
+        "omitted": { "$ref": "common.schema.json#/$defs/digest" }
+      },
+      "required": ["omitted"],
+      "additionalProperties": false
+    }
+  ]
+}

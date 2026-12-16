@@ -15,7 +15,7 @@ cannot do any of the four, and so that you can check this yourself.
 
 | Guarantee | What it means |
 |---|---|
-| **Read** | Your records and files are stored in an open, documented format: JSON Lines with JSON Schema for records, OCFL for content. The tools that read and validate them are open source and work without our system. |
+| **Read** | Your records and files are in an open, documented format: JSON Lines with JSON Schema for records, OCFL for content. Each stored file is encrypted under its own key, and you read files outside Mekoria through an export; the cipher is not specified yet (spec section 7.5). The tools that read and validate the format are open source and work without our system. |
 | **Cut-off** | The system keeps running without us. The core never asks our servers for permission to run and calls nothing outside an allowlist you can inspect. An expired license slows the system to read-only and never shuts it down. |
 | **Leave** | One command exports every record and all the content the system stores to a BagIt bag in the open format. The export and import tools are open source. |
 | **Push** | We cannot push changes to you. Releases are signed, and you pull an update when you choose. For a release built from this repository, anyone can check which public commit produced it. |

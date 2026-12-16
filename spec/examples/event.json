@@ -1,0 +1,16 @@
+{
+  "id": "5b2ecb01-8ff9-5f31-bc35-ea1a65258d36",
+  "type": "event",
+  "spec_version": "0.1",
+  "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
+  "occurred_at": "2026-11-06T17:02:31+09:00",
+  "recorded_at": "2026-11-06T17:05:00+09:00",
+  "labels": { "confidentiality": "confidential" },
+  "action": "sent_external",
+  "actor_id": "6ed73242-89da-596e-9850-79ed55a0790d",
+  "target_id": "34615527-eb06-584b-ac5b-0791ce9cf5f6",
+  "recipients": ["f9b71ad9-0828-5408-8e5d-797532511b60"],
+  "source_id": "a6e10aaa-480f-5c58-bf8c-f7d1fa905566",
+  "prev_hash": null,
+  "salt": "0474ad31d829c1dfe77d13491a20db9692fe2b98eca137fa044ca5edbddfdaf9"
+}
