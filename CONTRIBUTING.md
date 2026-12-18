@@ -41,6 +41,10 @@ uv run ty check
 uv run pytest
 ```
 
+The package opens no network connection. A test fails if the code it runs uses a
+socket, and CI also runs the installed package under `strace`, which sees native
+code and other processes too.
+
 [docs/releasing.md](docs/releasing.md) says how maintainers publish the package
 to PyPI.
 

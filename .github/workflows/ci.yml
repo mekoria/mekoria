@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Once a week, because the job `installed` takes the newest dependencies, and
+  # those change with no commit here.
+  schedule:
+    - cron: "17 3 * * 1"
   # release.yml runs these jobs for a release tag.
   workflow_call:
     outputs:
@@ -78,6 +82,8 @@ jobs:
   installed:
     needs: package
     runs-on: ubuntu-latest
+    # strace waits for every process that a command leaves running.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,17 +107,24 @@ jobs:
           site=$(echo .venv/lib/python3.*/site-packages)
           diff -r "$GITHUB_WORKSPACE/python/src/mekoria" "$site/mekoria"
           diff "$GITHUB_WORKSPACE/LICENSE" "$site"/mekoria-*.dist-info/licenses/LICENSE
-      - name: Import every module, and run the commands
+      - run: sudo apt-get update && sudo apt-get install --yes strace
+      - name: Import every module, run a connector and the commands, all with no network
         working-directory: ${{ runner.temp }}
         run: |
-          .venv/bin/python -c '
-          import importlib, pkgutil, mekoria
+          no_network() {
+            bash "$GITHUB_WORKSPACE/.github/scripts/check-no-network.sh" "$@"
+          }
+          bag="$GITHUB_WORKSPACE/spec/examples/golden-bag"
+          no_network .venv/bin/python -c '
+          import importlib, pkgutil, sys, mekoria
           for module in pkgutil.walk_packages(mekoria.__path__, "mekoria."):
               importlib.import_module(module.name)
               print(module.name)
-          '
-          bag="$GITHUB_WORKSPACE/spec/examples/golden-bag"
-          .venv/bin/mekoria --version
-          .venv/bin/mekoria validate "$bag"
-          .venv/bin/mekoria inspect "$bag"
-          .venv/bin/mekoria schema version > /dev/null
+          from mekoria.sdk.fs import FsConnector
+          print(FsConnector(sys.argv[1], account="ci").run("exports"))
+          ' "$bag"
+          no_network .venv/bin/mekoria --version
+          no_network .venv/bin/mekoria validate "$bag"
+          no_network .venv/bin/mekoria validate exports/*
+          no_network .venv/bin/mekoria inspect "$bag"
+          no_network .venv/bin/mekoria schema version > /dev/null
