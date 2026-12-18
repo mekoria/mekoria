@@ -544,7 +544,10 @@ def _write_content(
             if stored.is_filled:
                 version = records.versions[stored.id]
                 _copy(files, f"{root}/{place}", version, content)
-            inventory.write(files, f"{root}/{stored.name}")
+            # No other version directory has an inventory: each one would list
+            # every version before it. An empty version has no other file.
+            if stored.name == versions[-1].name or not stored.is_filled:
+                inventory.write(files, f"{root}/{stored.name}")
         inventory.write(files, root)
 
 

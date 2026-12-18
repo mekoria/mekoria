@@ -354,6 +354,9 @@ def test_an_object_holds_what_its_version_records_say(document):
             "message": v["id"],
             "state": state,
         }
+        # Section 7.2: no other version directory has an inventory.
+        if number < len(EMBEDDED[document]) and v["id"] not in DESTROYED:
+            continue
         inventory = found.pop(f"{name}/inventory.json")
         assert json.loads(inventory) == {
             "id": f"urn:uuid:{document}",

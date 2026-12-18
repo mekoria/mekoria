@@ -818,8 +818,6 @@ data/ocfl/
         inventory.json
         inventory.json.sha512
         v1/
-          inventory.json
-          inventory.json.sha512
           content/
             見積書_v2.xlsx
         v2/
@@ -884,11 +882,26 @@ A version block has no `user`. An OCFL validator reports that as a warning,
 which is not an error.
 
 The object root holds `0=ocfl_object_1.1` with the line `ocfl_object_1.1`,
-`inventory.json` and its digest file `inventory.json.sha512`. Every version
-directory holds the inventory as it was when that version was the head, with
-its digest file. The head version's directory holds a byte-for-byte copy of
-the root inventory. The object root holds nothing else: an object in an export
-has no `logs` or `extensions` directory, which OCFL allows.
+`inventory.json` and its digest file `inventory.json.sha512`. It holds nothing
+else: an object in an export has no `logs` or `extensions` directory, which
+OCFL allows.
+
+The directory of a version holds an inventory and its digest file in two
+cases, and otherwise holds neither:
+
+- **The version is the last one that the export adds to the object.** The
+  inventory is a byte-for-byte copy of the one that the export has in the
+  object root.
+- **The version is empty** ([7.3](#73-filled-and-empty-versions)). The
+  directory has no other file, and a bag does not keep an empty directory. The
+  inventory is the object's inventory as it was when that version was the
+  head.
+
+OCFL 1.1 says that every version directory SHOULD have an inventory. An OCFL
+validator reports each one without it as a warning, which is not an error.
+Inventories in the other version directories would only repeat parts of the
+last one, and their total size would grow with the square of the number of
+versions.
 
 An inventory is UTF-8 JSON that escapes only the characters RFC 8259
 requires it to escape. A file name such as `見積書_v3.xlsx` is written as
@@ -938,7 +951,7 @@ ocfl-py 2.1.0 and rocfl 1.7.0 both accept one.
 | | Filled | Empty |
 |---|---|---|
 | `state` | `{<digest>: [<path>]}`, with the 128 hexadecimal digits of the pointer's `digest` and the pointer's `path` | `{}` |
-| Version directory | `content/<path>` holds the bytes | No `content` directory |
+| Version directory | `content/<path>` holds the bytes | No `content` directory. The inventory of [7.2](#72-objects-and-their-inventories) and its digest file are the only files. |
 | `manifest` | `<digest>` lists `<version>/content/<path>` | Nothing for this version |
 
 A filled version stores its own copy of the bytes, also when another version
@@ -1003,7 +1016,8 @@ version in this export:
 
 - the object root's `0=ocfl_object_1.1`, `inventory.json` and
   `inventory.json.sha512`, as they are after the new versions;
-- the directories of the new versions.
+- the directories of the new versions, with an inventory where
+  [7.2](#72-objects-and-their-inventories) asks for one.
 
 It does not hold the directories of earlier versions, so `data/ocfl/` in an
 incremental export alone is in general not a valid OCFL storage root: the
@@ -1215,8 +1229,8 @@ pointer the validator fetched.
 | Check | Fails when | Section |
 |---|---|---|
 | `ocfl-valid` | The storage roots of the run, put together in order, are not a valid OCFL 1.1 storage root. | [7.3](#73-filled-and-empty-versions), [7.4](#74-the-storage-root-of-an-incremental-export) |
-| `ocfl-layout` | The three files of the storage root are not as section 7.1 gives them, an object is not where the layout places it, an export does not hold the three files that section 7.4 asks for in the root of each object that gained a version, as they are after its new versions, or an export's storage root holds something else, such as the directory of a version that an earlier export holds. | [7.1](#71-the-storage-root-in-an-export), [7.4](#74-the-storage-root-of-an-incremental-export) |
-| `ocfl-inventory` | An inventory has a value that section 7.2 does not give, or escapes a character it need not. Or a version directory has no inventory, or one that is not the inventory as it was when that version was the head. | [7.2](#72-objects-and-their-inventories) |
+| `ocfl-layout` | The three files of the storage root are not as section 7.1 gives them, an object is not where the layout places it, an export does not hold the three files that section 7.4 asks for in the root of each object that gained a version, as they are after its new versions, or an export's storage root holds something else, such as the directory of a version that an earlier export holds. An inventory or its digest file in the directory of a version that the export adds is for `ocfl-inventory`. | [7.1](#71-the-storage-root-in-an-export), [7.4](#74-the-storage-root-of-an-incremental-export) |
+| `ocfl-inventory` | An inventory has a value that section 7.2 does not give, or escapes a character it need not. Or a version directory lacks an inventory or its digest file where section 7.2 asks for them, has either of them where it does not, or has an inventory that is not the object's inventory as it was when that version was the head. | [7.2](#72-objects-and-their-inventories) |
 | `ocfl-versions` | The embedded Versions of a Document and the OCFL versions of its object do not match one to one. | [7.2](#72-objects-and-their-inventories) |
 | `ocfl-state` | A version is filled where it must be empty or the reverse, or its `state` is not the pointer's `path` under the pointer's `digest`. | [7.3](#73-filled-and-empty-versions) |
 | `content-missing` | A Version's content state is *missing*. | [6.6](#66-content-states) |
@@ -1277,7 +1291,7 @@ an error.
 | `content-external` | The state is *unverified external*. | [6.6](#66-content-states) |
 | `content-omitted` | The state is *intentionally omitted*. | [6.6](#66-content-states) |
 | `reference-omitted` | In a filtered export, a field names a record that the run does not hold: it is *not in this export*. | [6.3](#63-scope) |
-| `ocfl-warning` | An OCFL validator gave a warning, such as the one for a version with no `user`. | [7.2](#72-objects-and-their-inventories) |
+| `ocfl-warning` | An OCFL validator gave a warning, such as the one for a version with no `user` or for a version directory with no inventory. | [7.2](#72-objects-and-their-inventories) |
 
 A validator MAY add notes of its own, for example where an export departs
 from a SHOULD.

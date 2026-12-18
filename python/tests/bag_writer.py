@@ -66,6 +66,7 @@ def write_object(
         "versions": {},
     }
     write(directory / "0=ocfl_object_1.1", "ocfl_object_1.1\n")
+    last = [record["id"] for record in versions if record["id"] in new][-1]
     for record in versions:
         pointer = record["content"]
         name, path = pointer["version"], pointer["path"]
@@ -85,7 +86,8 @@ def write_object(
             "message": record["id"],
             "state": state,
         }
-        if record["id"] in new:
+        # Section 7.2: only these version directories have an inventory.
+        if record["id"] == last or record["id"] in new & empty:
             write_inventory(directory / name, inventory)
     write_inventory(directory, inventory)
 

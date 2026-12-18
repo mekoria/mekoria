@@ -228,6 +228,8 @@ def test_content_is_not_blamed_for_a_record_that_cannot_be_read(is_destroyed, tm
 
     assert "record-json" in names(report.failed)
     assert not any(name.startswith("ocfl-") for name in names(report.failed))
+    skipped = {"ocfl-inventory", "ocfl-versions", "ocfl-state"}
+    assert skipped <= names(report.not_made)
 
 
 def test_an_object_with_more_than_nine_versions(tmp_path):

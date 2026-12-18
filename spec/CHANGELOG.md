@@ -41,7 +41,9 @@ No spec version is published yet. The first is `spec-v0.1`. Drafted so far:
   store. An embedded Version's pointer names the OCFL version as `v1`, `v2`
   and so on, with no leading zero, and its `path` is one file name that
   Linux, macOS, Windows and BagIt tools accept. It has no line separator and
-  does not end in a space of any width.
+  does not end in a space of any width. A version directory has a copy of the
+  object's inventory only if the version is the last one that an export adds to
+  the object, or is empty.
 - Validation: a name for each check that a validator makes, the results
   *valid*, *invalid* and *incomplete*, the checks that two exports of one
   cell allow, the notes that are not errors, and what a valid export does not

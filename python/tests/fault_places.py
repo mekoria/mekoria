@@ -192,8 +192,28 @@ inventory_with_another_message
 inventory_with_an_escape
     ocfl-inventory 0 data/ocfl/prices/inventory.json
     ocfl-inventory 0 data/ocfl/prices/v1/inventory.json
-version_without_its_inventory
+last_version_without_its_inventory
+    ocfl-inventory 0 data/ocfl/quote/v2/inventory.json
+last_version_of_an_earlier_export_without_its_inventory
     ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
+empty_version_without_its_inventory
+    ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
+    ocfl-valid 0 data/ocfl/quote/v1
+two_versions_without_their_inventories
+    ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
+    ocfl-inventory 1 data/ocfl/quote/v2/inventory.json
+last_version_without_the_digest_of_its_inventory
+    ocfl-inventory 0 data/ocfl/quote/v2/inventory.json.sha512
+    ocfl-valid 0 data/ocfl/quote/v2/inventory.json.sha512
+inventory_in_a_version_before_the_last
+    ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
+digest_of_an_inventory_in_a_version_before_the_last
+    ocfl-inventory 0 data/ocfl/quote/v1/inventory.json.sha512
+    ocfl-valid 0 data/ocfl/quote/v1/inventory.json.sha512
+inventory_in_a_version_before_the_last_of_an_earlier_export
+    ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
+inventory_in_a_version_before_the_last_of_a_later_export
+    ocfl-inventory 1 data/ocfl/quote/v2/inventory.json
 object_is_gone
     content-missing 0 prices_1
     ocfl-layout 0 data/ocfl/prices/0=ocfl_object_1.1
@@ -202,6 +222,23 @@ object_is_gone
     ocfl-versions 0 prices
 destroyed_content_is_still_there
     ocfl-state 0 quote_1
+destroyed_content_before_the_last_version_is_still_there
+    ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
+    ocfl-state 0 quote_1
+version_before_the_last_is_empty_with_no_tombstone
+    content-missing 0 quote_1
+    ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
+    ocfl-state 0 quote_1
+last_version_without_its_record
+    ocfl-layout 0 data/ocfl/quote/inventory.json
+    ocfl-versions 0 data/ocfl/quote/inventory.json
+wrong_inventories_before_versions_without_their_records
+    ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
+    ocfl-inventory 0 data/ocfl/quote/v4/inventory.json
+    ocfl-layout 0 data/ocfl/quote/inventory.json
+    ocfl-valid 0 data/ocfl/quote/v4
+    ocfl-versions 0 data/ocfl/quote/inventory.json
+    version-numbers 0 version
 content_gone_before_its_tombstone
     content-missing 0 quote_1
     ocfl-valid 0 data/ocfl/quote/v1/content/見積書.txt

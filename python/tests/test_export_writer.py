@@ -307,6 +307,41 @@ def test_a_document_with_over_nine_versions(cell, tmp_path):
     assert list(versions) == [f"v{number}" for number in range(1, 13)]
 
 
+def test_the_version_directories_that_have_an_inventory(cell, tmp_path):
+    """The last version of each export, and the one whose content was destroyed."""
+
+    def found(export: Export) -> dict[str, set[str]]:
+        files = export.path.glob("data/ocfl/*/*/*/v*/*")
+        names: dict[str, set[str]] = {}
+        for path in files:
+            names.setdefault(path.parent.name, set()).add(path.name)
+        return names
+
+    versions = [cell.version(cell.quote, str(n), b"%d" % n) for n in range(1, 5)]
+    cell.destroy(cell.person_1, versions[1])
+    first = cell.send(tmp_path / "first")
+    cell.clock += DAY
+    for number in (5, 6):
+        cell.version(cell.quote, str(number), b"%d" % number)
+    second = cell.send(
+        tmp_path / "second", cell.after(first), previous=Series([first.path])
+    )
+
+    copy = {"inventory.json", "inventory.json.sha512"}
+    assert found(first) == {
+        "v1": {"content"},
+        "v2": copy,
+        "v3": {"content"},
+        "v4": {"content"} | copy,
+    }
+    assert found(second) == {"v5": {"content"}, "v6": {"content"} | copy}
+    for export, last in ((first, "v4"), (second, "v6")):
+        [root] = export.path.glob("data/ocfl/????/????/*")
+        for name in copy:
+            assert (root / name).read_bytes() == (root / last / name).read_bytes()
+    assert validate([first.path, second.path]).result == "valid"
+
+
 def test_the_files_are_written_beside_the_export(cell, tmp_path):
     # A rename to another file system fails.
     cell.version(cell.quote, "1", b"one")

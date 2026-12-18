@@ -5,7 +5,7 @@ from bisect import bisect_left
 from collections.abc import Set
 from functools import cached_property
 from hashlib import sha512
-from itertools import islice
+from itertools import islice, pairwise
 from typing import NamedTuple
 
 from mekoria.bag import (
@@ -220,7 +220,7 @@ class _Root:
                 export = self.run.exports[self.run.place[versions[0]["id"]]]
                 self.report.fail("ocfl-versions", export.path, document, message)
         if not self.run.is_complete:
-            checks = ("ocfl-versions", "ocfl-state")
+            checks = ("ocfl-inventory", "ocfl-versions", "ocfl-state")
             self.report.skip(checks, self.last, UNREADABLE)
 
     def _named_by_inventory(self, root: str) -> str:
@@ -448,14 +448,35 @@ class _Root:
                 if len(digests) > 1:
                     message = f"it is not the same bytes as the one of {head}"
                     self._fail_in(export, path, message)
+        # The blocks are in the order of the versions, so the last one of each
+        # export stays. There are none if a record could not be read: then any
+        # version can be empty, or the last one.
+        place = self.run.place
+        ends = {place[said.records[name]["id"]]: name for name in said.blocks}
+        empty = {name for name, block in said.blocks.items() if not block["state"]}
+        needed = empty.union(ends.values())
+        # A version with no record is for ocfl-versions. The one before it is
+        # perhaps not the last one of its export.
+        before = {name for name, after in pairwise(order) if after not in said.blocks}
+        unknown = before.intersection(ends.values()) - empty
         for name in newest["versions"]:
             path = join(join(root, name), INVENTORY)
-            if path not in self.tree.files:
-                fail(path, "the version directory has no inventory")
+            if path in self.tree.files:
+                bag, full = self.tree.files[path]
+                export = self.run.exports[self.position_of_bag[id(bag)]]
+                compare(export, full, self._read(export, full), name)
+            if name not in said.blocks or name in unknown:
                 continue
-            bag, full = self.tree.files[path]
-            export = self.run.exports[self.position_of_bag[id(bag)]]
-            compare(export, full, self._read(export, full), name)
+            pair = (path, join(join(root, name), SIDECAR))
+            wrong = [
+                one for one in pair if (one in self.tree.files) != (name in needed)
+            ]
+            if wrong and name in needed:
+                why = "empty" if name in empty else "the last version of its export"
+                fail(wrong[0], f"this file is missing: {name} is {why}")
+            elif wrong:
+                why = "not empty, and not the last version of its export"
+                fail(wrong[0], f"this file must not be there: {name} is {why}")
 
     def _fail_in(self, export: Export, path: str, message: str) -> None:
         self.report.fail("ocfl-inventory", export.path, path, message)
@@ -659,8 +680,8 @@ def _manifest_of(versions: dict[str, dict]) -> dict[str, list[str]]:
 def _is_as_it_was(own, newest: dict, names: list[str], count: int) -> bool:
     """Tell whether an inventory is the newest one, as it was with count versions.
 
-    Every version has an inventory, so this must not take longer than the size of
-    that inventory. It ends at the first difference, and starts with the sizes.
+    Every version can have an inventory, so this must not take longer than the size
+    of that inventory. It ends at the first difference, and starts with the sizes.
     """
     fixed = ("id", "type", "digestAlgorithm")
     if (

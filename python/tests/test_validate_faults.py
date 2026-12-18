@@ -906,14 +906,102 @@ def inventory_with_an_escape(s):
     return paths
 
 
+def without_inventory_of(s, paths: list[Path], number: int, name: str) -> list[Path]:
+    """Remove the inventory of a version of the quote from one of the exports."""
+    for file in ("inventory.json", "inventory.json.sha512"):
+        (object_of(paths[number], s.quote) / name / file).unlink()
+    seal(paths[number])
+    return paths
+
+
+def with_inventory_of(s, path: Path, name: str) -> None:
+    """Add the inventory of a version of the quote, as it was at that version."""
+    directory = object_of(path, s.quote)
+    inventory = json.loads((directory / "inventory.json").read_text(encoding="utf-8"))
+    count = int(name[1:])
+    versions = dict(list(inventory["versions"].items())[:count])
+    manifest = {
+        digest: [path for path in paths if path.split("/")[0] in versions]
+        for digest, paths in inventory["manifest"].items()
+    }
+    manifest = {digest: paths for digest, paths in manifest.items() if paths}
+    inventory |= {"head": name, "manifest": manifest, "versions": versions}
+    write_inventory(directory / name, inventory)
+    seal(path)
+
+
 @fault("ocfl-inventory")
-def version_without_its_inventory(s):
+def last_version_without_its_inventory(s):
+    later(s)
+    return without_inventory_of(s, [s.cell.export().path], 0, "v2")
+
+
+@fault("ocfl-inventory")
+def last_version_of_an_earlier_export_without_its_inventory(s):
+    """The export after it adds a version, so v1 is not the last of the series."""
+    return without_inventory_of(s, series(s), 0, "v1")
+
+
+@fault("ocfl-inventory", "ocfl-valid")
+def empty_version_without_its_inventory(s):
+    """A bag does not keep the directory, which then has no file."""
+    s.cell.destroy(s.sato, s.quote_1)
+    later(s)
+    paths = without_inventory_of(s, [s.cell.export().path], 0, "v1")
+    (object_of(paths[0], s.quote) / "v1").rmdir()
+    return paths
+
+
+@fault("ocfl-inventory")
+def two_versions_without_their_inventories(s):
+    return without_inventory_of(s, without_inventory_of(s, series(s), 0, "v1"), 1, "v2")
+
+
+@fault("ocfl-inventory", "ocfl-valid")
+def last_version_without_the_digest_of_its_inventory(s):
     later(s)
     path = s.cell.export().path
-    for name in ("inventory.json", "inventory.json.sha512"):
-        (object_of(path, s.quote) / "v1" / name).unlink()
+    (object_of(path, s.quote) / "v2/inventory.json.sha512").unlink()
     seal(path)
     return [path]
+
+
+@fault("ocfl-inventory")
+def inventory_in_a_version_before_the_last(s):
+    later(s)
+    path = s.cell.export().path
+    with_inventory_of(s, path, "v1")
+    return [path]
+
+
+@fault("ocfl-inventory", "ocfl-valid")
+def digest_of_an_inventory_in_a_version_before_the_last(s):
+    """rocfl 1.7.0 accepts this one."""
+    [path] = inventory_in_a_version_before_the_last(s)
+    (object_of(path, s.quote) / "v1/inventory.json").unlink()
+    seal(path)
+    return [path]
+
+
+@fault("ocfl-inventory")
+def inventory_in_a_version_before_the_last_of_an_earlier_export(s):
+    later(s)
+    first = s.cell.export()
+    s.cell.clock += DAY
+    s.quote_3 = s.cell.version(s.quote, "3", b"quote 3")
+    second = s.cell.export(first)
+    with_inventory_of(s, first.path, "v1")
+    return [first.path, second.path]
+
+
+@fault("ocfl-inventory")
+def inventory_in_a_version_before_the_last_of_a_later_export(s):
+    first = s.cell.export()
+    later(s)
+    s.quote_3 = s.cell.version(s.quote, "3", b"quote 3")
+    second = s.cell.export(first)
+    with_inventory_of(s, second.path, "v2")
+    return [first.path, second.path]
 
 
 @fault("ocfl-versions", "ocfl-layout", "content-missing")
@@ -928,18 +1016,76 @@ def object_is_gone(s):
     return paths
 
 
+def with_the_quote_of(s, other: HonestCell) -> list[Path]:
+    """Export the cell, with the object of the quote that another cell exports."""
+    path = s.cell.export().path
+    other.directory = s.cell.directory / "other"
+    shutil.rmtree(object_of(path, s.quote))
+    shutil.copytree(object_of(other.export().path, s.quote), object_of(path, s.quote))
+    seal(path)
+    return [path]
+
+
 @fault("ocfl-state")
 def destroyed_content_is_still_there(s):
-    filled = copy.deepcopy(s.cell)
+    with_no_tombstone = copy.deepcopy(s.cell)
     s.cell.destroy(s.sato, s.quote_1)
-    export = s.cell.export()
-    # The object as it would be with no Tombstone.
-    filled.directory = s.cell.directory / "filled"
-    before = object_of(filled.export().path, s.quote)
-    shutil.rmtree(object_of(export.path, s.quote))
-    shutil.copytree(before, object_of(export.path, s.quote))
-    seal(export.path)
-    return [export.path]
+    return with_the_quote_of(s, with_no_tombstone)
+
+
+@fault("ocfl-state", "ocfl-inventory")
+def destroyed_content_before_the_last_version_is_still_there(s):
+    """The Tombstone makes v1 empty, and an empty version has an inventory."""
+    later(s)
+    return destroyed_content_is_still_there(s)
+
+
+@fault("ocfl-state", "ocfl-inventory", "content-missing")
+def version_before_the_last_is_empty_with_no_tombstone(s):
+    """Its inventory must not be there, because the version must be filled."""
+    later(s)
+    with_a_tombstone = copy.deepcopy(s.cell)
+    with_a_tombstone.destroy(s.sato, s.quote_1)
+    return with_the_quote_of(s, with_a_tombstone)
+
+
+def without_records_of(path: Path, *versions: dict) -> None:
+    """Remove Version records from an export, and leave their content."""
+    ids = {version["id"] for version in versions}
+
+    def drop(records):
+        records[:] = [record for record in records if record["id"] not in ids]
+
+    def count(manifest):
+        manifest["record_counts"]["version"] -= len(ids)
+
+    change_lines(path, "records/version.jsonl", drop)
+    change_manifest(path, count)
+
+
+@fault("ocfl-versions", "ocfl-layout")
+def last_version_without_its_record(s):
+    """Nothing says that v2, which is then the last with a record, needs a file."""
+    later(s)
+    last = s.cell.version(s.quote, "3", b"quote 3")
+    path = s.cell.export().path
+    without_records_of(path, last)
+    return [path]
+
+
+@fault(
+    "version-numbers", "ocfl-versions", "ocfl-layout", "ocfl-inventory", "ocfl-valid"
+)
+def wrong_inventories_before_versions_without_their_records(s):
+    """v1 is not the last with a record, and v4 is, but it is empty."""
+    versions = [s.cell.version(s.quote, str(n), b"quote %d" % n) for n in range(2, 6)]
+    s.cell.destroy(s.sato, versions[2])
+    path = s.cell.export().path
+    with_inventory_of(s, path, "v1")
+    without_inventory_of(s, [path], 0, "v4")
+    (object_of(path, s.quote) / "v4").rmdir()
+    without_records_of(path, versions[0], versions[3])
+    return [path]
 
 
 @fault("ocfl-valid", "content-missing")
@@ -1029,8 +1175,9 @@ def earlier_export_with_an_inventory_before_its_last_version(s):
     s.quote_3 = s.cell.version(s.quote, "3", b"quote 3")
     second = s.cell.export(first)
     directory = object_of(first.path, s.quote)
+    with_inventory_of(s, first.path, "v1")
     for name in ("inventory.json", "inventory.json.sha512"):
-        shutil.copyfile(directory / "v1" / name, directory / name)
+        (directory / "v1" / name).replace(directory / name)
     seal(first.path)
     return [first.path, second.path]
 
@@ -1343,6 +1490,7 @@ def inventory_with_another_time(s):
 
 @fault("ocfl-inventory")
 def earlier_inventory_with_another_message(s):
+    s.cell.destroy(s.sato, s.quote_1)
     later(s)
     path = s.cell.export().path
     directory = object_of(path, s.quote) / "v1"
@@ -1517,6 +1665,20 @@ def test_checks_not_made_on_an_object_under_another_one(tmp_path):
 
     assert {one.export for one in skipped} == {str(paths[0])}
     assert "ocfl-state" in {one.name for one in skipped}
+
+
+def test_inventories_are_compared_if_a_record_cannot_be_read(tmp_path):
+    """Which of them must be there is not known then."""
+    s = scene(tmp_path)
+    [path] = earlier_inventory_with_another_message(s)
+    change_file(path, "data/records/person.jsonl", lambda data: b"{\n" + data)
+
+    report = validate([path])
+
+    found = [one for one in report.failed if one.name == "ocfl-inventory"]
+    assert [one.where.rpartition("/v")[2] for one in found] == ["1/inventory.json"]
+    assert "as it was at v1" in found[0].message
+    assert "ocfl-inventory" in {one.name for one in report.not_made}
 
 
 def test_findings_of_a_record_are_in_the_order_of_the_checks(tmp_path):
