@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/edge.schema.json",
+  "title": "Edge",
+  "description": "A relation between two Versions: the subject is derived from, or duplicates, the object. A prov:Derivation.",
+  "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
+  "properties": {
+    "type": { "const": "edge" },
+    "labels": { "$ref": "common.schema.json#/$defs/no_hold" },
+    "relation": {
+      "enum": ["derived_from", "duplicate_of", "near_duplicate_of"]
+    },
+    "subject_id": {
+      "description": "The Version the relation is stated about.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "object_id": {
+      "description": "The Version the subject is derived from or duplicates.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "similarity": {
+      "description": "How alike the two Versions are, from 0 to 1. Required for near_duplicate_of and not allowed otherwise.",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "evidence": {
+      "type": "array",
+      "items": { "$ref": "common.schema.json#/$defs/evidence" },
+      "minItems": 1
+    },
+    "decided_by": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "const": "rule" },
+            "rule": {
+              "description": "The name of the rule.",
+              "$ref": "common.schema.json#/$defs/text"
+            },
+            "rule_version": { "$ref": "common.schema.json#/$defs/text" }
+          },
+          "required": ["kind", "rule"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "const": "person" },
+            "person_id": { "$ref": "common.schema.json#/$defs/uuid" }
+          },
+          "required": ["kind", "person_id"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "required": ["relation", "subject_id", "object_id", "evidence", "decided_by"],
+  "if": {
+    "properties": { "relation": { "const": "near_duplicate_of" } },
+    "required": ["relation"]
+  },
+  "then": {
+    "required": ["similarity"]
+  },
+  "else": {
+    "not": { "required": ["similarity"] }
+  },
+  "unevaluatedProperties": false
+}

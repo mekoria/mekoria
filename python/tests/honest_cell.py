@@ -1,0 +1,360 @@
+"""A cell that keeps every rule of the spec, to make exports for the tests.
+
+Times are whole nanoseconds after an epoch. Methods that write a record take it
+from `clock`, which a test can move forwards and backwards.
+"""
+
+import random
+import uuid
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+
+from bag_writer import sha512, write_bag
+from spec_support import RECORD_TYPES, body_digest, chain_hash
+
+SECOND = 10**9
+HOUR = 3600 * SECOND
+DAY = 24 * HOUR
+EPOCH = datetime(2026, 11, 1, tzinfo=UTC)
+TOKYO = timezone(timedelta(hours=9))
+CHAINED = ("event", "tombstone")
+
+
+def timestamp(time: int) -> str:
+    seconds, fraction = divmod(time, SECOND)
+    moment = (EPOCH + timedelta(seconds=seconds)).astimezone(TOKYO)
+    digits = f".{fraction:09d}" if fraction else ""
+    return f"{moment:%Y-%m-%dT%H:%M:%S}{digits}+09:00"
+
+
+class Export:
+    """An export the cell wrote, and what a later one must know about it."""
+
+    def __init__(self, path: Path, manifest: dict, series: list["Export"]) -> None:
+        self.path = path
+        self.manifest = manifest
+        self.series = [*series, self]
+        self.created = 0
+        self.records: list[dict] = []
+        self.empty: set[str] = set()
+        self.cell_records: list[dict] = []
+        """Every record that the cell had when it wrote the export."""
+        self.cell_labels: dict[str, dict] = {}
+        """The effective labels of each of those records, at that time."""
+
+    @property
+    def id(self) -> str:
+        return self.manifest["export_id"]
+
+
+class HonestCell:
+    def __init__(self, directory: Path, seed: int = 0) -> None:
+        self.directory = directory
+        self.random = random.Random(seed)
+        self.id = self.uuid7()
+        self.clock = DAY
+        self.latest = 0
+        """The latest time that the cell wrote (section 3.5)."""
+        self.cut = -1
+        """The created_at of the last export."""
+        self.records: dict[str, dict] = {}
+        self.times: dict[str, int] = {}
+        """The recorded_at of each record."""
+        self.labels: dict[str, dict] = {}
+        """The effective labels of each record."""
+        self.until: dict[str, int] = {}
+        """The delete_after of each retention policy that has one."""
+        self.chain: list[dict] = []
+        self.content: dict[str, bytes] = {}
+
+    def uuid7(self) -> str:
+        value = self.random.getrandbits(128)
+        value = value & ~(0xF << 76) | 7 << 76
+        value = value & ~(0b11 << 62) | 0b10 << 62
+        return str(uuid.UUID(int=value))
+
+    def uuid5(self, namespace: str, name: str) -> str:
+        return str(uuid.uuid5(uuid.UUID(namespace), name))
+
+    def write(
+        self,
+        record_type: str,
+        record_id: str,
+        /,
+        *,
+        occurred: int | None = None,
+        not_before: int = 0,
+        labels: dict | None = None,
+        **fields,
+    ) -> dict:
+        """Write a record under the clock rules of section 3.5."""
+        time = max(self.clock, self.latest, self.cut + 1, not_before)
+        record = {
+            "id": record_id,
+            "type": record_type,
+            "spec_version": "0.1",
+            "cell_id": self.id,
+            "occurred_at": timestamp(self.clock if occurred is None else occurred),
+            "recorded_at": timestamp(time),
+            "labels": labels or {},
+            **fields,
+        }
+        if record_type in CHAINED:
+            record["prev_hash"] = chain_hash(self.chain[-1]) if self.chain else None
+            record["salt"] = f"{self.random.getrandbits(256):064x}"
+            self.chain.append(record)
+        assert record_id not in self.records
+        self.records[record_id] = record
+        self.labels[record_id] = record["labels"]
+        self.times[record_id] = self.latest = time
+        return record
+
+    def source(self, account: str = "share") -> dict:
+        return self.write(
+            "source",
+            self.uuid5(self.id, f"source:fs:{account}"),
+            kind="fs",
+            account=account,
+            connector={"name": "mekoria-fs", "version": "0.1.0"},
+        )
+
+    def person(self, source: dict, email: str) -> dict:
+        return self.write(
+            "person",
+            self.uuid5(source["id"], f"person:email:{email}"),
+            display_name=email,
+            identifiers=[{"scheme": "email", "value": email}],
+            source_id=source["id"],
+        )
+
+    def document(self, source: dict, native_id: str, labels=None) -> dict:
+        return self.write(
+            "document",
+            self.uuid5(source["id"], f"document:{native_id}"),
+            labels=labels,
+            source_id=source["id"],
+            native_id=native_id,
+        )
+
+    def version(
+        self,
+        document: dict,
+        native_id: str,
+        data: bytes = b"content",
+        path: str = "見積書.txt",
+        *,
+        labels: dict | None = None,
+        kind: str = "embedded",
+    ) -> dict:
+        digest = f"sha512:{sha512(data)}"
+        content = {"kind": kind, "digest": digest}
+        if kind == "embedded":
+            before = [
+                record
+                for record in self.records.values()
+                if record["type"] == "version"
+                and record["document_id"] == document["id"]
+                and record["content"]["kind"] == "embedded"
+            ]
+            self.content[digest] = data
+            content |= {
+                "ocfl_object": f"urn:uuid:{document['id']}",
+                "version": f"v{len(before) + 1}",
+                "path": path,
+            }
+        elif kind == "referenced":
+            content |= {"uri": "https://git.example.com/q.git", "version_id": "3f2a"}
+        return self.write(
+            "version",
+            self.uuid5(document["id"], f"version:{native_id}"),
+            labels=labels,
+            document_id=document["id"],
+            native_id=native_id,
+            location="/営業",
+            content=content,
+        )
+
+    def edge(self, subject: dict, target: dict) -> dict:
+        ends = f"{subject['id']}:{target['id']}"
+        return self.write(
+            "edge",
+            self.uuid5(self.id, f"edge:derived_from:{ends}"),
+            relation="derived_from",
+            subject_id=subject["id"],
+            object_id=target["id"],
+            evidence=[{"record_id": target["id"]}],
+            decided_by={"kind": "rule", "rule": "order"},
+        )
+
+    def decision(self, subject: dict, person: dict) -> dict:
+        return self.write(
+            "decision",
+            self.uuid7(),
+            subject_id=subject["id"],
+            statement="送付した。",
+            reason={"kind": "stated", "text": "依頼", "stated_by": person["id"]},
+        )
+
+    def event(self, actor: dict, target: dict, labels=None, action="approved") -> dict:
+        return self.write(
+            "event",
+            self.uuid7(),
+            labels=labels,
+            action=action,
+            actor_id=actor["id"],
+            target_id=target["id"],
+        )
+
+    def relabel(
+        self,
+        actor: dict,
+        target: dict,
+        add: dict | None = None,
+        remove: list[str] | None = None,
+        labels: dict | None = None,
+    ) -> dict:
+        changes = ({"set": add} if add else {}) | ({"unset": remove} if remove else {})
+        event = self.write(
+            "event",
+            self.uuid7(),
+            labels=labels,
+            action="relabeled",
+            actor_id=actor["id"],
+            target_id=target["id"],
+            changes=changes,
+        )
+        kept = {
+            name: value
+            for name, value in self.labels[target["id"]].items()
+            if name not in (remove or [])
+        }
+        self.labels[target["id"]] = kept | (add or {})
+        return event
+
+    def retention(self, policy: str, until: int | None = None) -> dict:
+        """Return a retention label."""
+        if until is None:
+            return {"retention": {"policy": policy}}
+        self.until[policy] = until
+        return {"retention": {"policy": policy, "delete_after": timestamp(until)}}
+
+    def is_held(self, version: dict) -> bool:
+        both = (version["id"], version["document_id"])
+        return any("hold" in self.labels[record_id] for record_id in both)
+
+    def destroy(
+        self,
+        actor: dict,
+        version: dict,
+        retention: bool = False,
+        labels: dict | None = None,
+    ) -> dict:
+        assert not self.is_held(version)
+        occurred = max(self.clock, self.cut + 1)
+        not_before = occurred
+        policy = {"kind": "deletion_request", "reference": "REQ-1"}
+        record_id = self.uuid7()
+        if retention:
+            name = self.labels[version["id"]]["retention"]["policy"]
+            policy = {"kind": "retention", "reference": name}
+            record_id = self.uuid5(self.id, f"tombstone:key_deleted:{version['id']}")
+            not_before = max(occurred, self.until.get(name, 0))
+        return self.write(
+            "tombstone",
+            record_id,
+            occurred=occurred,
+            not_before=not_before,
+            labels=labels,
+            target_id=version["id"],
+            method="key_deleted",
+            actor_id=actor["id"],
+            policy=policy,
+        )
+
+    def export(
+        self,
+        before: Export | None = None,
+        *,
+        keep=None,
+        content: bool = True,
+        actor: dict | None = None,
+    ) -> Export:
+        """Write a full export, or an incremental one after another.
+
+        keep chooses the records of a filtered export. It gets each record with
+        its effective labels in place of the labels it was written with.
+        """
+
+        def is_kept(record: dict) -> bool:
+            return keep(record | {"labels": self.labels[record["id"]]})
+
+        created = self.cut = self.latest = max(self.clock, self.latest)
+        series = before.series if before else []
+        held = {record["id"] for export in series for record in export.records}
+        start = before.manifest["chain"]["length_so_far"] if before else 0
+        records = []
+        for record in self.records.values():
+            if record["type"] in CHAINED or record["id"] in held:
+                continue
+            if keep:
+                parent = {"version": "document_id", "document": "source_id"}
+                name = parent.get(record["type"])
+                is_old = before and self.times[record["id"]] <= before.created
+                is_orphan = name and record[name] not in held
+                if is_old or not is_kept(record) or is_orphan:
+                    continue
+            records.append(record)
+            held.add(record["id"])
+        lines = []
+        for record in self.chain[start:]:
+            needed = record["type"] == "tombstone" or record["action"] == "relabeled"
+            if not keep or is_kept(record) or (needed and record["target_id"] in held):
+                records.append(record)
+                held.add(record["id"])
+                lines.append({"hash": chain_hash(record)})
+            else:
+                lines.append({"omitted": body_digest(record)})
+
+        scope = {"range": "full"}
+        if before:
+            scope = {"range": "incremental", "previous_export_id": before.id}
+        scope["content"] = "included" if content and not keep else "omitted"
+        if keep:
+            scope["filter"] = {"description": "restricted records"}
+        manifest = {
+            "spec_version": "0.1",
+            "export_id": self.uuid7(),
+            "cell_id": self.id,
+            "created_at": timestamp(created),
+            "scope": scope,
+            "record_counts": {
+                name: sum(record["type"] == name for record in records)
+                for name in RECORD_TYPES
+            },
+            "chain": {
+                "base": before.manifest["chain"]["head"] if before else None,
+                "head": chain_hash(self.chain[-1]) if self.chain else None,
+                "length": len(lines),
+                "omitted": sum("omitted" in line for line in lines),
+            },
+        }
+        if actor:
+            manifest["actor_id"] = actor["id"]
+        export = Export(self.directory / manifest["export_id"], manifest, series)
+        export.created = created
+        export.records = records
+        export.cell_records = list(self.records.values())
+        export.cell_labels = dict(self.labels)
+        export.empty = {r["target_id"] for r in records if r["type"] == "tombstone"}
+        export.empty &= {r["id"] for r in records if r["type"] == "version"}
+        write_bag(
+            export.path,
+            manifest,
+            lines,
+            records,
+            self.content,
+            earlier=[record for one in series for record in one.records],
+            empty={record_id for one in series for record_id in one.empty},
+        )
+        manifest["chain"]["length_so_far"] = len(self.chain)
+        return export

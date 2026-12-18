@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/event.schema.json",
+  "title": "Event",
+  "description": "Something a person did to a Document or Version, or a change to a record's labels. A prov:Activity. Events and Tombstones form the cell's hash chain.",
+  "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
+  "properties": {
+    "type": { "const": "event" },
+    "labels": { "$ref": "common.schema.json#/$defs/no_hold" },
+    "action": {
+      "enum": [
+        "created",
+        "modified",
+        "sent_external",
+        "shared_link",
+        "received",
+        "approved",
+        "relabeled"
+      ]
+    },
+    "actor_id": {
+      "description": "The Person who acted.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "target_id": {
+      "description": "The Version or Document acted on. For relabeled: the record whose labels change, of any type.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "changes": {
+      "description": "The label changes a relabeled event makes to its target. Required for relabeled and not allowed otherwise.",
+      "type": "object",
+      "properties": {
+        "set": {
+          "description": "Labels to add or replace, each with its new value.",
+          "$ref": "common.schema.json#/$defs/labels",
+          "minProperties": 1
+        },
+        "unset": {
+          "description": "Names of labels to remove.",
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/label_name" },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "anyOf": [
+        { "required": ["set"] },
+        { "required": ["unset"] }
+      ],
+      "additionalProperties": false
+    },
+    "recipients": {
+      "description": "The Persons a send or share went to.",
+      "type": "array",
+      "items": { "$ref": "common.schema.json#/$defs/uuid" },
+      "uniqueItems": true
+    },
+    "source_id": {
+      "description": "The Source the event was read from.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "prev_hash": { "$ref": "common.schema.json#/$defs/prev_hash" },
+    "salt": { "$ref": "common.schema.json#/$defs/salt" }
+  },
+  "required": ["action", "actor_id", "target_id", "prev_hash", "salt"],
+  "if": {
+    "properties": { "action": { "const": "relabeled" } },
+    "required": ["action"]
+  },
+  "then": {
+    "required": ["changes"]
+  },
+  "else": {
+    "not": { "required": ["changes"] }
+  },
+  "unevaluatedProperties": false
+}

@@ -2,3 +2,5 @@
 # change a line ending. The bag also holds an exact copy of context.jsonld.
 spec/examples/golden-bag/** -text
 spec/context.jsonld text eol=lf
+# The package's copy, which the validator compares with the one in a bag.
+python/src/mekoria/schema/context.jsonld text eol=lf

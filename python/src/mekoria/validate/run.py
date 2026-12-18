@@ -1,0 +1,393 @@
+"""The checks on one run of exports: spec sections 8.3 and 8.4."""
+
+from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from functools import cached_property
+
+from mekoria.bag import MANIFEST
+from mekoria.schema import RECORD_TYPES
+from mekoria.validate.export import Export
+from mekoria.validate.report import Recorder
+from mekoria.values import instant
+
+# The reference table of section 8.3: the types that a field can name.
+REFERENCES: dict[str, dict[str, tuple[str, ...]]] = {
+    "document": {"source_id": ("source",)},
+    "version": {"document_id": ("document",), "access[].person_id": ("person",)},
+    "edge": {
+        "subject_id": ("version",),
+        "object_id": ("version",),
+        "decided_by.person_id": ("person",),
+        "evidence[].record_id": RECORD_TYPES,
+    },
+    "event": {
+        "source_id": ("source",),
+        "actor_id": ("person",),
+        "recipients[]": ("person",),
+        # A relabeled Event can target any type.
+        "target_id": ("version", "document"),
+    },
+    "person": {"source_id": ("source",)},
+    "decision": {
+        "subject_id": ("version", "document", "event"),
+        "reason.stated_by": ("person",),
+        "reason.evidence[].record_id": RECORD_TYPES,
+    },
+    "tombstone": {"target_id": ("version",), "actor_id": ("person",)},
+    "manifest": {"actor_id": ("person",)},
+}
+PARENTS = {"version": "document_id", "document": "source_id"}
+UNREADABLE = "some records could not be read"
+_LABEL_CHECKS = (
+    "relabel-target",
+    "tombstone-hold",
+    "tombstone-policy",
+    "tombstone-early",
+)
+
+
+@dataclass
+class Run:
+    """Exports that build on each other, with the checks' shared state."""
+
+    exports: list[Export]
+    chain_ok: bool = True
+    held: dict[str, dict] = field(default_factory=dict)
+    """Every record of the run by its id."""
+    place: dict[str, int] = field(default_factory=dict)
+    """The position in the run of the export that has each record."""
+
+    @property
+    def is_whole(self) -> bool:
+        return self.exports[0].is_full
+
+    # These two are asked for each record, and a run can have many exports.
+    @cached_property
+    def is_filtered(self) -> bool:
+        return any(export.is_filtered for export in self.exports)
+
+    @cached_property
+    def is_complete(self) -> bool:
+        return all(export.complete for export in self.exports)
+
+    @property
+    def not_whole(self) -> str:
+        first = self.exports[0]
+        return f"the run is not whole: it does not have export {first.previous_id}"
+
+    def why_unknown(self) -> str | None:
+        """Say why a record that the run does not hold can still exist."""
+        if not self.is_complete:
+            return UNREADABLE
+        return None if self.is_whole else self.not_whole
+
+
+def _values(node: dict, path: list[str]) -> Iterator[str]:
+    """Yield the values that a path such as `access[].person_id` leads to."""
+    name, rest = path[0].removesuffix("[]"), path[1:]
+    if name not in node:
+        return
+    for item in node[name] if path[0].endswith("[]") else [node[name]]:
+        if rest:
+            yield from _values(item, rest)
+        else:
+            yield item
+
+
+def check_run(exports: list[Export], heads: dict[str, str], report: Recorder) -> Run:
+    """Make the checks of section 8.3 that compare records or exports.
+
+    heads has the chain hashes that the person gave, by export id.
+    """
+    run = Run(exports)
+    _index(run, report)
+    _check_series(run, report)
+    for position, export in enumerate(exports):
+        _check_references(run, position, export, report)
+    _check_version_numbers(run, report)
+    _check_chain(run, heads, report)
+    _check_tombstone_times(run, report)
+    _check_labels(run, report)
+    return run
+
+
+def _index(run: Run, report: Recorder) -> None:
+    for position, export in enumerate(run.exports):
+        for record in export.records:
+            if record["id"] in run.held:
+                message = "another record of the run has the same id"
+                report.fail("record-id-unique", export.path, record["id"], message)
+            else:
+                run.held[record["id"]] = record
+                run.place[record["id"]] = position
+    why = run.why_unknown()
+    if why:
+        report.skip("record-id-unique", run.exports[0].path, why)
+
+
+def _check_series(run: Run, report: Recorder) -> None:
+    first = run.exports[0]
+    if not run.is_whole:
+        checks = ("chain-base", "series-cell", "series-scope", "series-time")
+        report.skip(checks, first.path, run.not_whole)
+    for before, export in zip(run.exports, run.exports[1:], strict=False):
+
+        def fail(check: str, message: str, where: str = MANIFEST, export=export):
+            report.fail(check, export.path, where, message)
+
+        new, old = export.run_manifest, before.run_manifest
+        if new["chain"]["base"] != old["chain"]["head"]:
+            run.chain_ok = False
+            fail("chain-base", "chain.base is not the chain.head of the export before")
+        if new["cell_id"] != old["cell_id"]:
+            fail("series-cell", "its cell_id is not that of the export before")
+        if export.is_filtered != before.is_filtered:
+            fail("series-scope", "one of it and the export before has a filter")
+        if export.has_content != before.has_content:
+            fail("series-scope", "its content differs from that of the export before")
+        if export.created < before.created:
+            fail("series-time", "its created_at is earlier than the export before")
+        for record in export.records:
+            if instant(record["recorded_at"]) <= before.created:
+                message = "its recorded_at is not later than the export before"
+                fail("series-time", message, record["id"])
+        if not export.complete:
+            report.skip("series-time", export.path, UNREADABLE)
+
+
+def _check_references(
+    run: Run, position: int, export: Export, report: Recorder
+) -> None:
+    unknown = run.why_unknown()
+    for record in (export.run_manifest | {"type": "manifest"}, *export.records):
+        where = record.get("id", MANIFEST)
+        for path, types in REFERENCES.get(record["type"], {}).items():
+            for target in _values(record, path.split(".")):
+                found = run.held.get(target)
+                if found is None and export.is_filtered:
+                    if run.is_complete:
+                        message = f"{path} names {target}, which is not in this export"
+                        report.note("reference-omitted", export.path, where, message)
+                    if unknown:
+                        report.skip("reference-type", export.path, unknown)
+                elif found is None and unknown:
+                    checks = ("reference-found", "reference-type")
+                    report.skip(checks, export.path, unknown)
+                elif found is None:
+                    message = f"{path} names {target}, and no record has this id"
+                    report.fail("reference-found", export.path, where, message)
+                else:
+                    if run.place[target] > position and not export.is_filtered:
+                        message = f"{path} names {target}, which a later export has"
+                        report.fail("reference-found", export.path, where, message)
+                    any_type = (path, record.get("action")) == (
+                        "target_id",
+                        "relabeled",
+                    )
+                    if found["type"] not in types and not any_type:
+                        message = f"{path} names a record of type {found['type']}"
+                        report.fail("reference-type", export.path, where, message)
+        parent = record.get(PARENTS.get(record["type"], ""))
+        if export.is_filtered and parent:
+            if run.place.get(parent, position + 1) > position:
+                if parent not in run.held and unknown:
+                    report.skip("filter-parent", export.path, unknown)
+                else:
+                    message = f"{PARENTS[record['type']]} names a record left out"
+                    report.fail("filter-parent", export.path, where, message)
+    if not export.complete:
+        checks = ("reference-found", "reference-type", "filter-parent")
+        report.skip(checks, export.path, UNREADABLE)
+
+
+def embedded_versions(run: Run) -> dict[str, list[dict]]:
+    """Return the embedded Versions of each Document id, by OCFL version number."""
+    found = defaultdict(list)
+    for record in run.held.values():
+        if record["type"] == "version" and record["content"]["kind"] == "embedded":
+            found[record["document_id"]].append(record)
+    for versions in found.values():
+        versions.sort(key=lambda version: number_of(version["content"]["version"]))
+    return found
+
+
+def number_of(name: str) -> tuple[int, str]:
+    """Return a key that sorts OCFL version names by number, of any length."""
+    return len(name), name
+
+
+def _check_version_numbers(run: Run, report: Recorder) -> None:
+    for document, versions in embedded_versions(run).items():
+        names = [version["content"]["version"] for version in versions]
+
+        def fail(version: dict, message: str) -> None:
+            export = run.exports[run.place[version["id"]]]
+            report.fail("version-numbers", export.path, version["id"], message)
+
+        for before, version in zip(versions, versions[1:], strict=False):
+            if before["content"]["version"] == version["content"]["version"]:
+                fail(version, "another Version of its Document has its OCFL version")
+            if instant(version["recorded_at"]) < instant(before["recorded_at"]):
+                message = "its recorded_at is earlier than that of the version before"
+                fail(version, message)
+        if run.is_filtered:
+            continue
+        unknown = run.why_unknown()
+        if unknown and (document not in run.held or not run.is_complete):
+            first = run.exports[run.place[versions[0]["id"]]]
+            report.skip("version-numbers", first.path, unknown)
+            continue
+        for number, version in enumerate(versions, start=1):
+            if names[number - 1] != f"v{number}":
+                if len(set(names)) == len(names):
+                    fail(version, f"its Document has no Version for v{number}")
+                break
+
+
+def _check_chain(run: Run, heads: dict[str, str], report: Recorder) -> None:
+    last: dict | None = None  # The latest one so far.
+    for export in run.exports:
+        if export.lines is None or not export.complete:
+            report.skip("chain-time", export.path, "the chain could not be read")
+        for record in export.chained:
+            if last and instant(record["recorded_at"]) < instant(last["recorded_at"]):
+                run.chain_ok = False
+                message = f"its recorded_at is earlier than that of {last['id']}"
+                report.fail("chain-time", export.path, record["id"], message)
+            else:
+                last = record
+        head = heads.get(export.id)
+        if head is not None and head != export.run_manifest["chain"]["head"]:
+            run.chain_ok = False
+            message = "chain.head is not the chain hash that was given"
+            report.fail("chain-known-head", export.path, MANIFEST, message)
+        run.chain_ok = run.chain_ok and export.chain_ok
+    if not run.is_whole:
+        report.skip("chain-time", run.exports[0].path, run.not_whole)
+
+
+def _skip_absent(run: Run, export: Export, checks, report: Recorder) -> None:
+    """Report checks that need a record the run does not hold."""
+    unknown = run.why_unknown()
+    if unknown:
+        report.skip(checks, export.path, unknown)
+    elif not export.is_filtered:
+        report.skip(checks, export.path, "it needs reference-found")
+    # In a whole filtered run the check counts as made (section 8.1).
+
+
+def _check_tombstone_times(run: Run, report: Recorder) -> None:
+    for export in run.exports:
+        if not export.complete:
+            report.skip("tombstone-time", export.path, UNREADABLE)
+        for record in export.records:
+            if record["type"] != "tombstone":
+                continue
+            recorded = instant(record["recorded_at"])
+
+            def fail(message: str, export=export, record=record) -> None:
+                report.fail("tombstone-time", export.path, record["id"], message)
+
+            if instant(record["occurred_at"]) > recorded:
+                fail("its occurred_at is later than its recorded_at")
+            target = run.held.get(record["target_id"])
+            if target is None:
+                _skip_absent(run, export, "tombstone-time", report)
+            elif instant(target["recorded_at"]) > recorded:
+                fail("its target was recorded later than it")
+
+
+def _check_labels(run: Run, report: Recorder) -> None:
+    """Follow the labels along the chain, and check what depends on them."""
+    if not run.chain_ok:
+        for export in run.exports:
+            reason = "a chain check failed or was not made"
+            report.skip(_LABEL_CHECKS, export.path, reason)
+        return
+    changed: dict[str, dict] = {}
+    written: set[str] = set()
+
+    def labels(record: dict) -> dict:
+        return changed.get(record["id"], record["labels"])
+
+    for export in run.exports:
+        for record in export.chained:
+            target = run.held.get(record["target_id"])
+            if record["type"] == "tombstone":
+                _check_tombstone(run, export, record, target, labels, report)
+            elif record["action"] == "relabeled":
+                _check_relabel(run, export, record, target, written, report)
+                if target:
+                    # One copy for each target: it can have many labels and Events.
+                    if target["id"] not in changed:
+                        changed[target["id"]] = dict(target["labels"])
+                    now = changed[target["id"]]
+                    for name in record["changes"].get("unset", []):
+                        now.pop(name, None)
+                    now.update(record["changes"].get("set", {}))
+            written.add(record["id"])
+
+
+def _check_relabel(
+    run: Run,
+    export: Export,
+    event: dict,
+    target: dict | None,
+    written: set[str],
+    report: Recorder,
+) -> None:
+    def fail(message: str) -> None:
+        report.fail("relabel-target", export.path, event["id"], message)
+
+    if target is None:
+        _skip_absent(run, export, "relabel-target", report)
+        return
+    if target["id"] == event["id"]:
+        fail("it targets itself")
+    elif target["type"] in ("event", "tombstone"):
+        if target["id"] not in written:
+            fail("its target comes after it in the chain")
+    elif instant(target["recorded_at"]) > instant(event["recorded_at"]):
+        fail("its target was recorded later than it")
+    holds = "hold" in event["changes"].get("set", {})
+    if holds and target["type"] not in ("version", "document"):
+        fail(f"it gives a hold to a record of type {target['type']}")
+
+
+def _check_tombstone(
+    run: Run,
+    export: Export,
+    tombstone: dict,
+    target: dict | None,
+    labels,
+    report: Recorder,
+) -> None:
+    def fail(check: str, message: str) -> None:
+        report.fail(check, export.path, tombstone["id"], message)
+
+    if target is None:
+        _skip_absent(run, export, _LABEL_CHECKS[1:], report)
+        return
+    if target["type"] != "version":
+        report.skip(_LABEL_CHECKS[1:], export.path, "it needs reference-type")
+        return
+    document = run.held.get(target["document_id"])
+    if document is None:
+        _skip_absent(run, export, "tombstone-hold", report)
+    for record in (target, document):
+        if record and "hold" in labels(record):
+            fail("tombstone-hold", f"the {record['type']} {record['id']} has a hold")
+
+    if tombstone["policy"]["kind"] != "retention":
+        return
+    retention = labels(target).get("retention")
+    if retention is None:
+        fail("tombstone-policy", "its target has no retention label")
+        return
+    if retention["policy"] != tombstone["policy"]["reference"]:
+        message = "its reference is not the policy of the target's retention label"
+        fail("tombstone-policy", message)
+    until = retention.get("delete_after")
+    if until and instant(tombstone["recorded_at"]) < instant(until):
+        fail("tombstone-early", f"the target's delete_after is {until}")

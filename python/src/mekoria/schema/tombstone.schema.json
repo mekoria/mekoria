@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/tombstone.schema.json",
+  "title": "Tombstone",
+  "description": "A record that a Version's content was destroyed on purpose. A Mekoria type that is also a prov:Activity which invalidated the Version. Events and Tombstones form the cell's hash chain.",
+  "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
+  "properties": {
+    "type": { "const": "tombstone" },
+    "labels": { "$ref": "common.schema.json#/$defs/no_hold" },
+    "target_id": {
+      "description": "The Version whose content was destroyed.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "method": {
+      "description": "key_deleted: the content's encryption key was deleted. content_purged: the stored bytes were removed.",
+      "enum": ["key_deleted", "content_purged"]
+    },
+    "actor_id": {
+      "description": "The Person who ordered the destruction. When a retention job destroyed the content: the Person responsible for the policy.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "prev_hash": { "$ref": "common.schema.json#/$defs/prev_hash" },
+    "salt": { "$ref": "common.schema.json#/$defs/salt" },
+    "policy": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": ["retention", "deletion_request"]
+        },
+        "reference": {
+          "description": "For retention: the policy name from the target's retention label. For deletion_request: the request's identifier.",
+          "$ref": "common.schema.json#/$defs/text"
+        }
+      },
+      "required": ["kind"],
+      "if": {
+        "properties": { "kind": { "const": "retention" } },
+        "required": ["kind"]
+      },
+      "then": {
+        "required": ["reference"]
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": ["target_id", "method", "actor_id", "policy", "prev_hash", "salt"],
+  "unevaluatedProperties": false
+}

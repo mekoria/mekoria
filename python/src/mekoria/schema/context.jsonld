@@ -1,0 +1,79 @@
+{
+  "@context": {
+    "@version": 1.1,
+    "@vocab": "https://mekoria.dev/ns#",
+    "mek": "https://mekoria.dev/ns#",
+    "prov": "http://www.w3.org/ns/prov#",
+    "xsd": "http://www.w3.org/2001/XMLSchema#",
+
+    "id": "@id",
+    "type": "@type",
+
+    "source": "mek:Source",
+    "document": {
+      "@id": "mek:Document",
+      "@context": {
+        "occurred_at": { "@id": "prov:generatedAtTime", "@type": "xsd:dateTime" }
+      }
+    },
+    "version": {
+      "@id": "mek:Version",
+      "@context": {
+        "occurred_at": { "@id": "prov:generatedAtTime", "@type": "xsd:dateTime" }
+      }
+    },
+    "edge": {
+      "@id": "mek:Edge",
+      "@context": {
+        "subject_id": { "@reverse": "prov:qualifiedDerivation", "@type": "@id" },
+        "object_id": { "@id": "prov:entity", "@type": "@id" }
+      }
+    },
+    "event": {
+      "@id": "mek:Event",
+      "@context": {
+        "occurred_at": { "@id": "prov:startedAtTime", "@type": "xsd:dateTime" }
+      }
+    },
+    "person": "mek:Person",
+    "decision": "mek:Decision",
+    "tombstone": {
+      "@id": "mek:Tombstone",
+      "@context": {
+        "occurred_at": { "@id": "prov:startedAtTime", "@type": "xsd:dateTime" },
+        "target_id": { "@id": "prov:invalidated", "@type": "@id" }
+      }
+    },
+
+    "cell_id": { "@id": "mek:cell_id", "@type": "@id" },
+    "occurred_at": { "@id": "mek:occurred_at", "@type": "xsd:dateTime" },
+    "recorded_at": { "@id": "mek:recorded_at", "@type": "xsd:dateTime" },
+    "labels": { "@id": "mek:labels", "@type": "@json" },
+    "changes": { "@id": "mek:changes", "@type": "@json" },
+
+    "source_id": { "@id": "mek:source_id", "@type": "@id" },
+    "document_id": { "@id": "prov:specializationOf", "@type": "@id" },
+    "actor_id": { "@id": "prov:wasAssociatedWith", "@type": "@id" },
+    "target_id": { "@id": "mek:target_id", "@type": "@id" },
+    "subject_id": { "@id": "mek:subject_id", "@type": "@id" },
+    "recipients": { "@id": "mek:recipients", "@type": "@id" },
+    "person_id": { "@id": "mek:person_id", "@type": "@id" },
+    "stated_by": { "@id": "mek:stated_by", "@type": "@id" },
+    "record_id": { "@id": "mek:record_id", "@type": "@id" },
+
+    "connector": {
+      "@id": "mek:connector",
+      "@context": {
+        "version": "mek:connector_version"
+      }
+    },
+    "content": {
+      "@id": "mek:content",
+      "@context": {
+        "version": "mek:ocfl_version",
+        "ocfl_object": { "@id": "mek:ocfl_object", "@type": "@id" },
+        "uri": { "@id": "mek:uri", "@type": "@id" }
+      }
+    }
+  }
+}

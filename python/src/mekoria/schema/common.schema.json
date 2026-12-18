@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/common.schema.json",
+  "title": "Mekoria common definitions",
+  "description": "Definitions shared by every record type in spec v0.1.",
+  "$defs": {
+    "uuid": {
+      "description": "A UUID in lowercase canonical form. Version 5 for records made by software, version 7 for records made by a person.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "maxLength": 36
+    },
+    "timestamp": {
+      "description": "An RFC 3339 date-time with an uppercase T, seconds from 00 to 59, at most nine fractional digits, and a time zone: Z or a numeric offset.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$",
+      "maxLength": 35,
+      "not": { "pattern": "\\n" }
+    },
+    "digest": {
+      "description": "A SHA-512 digest: the algorithm name, a colon and 128 lowercase hexadecimal digits.",
+      "type": "string",
+      "pattern": "^sha512:[0-9a-f]{128}$",
+      "maxLength": 135
+    },
+    "prev_hash": {
+      "description": "The chain hash of the record just before this one in the cell's hash chain, or null for the first record of the chain.",
+      "oneOf": [
+        { "$ref": "#/$defs/digest" },
+        { "type": "null" }
+      ]
+    },
+    "salt": {
+      "description": "32 random bytes as 64 lowercase hexadecimal digits, drawn anew for each chained record. It keeps the record's body digest from confirming a guess at the record.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    },
+    "name": {
+      "description": "A lowercase name: a letter, then letters, digits or underscores.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "not": { "pattern": "\\n" }
+    },
+    "label_name": {
+      "description": "The name of a label: a defined label, or x- followed by lowercase letters, digits, hyphens or underscores.",
+      "type": "string",
+      "pattern": "^(confidentiality|retention|hold|x-[a-z0-9][a-z0-9_-]*)$",
+      "not": { "pattern": "\\n" }
+    },
+    "text": {
+      "description": "A string with at least one character, kept as the source gives it (spec section 2).",
+      "type": "string",
+      "minLength": 1
+    },
+    "labels": {
+      "description": "Labels that policy acts on. Custom labels start with x-.",
+      "type": "object",
+      "properties": {
+        "confidentiality": {
+          "enum": ["public", "internal", "confidential", "restricted"]
+        },
+        "retention": {
+          "description": "The retention policy that applies to the record's content.",
+          "type": "object",
+          "properties": {
+            "policy": {
+              "description": "The policy's name.",
+              "$ref": "#/$defs/text"
+            },
+            "delete_after": {
+              "description": "The time until which the content is kept and after which the policy calls for its destruction. Absent when the policy sets no such time.",
+              "$ref": "#/$defs/timestamp"
+            }
+          },
+          "required": ["policy"],
+          "additionalProperties": false
+        },
+        "hold": {
+          "description": "The holds in effect, each by its reference. Allowed on a Version and on a Document only. While a Version or its Document has this label, the Version's content must not be destroyed.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/text" },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "patternProperties": {
+        "^x-[a-z0-9][a-z0-9_-]*$": true
+      },
+      "propertyNames": {
+        "not": { "pattern": "\\n" }
+      },
+      "additionalProperties": false
+    },
+    "no_hold": {
+      "description": "For the labels of a record type that cannot be held: the hold label is not allowed.",
+      "not": { "required": ["hold"] }
+    },
+    "evidence": {
+      "description": "One thing that supports a claim: a record in the cell, a description, or both.",
+      "type": "object",
+      "properties": {
+        "record_id": { "$ref": "#/$defs/uuid" },
+        "description": { "$ref": "#/$defs/text" }
+      },
+      "anyOf": [
+        { "required": ["record_id"] },
+        { "required": ["description"] }
+      ],
+      "additionalProperties": false
+    },
+    "record": {
+      "description": "Fields every record carries.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "type": {
+          "enum": [
+            "source",
+            "document",
+            "version",
+            "edge",
+            "event",
+            "person",
+            "decision",
+            "tombstone"
+          ]
+        },
+        "spec_version": { "const": "0.1" },
+        "cell_id": { "$ref": "#/$defs/uuid" },
+        "occurred_at": {
+          "description": "When the thing the record describes happened or came to exist, as the source reports it.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "recorded_at": {
+          "description": "When the cell wrote the record.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "labels": { "$ref": "#/$defs/labels" }
+      },
+      "required": [
+        "id",
+        "type",
+        "spec_version",
+        "cell_id",
+        "occurred_at",
+        "recorded_at",
+        "labels"
+      ]
+    }
+  }
+}

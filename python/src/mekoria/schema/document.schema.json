@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/document.schema.json",
+  "title": "Document",
+  "description": "The logical thing that exists across versions, in one Source. A prov:Entity.",
+  "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
+  "properties": {
+    "type": { "const": "document" },
+    "source_id": {
+      "description": "The Source the document lives in.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "native_id": {
+      "description": "The source's own identifier for the document.",
+      "$ref": "common.schema.json#/$defs/text"
+    }
+  },
+  "required": ["source_id", "native_id"],
+  "unevaluatedProperties": false
+}

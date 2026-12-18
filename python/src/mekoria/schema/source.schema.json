@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/source.schema.json",
+  "title": "Source",
+  "description": "One account in one source system, read by one connector.",
+  "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
+  "properties": {
+    "type": { "const": "source" },
+    "labels": { "$ref": "common.schema.json#/$defs/no_hold" },
+    "kind": {
+      "description": "The source system. Known values: m365_mail, onedrive, box, gmail, git, fs. Other values are allowed.",
+      "$ref": "common.schema.json#/$defs/name"
+    },
+    "account": {
+      "description": "The account, mailbox, repository or root folder inside the source system.",
+      "$ref": "common.schema.json#/$defs/text"
+    },
+    "connector": {
+      "type": "object",
+      "properties": {
+        "name": { "$ref": "common.schema.json#/$defs/text" },
+        "version": { "$ref": "common.schema.json#/$defs/text" }
+      },
+      "required": ["name", "version"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["kind", "account", "connector"],
+  "unevaluatedProperties": false
+}

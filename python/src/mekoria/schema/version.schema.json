@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/version.schema.json",
+  "title": "Version",
+  "description": "One version of a Document. A prov:Entity that is a prov:specializationOf its Document.",
+  "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
+  "properties": {
+    "type": { "const": "version" },
+    "document_id": { "$ref": "common.schema.json#/$defs/uuid" },
+    "native_id": {
+      "description": "The source's own identifier for the version.",
+      "$ref": "common.schema.json#/$defs/text"
+    },
+    "location": {
+      "description": "Where the version sits in the source, such as a folder path or a mailbox folder.",
+      "$ref": "common.schema.json#/$defs/text"
+    },
+    "filename": {
+      "description": "The original filename, as the source gives it (spec section 2).",
+      "$ref": "common.schema.json#/$defs/text"
+    },
+    "content": { "$ref": "#/$defs/content" },
+    "access": {
+      "description": "Who can read the version in the source. Absent when the source reports no access list.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/access_entry" }
+    }
+  },
+  "required": ["document_id", "native_id", "location", "content"],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "content": {
+      "description": "Where the version's bytes are, and their digest.",
+      "oneOf": [
+        { "$ref": "#/$defs/embedded" },
+        { "$ref": "#/$defs/referenced" },
+        { "$ref": "#/$defs/fingerprint" }
+      ]
+    },
+    "embedded": {
+      "description": "The bytes are copied into the cell's OCFL store.",
+      "type": "object",
+      "properties": {
+        "kind": { "const": "embedded" },
+        "ocfl_object": {
+          "description": "The OCFL object identifier: urn:uuid: followed by the Document's id.",
+          "type": "string",
+          "pattern": "^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "maxLength": 45
+        },
+        "version": {
+          "description": "The OCFL version directory name: v and a number from 1, with no leading zero.",
+          "type": "string",
+          "pattern": "^v[1-9][0-9]*$",
+          "not": { "pattern": "\\n" }
+        },
+        "path": {
+          "description": "The logical path of the file in that OCFL version's state: one file name that Linux, macOS, Windows and BagIt tools accept. The limit of 255 bytes in UTF-8 is checked here as 255 characters only.",
+          "$ref": "common.schema.json#/$defs/text",
+          "maxLength": 255,
+          "not": {
+            "anyOf": [
+              {
+                "description": "A control character, a line separator, a character that a file system reserves, or %, which BagIt tools do not write alike.",
+                "pattern": "[\u0000-\u001f\u007f\u0085\u2028\u2029\"*/:<>?\\\\|%]"
+              },
+              {
+                "description": "A space of any width or a dot at the end. This also excludes . and ..",
+                "pattern": "[ .\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]$"
+              },
+              {
+                "description": "A Windows device name, alone or before a dot.",
+                "pattern": "^([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Nn][Ii][Nn]\\$|[Cc][Oo][Nn][Oo][Uu][Tt]\\$|[Cc][Oo][Mm][1-9¹²³]|[Ll][Pp][Tt][1-9¹²³])(\\.|$)"
+              }
+            ]
+          }
+        },
+        "digest": { "$ref": "common.schema.json#/$defs/digest" }
+      },
+      "required": ["kind", "ocfl_object", "version", "path", "digest"],
+      "additionalProperties": false
+    },
+    "referenced": {
+      "description": "The bytes stay in a system the customer controls, such as git or their own versioned bucket.",
+      "type": "object",
+      "properties": {
+        "kind": { "const": "referenced" },
+        "uri": {
+          "description": "The repository, bucket object or other location, as an RFC 3986 URI. The pattern checks the scheme and the characters only.",
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9+.-]*:([a-zA-Z0-9._~:/?#\\[\\]@!$&'()*+,;=-]|%[0-9a-fA-F]{2})+$",
+          "not": { "pattern": "\\n" }
+        },
+        "version_id": {
+          "description": "The location's own version identifier, such as a git commit or an object version ID.",
+          "$ref": "common.schema.json#/$defs/text"
+        },
+        "path": {
+          "description": "The path inside the location, when the URI names a repository and not a single file.",
+          "$ref": "common.schema.json#/$defs/text"
+        },
+        "digest": { "$ref": "common.schema.json#/$defs/digest" }
+      },
+      "required": ["kind", "uri", "version_id", "digest"],
+      "additionalProperties": false
+    },
+    "fingerprint": {
+      "description": "The bytes are not kept. Only their digest is.",
+      "type": "object",
+      "properties": {
+        "kind": { "const": "fingerprint" },
+        "digest": { "$ref": "common.schema.json#/$defs/digest" }
+      },
+      "required": ["kind", "digest"],
+      "additionalProperties": false
+    },
+    "access_entry": {
+      "description": "One principal that can read the version.",
+      "type": "object",
+      "properties": {
+        "principal_kind": {
+          "enum": ["user", "group", "domain", "anyone"]
+        },
+        "principal": {
+          "description": "The source's identifier for the user, group or domain. Absent for anyone.",
+          "$ref": "common.schema.json#/$defs/text"
+        },
+        "person_id": {
+          "description": "The Person record for a user principal, when the cell has one.",
+          "$ref": "common.schema.json#/$defs/uuid"
+        }
+      },
+      "required": ["principal_kind"],
+      "if": {
+        "properties": { "principal_kind": { "const": "anyone" } }
+      },
+      "then": {
+        "not": { "required": ["principal"] }
+      },
+      "else": {
+        "required": ["principal"]
+      },
+      "additionalProperties": false
+    }
+  }
+}
