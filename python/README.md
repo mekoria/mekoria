@@ -3,9 +3,9 @@
 The Mekoria open format as code: models for each record type, validators,
 export reading and writing, a connector SDK and a command-line tool.
 
-**Status:** pre-release. The commands `mekoria validate`, `mekoria inspect` and
-`mekoria schema`, the models, the export reader, the export writer and the
-connector SDK work.
+**Status:** alpha. Everything described here works. The package follows version
+0.1 of the [spec](https://github.com/mekoria/mekoria/tree/main/spec), which is a
+draft, so the format and the API can still change.
 
 ## Validate an export
 

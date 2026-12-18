@@ -3,9 +3,11 @@
 Mekoria records which version of a document a team sent, and why. It runs in
 the customer's own environment and stores what it captures in an open format.
 
-**Status:** pre-release. The repository holds the project layout and rules. The
-spec and the `mekoria` Python package are in progress, and nothing here is
-ready for use yet.
+**Status:** alpha. The [`mekoria` Python package](python/) works: it validates,
+reads and writes exports, and has an SDK for connectors. It follows version 0.1
+of the [spec](spec/), which is a draft, so the format and the API can still
+change. The system itself, which is the store engine, the connectors and the
+deployment, is not implemented yet.
 
 ## They exploit it. We can't.
 
