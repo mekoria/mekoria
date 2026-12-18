@@ -1,0 +1,742 @@
+"""The Pydantic models, against the schemas of the spec and its examples."""
+
+import copy
+import inspect
+import json
+import random
+import re
+import sys
+from collections import ChainMap
+
+import pytest
+import spec_support
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from spec_support import RECORD_TYPES, SCHEMAS, UUID_V5, UUID_V7, example, validator
+from test_spec_schema import (
+    NESTED_OBJECTS,
+    event_relabeled,
+    tombstone_by_retention,
+)
+from test_values import mutate, places, samples
+
+from mekoria import models
+from mekoria.errors import LimitReached, NotIJson
+from mekoria.models import (
+    Document,
+    Edge,
+    Embedded,
+    Evidence,
+    Fingerprint,
+    InferredReason,
+    Labels,
+    PersonDecided,
+    Record,
+    Referenced,
+    RuleDecided,
+    StatedReason,
+    Version,
+    read_record,
+    record_from_dict,
+)
+from mekoria.rules import broken_rules, id_name, uuid5
+from mekoria.values import Limits, canonical, instant, parse
+
+MODELS = {name: getattr(models, name.capitalize()) for name in RECORD_TYPES}
+SCHEMA_OF = {name: validator(name) for name in RECORD_TYPES}
+HAS_EXTRA_OPTION = all(
+    "extra" in inspect.signature(method).parameters
+    for method in (BaseModel.model_validate, TypeAdapter.validate_json)
+)
+
+
+def with_its_id(record: dict) -> dict:
+    """Return the record with the id that section 3.1 gives it, if it gives one."""
+    named = id_name(record)
+    return {**record, "id": uuid5(*named)} if named else record
+
+
+def all_samples() -> list[dict]:
+    found = [record for name, record in samples() if name in RECORD_TYPES]
+    found += [make() for make, _, _ in NESTED_OBJECTS]
+    return [with_its_id(record) for record in found]
+
+
+def accepts(record: dict) -> bool:
+    try:
+        record_from_dict(record)
+    except ValueError:
+        return False
+    return True
+
+
+def follows_the_rules(record: dict) -> bool:
+    """Tell whether a record that its schema accepts follows the other rules."""
+    try:
+        parse(json.dumps(record).encode(), Limits())
+    except NotIJson:
+        return False
+    if record["cell_id"][14] != "7" or list(broken_rules(record)):
+        return False
+    if record["type"] == "tombstone":
+        return instant(record["occurred_at"]) <= instant(record["recorded_at"])
+    return "changes" not in record or record["target_id"] != record["id"]
+
+
+def follows_the_schema(record: dict) -> bool:
+    # record.schema.json gives the same answer, and is eight times as slow.
+    name = record.get("type")
+    return name in RECORD_TYPES and SCHEMA_OF[name].is_valid(record)
+
+
+def check_agreement(record: dict) -> bool:
+    """Compare a model with the schema and the rules, and return what both say."""
+    expected = follows_the_schema(record) and follows_the_rules(record)
+    assert accepts(record) == expected, record
+    if expected:
+        assert canonical(record_from_dict(record).to_dict()) == canonical(record)
+    return expected
+
+
+@pytest.mark.parametrize("record_type", RECORD_TYPES)
+def test_fields_are_those_of_the_schema(record_type):
+    schema = SCHEMAS[f"{record_type}.schema.json"]
+    common = SCHEMAS["common.schema.json"]["$defs"]["record"]
+    fields = MODELS[record_type].model_fields
+
+    assert fields.keys() == common["properties"].keys() | schema["properties"].keys()
+    # Code may leave out the two fields that have one value only.
+    required = {name for name, field in fields.items() if field.is_required()}
+    assert required | {"type", "spec_version"} == {
+        *common["required"],
+        *schema["required"],
+    }
+
+
+def test_records_are_written_as_they_were_read():
+    for record in all_samples():
+        read = record_from_dict(record)
+
+        assert type(read) is MODELS[record["type"]]
+        assert canonical(read.to_dict()) == canonical(record)
+        assert read_record(read.to_json().encode()) == read
+        assert "\n" not in read.to_json()
+
+
+def test_models_agree_with_the_schemas_on_changed_records():
+    rng = random.Random(8)
+    records = all_samples()
+    pool = [container[key] for record in records for container, key in places(record)]
+    accepted = 0
+    for record in records:
+        assert check_agreement(record)
+        for _ in range(150):
+            changed = mutate(record, pool, rng)
+            if rng.randrange(3) == 0:
+                changed = mutate(changed, pool, rng)
+            if follows_the_schema(changed):
+                changed = with_its_id(changed)
+            accepted += check_agreement(changed)
+    # Both answers came up often enough to compare.
+    assert accepted > 500
+
+
+def record_forms() -> list[dict]:
+    """Return a record of each form that the schemas allow, with every field."""
+    changes = {"set": {"x-a": None, "hold": ["LH-1"]}, "unset": ["x-b", "retention"]}
+    labels = {"confidentiality": "public", "hold": ["LH-1", "LH-2"], "x-a": None}
+    stated = [{"record_id": UUID_V5, "description": "It has the same text."}]
+    forms = [example(name) for name in RECORD_TYPES]
+    forms += [make() for make, _, _ in NESTED_OBJECTS]
+    forms += [
+        {**example("document"), "labels": labels},
+        {**example("version"), "labels": labels},
+        {**example("version"), "access": [{"principal_kind": "anyone"}]},
+        {**event_relabeled(), "changes": changes, "labels": {"x-a": [None]}},
+        {
+            **example("edge"),
+            "relation": "near_duplicate_of",
+            "similarity": 0.5,
+            "evidence": stated,
+            "decided_by": {"kind": "rule", "rule": "a", "rule_version": "1"},
+        },
+    ]
+    return [with_its_id(record) for record in forms]
+
+
+def test_models_agree_with_the_schemas_on_every_place():
+    values = ["", "x", "x\n", "﷐", "0.5", 0, 1, 1.5, -0.5, True, None, [], {}]
+    accepted = 0
+    for record in record_forms():
+        assert check_agreement(record)
+        for index in range(len(places(record))):
+            original = places(record)[index]
+            current = original[0][original[1]]
+            others = [*values, [current], [current, current], {"x": current}]
+            if isinstance(current, str):
+                others += [current + "\n", " " + current]
+            for other in [*others, "delete"]:
+                changed = copy.deepcopy(record)
+                container, key = places(changed)[index]
+                if other == "delete":
+                    del container[key]
+                else:
+                    container[key] = other
+                if follows_the_schema(changed):
+                    changed = with_its_id(changed)
+                accepted += check_agreement(changed)
+    assert accepted > 500
+
+
+def version_with(**content) -> dict:
+    record = example("version")
+    record["content"] = {**record["content"], **content}
+    return record
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        *("見積書_v3.xlsx", "a b", ".hidden", "con1", "CONSOLE", "com0", "com¹x", "a"),
+        *(
+            "CON",
+            "con.txt",
+            "Aux",
+            "nul.",
+            "COM1",
+            "lpt9.doc",
+            "com¹",
+            "CONIN$",
+            "conın$",
+        ),
+        *("conout$.x", "", ".", "..", "a.", "a ", "a/b", "a\\b", "a%b", "a:b", "a?"),
+        *("a\n", "\x7f", "a\x00", "x" * 255, "x" * 256, "a\u0085", "\u00a0", "prn "),
+        *("\u0085a", "a\u2028b", "a\u2029b", "a\u200b", "\u3000a", "a\u3000b"),
+        *(f"a{space}" for space in "\u00a0\u1680\u2000\u200a\u202f\u205f\u3000"),
+    ],
+)
+def test_file_names_agree_with_the_schema(path):
+    check_agreement(version_with(path=path))
+
+
+def test_every_character_of_a_file_name_agrees_with_the_schema():
+    pointer = SCHEMAS["version.schema.json"]["$defs"]["embedded"]["properties"]
+    patterns = [re.compile(form["pattern"]) for form in pointer["path"]["not"]["anyOf"]]
+    for character in map(chr, range(sys.maxunicode + 1)):
+        for name in (f"a{character}b", f"a{character}"):
+            is_refused = any(pattern.search(name) for pattern in patterns)
+            assert bool(models._BAD_FILE_NAME.search(name)) == is_refused, ascii(name)
+
+
+def test_file_name_is_at_most_255_bytes():
+    assert accepts(version_with(path="見" * 85))
+    assert not accepts(version_with(path="見" * 85 + "a"))
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        *("https://example.com/a?b=c#d", "urn:x", "s3:%E8%A6%8B", "g+i.t-1:[]!$&'()*"),
+        *("", ":", "a:", "1a:b", "a:b c", "a:見", "a:%", "a:%g0", "a:b\n", "a:\\"),
+    ],
+)
+def test_uris_agree_with_the_schema(uri):
+    record = example("version")
+    record["content"] = {
+        "kind": "referenced",
+        "uri": uri,
+        "version_id": "1",
+        "digest": spec_support.DIGEST,
+    }
+    check_agreement(record)
+
+
+@pytest.mark.parametrize(
+    "time",
+    [
+        *("2026-11-06T17:00:00Z", "2024-02-29T00:00:00.123456789-23:59"),
+        *("2026-02-29T00:00:00Z", "2026-11-06T17:00:60Z", "2026-11-06T24:00:00Z"),
+        *("2026-11-06t17:00:00Z", "2026-11-06T17:00:00", "2026-11-06T17:00:00.Z"),
+        *("2026-11-06T17:00:00.1234567890Z", "2026-11-06T17:00:00Z\n", "2026-11-06"),
+        *("2026-11-06T17:00:00+24:00", "٢026-11-06T17:00:00Z", "0000-01-01T00:00:00Z"),
+    ],
+)
+def test_timestamps_agree_with_the_schema(time):
+    record = {**example("document"), "occurred_at": time}
+    if time.startswith("0000"):
+        # The checker of jsonschema's tests has no year 0. RFC 3339 has.
+        assert accepts(record)
+    else:
+        check_agreement(record)
+
+
+def test_text_is_i_json():
+    for text in ("\ud800", "\ufdd0", "\U0001ffff"):
+        assert not accepts({**example("version"), "location": text})
+        assert not accepts(version_with(path=text))
+        for label in (text, [text], {text: 1}):
+            assert not accepts({**example("version"), "labels": {"x-a": label}})
+
+
+def test_custom_labels_are_i_json_values():
+    for value in (None, True, 2**53 - 1, 0.5, "", [None], {"": {"a": None}}):
+        record = {**example("version"), "labels": {"x-a": value}}
+        assert check_agreement(record)
+    for value in (2**53, -(2**53), 1e300, float("nan"), float("inf"), [2**53], b"a"):
+        with pytest.raises(ValidationError):
+            Labels(**{"x-a": value})
+
+
+def test_custom_labels_cannot_change():
+    value = {"a": [1]}
+    labels = Labels(confidentiality="internal", **{"x-a": value})
+    value["a"].append(2)
+
+    for copied in (
+        *(labels.custom, labels.model_extra, labels.to_dict(), labels.model_dump()),
+        *(dict(labels), {"x-a": getattr(labels, "x-a")}),
+    ):
+        assert copied["x-a"] == {"a": [1]}
+        copied["x-a"]["a"].append(2)
+        copied["not a label"] = 1
+    assert labels.to_dict() == {"confidentiality": "internal", "x-a": {"a": [1]}}
+    assert dict(labels).keys() == {"confidentiality", "retention", "hold", "x-a"}
+    assert not hasattr(labels, "x-b")
+
+
+@pytest.mark.parametrize("name", ["x-", "x-a!", "x--a", "x-aA", "x-a\n", "X-a", "x_a"])
+def test_label_names(name):
+    for label in (name, "x-a-_1", "x-1"):
+        ok = check_agreement({**example("version"), "labels": {label: 1}})
+        changes = {"unset": [label]}
+        assert check_agreement({**event_relabeled(), "changes": changes}) == ok
+        assert ok == (label != name)
+
+
+# Written out here, so that the answers do not come from mekoria.rules.
+PERSON_DECIDED = {"kind": "person", "person_id": UUID_V5}
+DELETION = {"kind": "deletion_request"}
+
+
+@pytest.mark.parametrize(
+    ("record", "accepted"),
+    [
+        ({**example("edge"), "decided_by": PERSON_DECIDED, "id": UUID_V7}, True),
+        ({**example("edge"), "decided_by": PERSON_DECIDED, "id": UUID_V5}, True),
+        ({**example("edge"), "id": UUID_V7}, False),
+        ({**example("edge"), "id": UUID_V5}, False),
+        ({**example("source"), "id": UUID_V7}, False),
+        ({**example("event"), "id": UUID_V7}, False),
+        ({**example("event"), "id": UUID_V5}, True),
+        ({**example("tombstone"), "policy": DELETION, "id": UUID_V7}, True),
+        ({**example("tombstone"), "policy": DELETION, "id": UUID_V5}, False),
+        ({**tombstone_by_retention(), "id": UUID_V7}, True),
+        ({**tombstone_by_retention(), "id": UUID_V5}, False),
+        # The same instant in two time zones, and one nanosecond more.
+        (
+            {
+                **example("tombstone"),
+                "occurred_at": "2026-12-01T00:00:00+09:00",
+                "recorded_at": "2026-11-30T15:00:00Z",
+            },
+            True,
+        ),
+        (
+            {
+                **example("tombstone"),
+                "occurred_at": "2026-12-01T00:00:00.000000001+09:00",
+                "recorded_at": "2026-11-30T15:00:00Z",
+            },
+            False,
+        ),
+        (version_with(version="v0"), False),
+        (version_with(version="v01"), False),
+        (version_with(version="v10"), True),
+        ({**example("person"), "identifiers": []}, False),
+    ],
+)
+def test_whether_a_record_is_accepted(record, accepted):
+    assert check_agreement(record) == accepted
+
+
+@pytest.mark.parametrize("kind", ["a-b", "a_b", "a1", "1a", "A", "_a", "a.b"])
+def test_names_agree_with_the_schema(kind):
+    check_agreement(with_its_id({**example("source"), "kind": kind}))
+    identifiers = [{"scheme": kind, "value": "a"}]
+    check_agreement(with_its_id({**example("person"), "identifiers": identifiers}))
+
+
+def test_source_breaks_both_rules_for_its_id():
+    broken = list(broken_rules({**example("source"), "id": UUID_V7}))
+    assert [check for check, _ in broken] == ["id-version", "id-name"]
+
+
+def fields(thing) -> dict:
+    return {name: getattr(thing, name) for name in type(thing).model_fields}
+
+
+def test_object_inside_a_record_is_checked_again():
+    version = record_from_dict(example("version"))
+    unchecked = Embedded.model_construct(**{**fields(version.content), "path": "a/b"})
+    with pytest.raises(ValidationError, match="file name"):
+        Version(**{**fields(version), "content": unchecked})
+    same = Version(**fields(version))
+    assert same == version
+
+
+def test_copy_is_checked():
+    event = record_from_dict({**event_relabeled(), "labels": {"x-a": [1]}})
+    assert event.model_copy() == event == event.model_copy(deep=True)
+    changed = event.model_copy(update={"action": "created", "changes": None})
+    assert "changes" not in changed.to_dict()
+    assert changed.to_dict()["labels"] == {"x-a": [1]}
+    for update in ({"id": "no"}, {"action": "created"}, {"other": 1}, {"type": "a"}):
+        with pytest.raises(ValidationError):
+            event.model_copy(update=update)
+    labels = event.labels.model_copy(update={"x-b": 1})
+    assert labels.to_dict() == {"x-a": [1], "x-b": 1}
+
+
+def test_json_is_read_as_strictly_by_pydantic():
+    good = record_from_dict(example("version"))
+    line = good.to_json()
+    for text in (line, line.encode(), bytearray(line.encode())):
+        assert Version.model_validate_json(text) == good
+    assert TypeAdapter(Version).validate_json(line) == good
+    for old, new in (
+        ('"type":"version",', ""),
+        ('"filename":"見積書_v3.xlsx"', '"filename":null'),
+    ):
+        assert old in line
+        with pytest.raises(ValidationError):
+            Version.model_validate_json(line.replace(old, new))
+        with pytest.raises(ValidationError):
+            TypeAdapter(Version).validate_json(line.replace(old, new))
+    with pytest.raises(NotIJson):
+        Version.model_validate_json(line.replace("{", '{"type":"version",', 1))
+    for bad in (" " + line, line + "\r\n", line.replace(",", ",\n", 1)):
+        with pytest.raises(ValueError, match="white space|more than one line"):
+            Version.model_validate_json(bad)
+    for method in (Version.parse_raw, Version.parse_file):
+        with pytest.raises(TypeError, match="use model_validate_json"):
+            method(line)
+
+
+def test_options_of_pydantic_do_not_loosen_the_reading_of_json():
+    good = record_from_dict(example("version"))
+    line = good.to_json()
+    options = {"strict": False, "extra": "ignore", "context": None, "by_name": True}
+    assert Version.model_validate_json(line, by_alias=True, **options) == good
+    with pytest.raises(TypeError, match="context"):
+        Version.model_validate_json(line, context={})
+    for old, new in (('"type":"version",', ""), ("{", '{"a":1,'), ('"0.1"', "0.1")):
+        assert old in line
+        with pytest.raises(ValidationError):
+            Version.model_validate_json(line.replace(old, new, 1), **options)
+    # Pydantic reads a number from a string unless it is strict.
+    for similarity, accepted in ((0.5, True), ("0.5", False)):
+        edge = {**example("edge"), "relation": "near_duplicate_of"}
+        text = json.dumps(with_its_id({**edge, "similarity": similarity}))
+        if accepted:
+            assert Edge.model_validate_json(text, **options).similarity == 0.5
+        else:
+            with pytest.raises(ValidationError, match="similarity"):
+                Edge.model_validate_json(text, **options)
+
+
+@pytest.mark.skipif(not HAS_EXTRA_OPTION, reason="this Pydantic has no extra option")
+@pytest.mark.parametrize("extra", ["allow", "ignore", "forbid"])
+def test_unknown_field_is_refused_with_every_extra_option(extra):
+    record = {**example("version"), "labels": {"confidentiality": "public"}}
+    made = Version.model_validate(record, extra=extra)
+    assert made == record_from_dict(record)
+    assert made.labels.custom == {}
+    for changed in (
+        {**record, "other": 1},
+        version_with(other=1),
+        {**record, "labels": {"other": 1}},
+    ):
+        with pytest.raises(ValidationError):
+            Version.model_validate(changed, extra=extra)
+        with pytest.raises(ValidationError):
+            TypeAdapter(Version).validate_json(json.dumps(changed), extra=extra)
+    # A custom label is kept or refused, but never left out without an error.
+    labels = {"x-a": 1}
+    if extra == "allow":
+        assert Labels.model_validate(labels, extra=extra).custom == labels
+    else:
+        with pytest.raises(ValidationError):
+            Labels.model_validate(labels, extra=extra)
+
+
+def test_record_is_made_with_the_class_of_its_type():
+    for name in RECORD_TYPES:
+        with pytest.raises(ValidationError, match="class of its type"):
+            Record(**example(name))
+        assert isinstance(record_from_dict(example(name)), Record)
+
+
+def test_record_is_a_type_hint_for_pydantic():
+    class Batch(BaseModel):
+        records: list[Record]
+
+    records = [record_from_dict(example(name)) for name in RECORD_TYPES]
+    batch = Batch(records=records)
+    assert [type(record) for record in batch.records] == list(map(type, records))
+    assert batch.records == records
+
+    version = record_from_dict(example("version"))
+    unchecked = Version.model_construct(**{**fields(version), "id": "no"})
+    bare = Record.model_construct(**fields(version))
+    for bad in (unchecked, bare, example("version"), None):
+        with pytest.raises(ValidationError):
+            Batch(records=[bad])
+
+
+def test_field_with_the_type_hint_record_is_written_whole():
+    class Holder(BaseModel):
+        many: list[Record]
+        named: dict[str, Record]
+        one: Record | None = None
+        either: Version | Record
+
+    records = [record_from_dict(record) for record in record_forms()]
+    expected = [record.to_dict() for record in records]
+    for record, value in zip(records, expected, strict=True):
+        holder = Holder(many=records, named={"a": record}, one=record, either=record)
+        whole = {"many": expected, "named": {"a": value}, "one": value, "either": value}
+        assert holder.model_dump(mode="json") == whole
+        assert json.loads(holder.model_dump_json()) == whole
+        assert TypeAdapter(Record).dump_python(record, mode="json") == value
+        without = holder.model_dump(mode="json", exclude={"one": {"id"}})
+        assert without["one"] == {k: v for k, v in value.items() if k != "id"}
+
+
+def test_unknown_field_is_refused_in_any_mapping():
+    record = example("version")
+    given = ChainMap(record)
+    assert Version.model_validate(given, strict=False) == record_from_dict(record)
+    with pytest.raises(ValidationError):
+        Version.model_validate(ChainMap({"other": 1}, record), strict=False)
+    if HAS_EXTRA_OPTION:
+        with pytest.raises(ValidationError):
+            given = ChainMap({"other": 1}, record)
+            Version.model_validate(given, strict=False, extra="allow")
+
+
+def test_kind_can_be_left_out_of_an_object_made_in_code():
+    digest = spec_support.DIGEST
+    content = {
+        name: value
+        for name, value in example("version")["content"].items()
+        if name != "kind"
+    }
+    made = [
+        Embedded(**content),
+        Referenced(uri="urn:a", version_id="1", digest=digest),
+        Fingerprint(digest=digest),
+        RuleDecided(rule="a"),
+        PersonDecided(person_id=UUID_V5),
+        StatedReason(text="a", stated_by=UUID_V5),
+        InferredReason(
+            text="a", evidence=[Evidence(description="b")], confidence="low"
+        ),
+    ]
+    assert [thing.to_dict()["kind"] for thing in made] == [
+        *("embedded", "referenced", "fingerprint"),
+        *("rule", "person", "stated", "inferred"),
+    ]
+
+
+def objects_in(thing):
+    """Yield a model's object and the objects inside it."""
+    if isinstance(thing, BaseModel):
+        yield thing
+        for value in fields(thing).values():
+            yield from objects_in(value)
+    elif isinstance(thing, tuple):
+        for value in thing:
+            yield from objects_in(value)
+
+
+def test_arrays_are_lists_or_tuples():
+    found = set()
+    for record in record_forms():
+        for thing in objects_in(record_from_dict(record)):
+            given = fields(thing)
+            for name, items in given.items():
+                if not isinstance(items, tuple):
+                    continue
+                found.add(f"{type(thing).__name__}.{name}")
+                for good in (items, list(items)):
+                    made = type(thing)(**{**given, name: good})
+                    assert getattr(made, name) == items
+                for bad in (set(items), dict.fromkeys(items), iter(items), "a"):
+                    with pytest.raises(ValidationError, match="not a list or a tuple"):
+                        type(thing)(**{**given, name: bad})
+    assert found == {
+        *("Version.access", "Edge.evidence", "Event.recipients", "Person.identifiers"),
+        *("Labels.hold", "LabelChanges.unset", "InferredReason.evidence"),
+    }
+
+
+def test_equal_records_have_the_same_json():
+    event = example("event")
+    yes, one, same = (
+        record_from_dict({**event, "labels": {"x-a": [value]}})
+        for value in (True, 1, 1.0)
+    )
+    assert yes != one
+    assert one == same
+    assert len({yes, one, same}) == 2
+    assert one != one.to_dict()
+    assert one.labels != one
+
+
+def test_error_does_not_repeat_a_long_name():
+    with pytest.raises(ValidationError) as raised:
+        Labels.model_validate({"a" * 10_000: 1})
+    assert len(str(raised.value)) < 1000
+
+
+def test_tombstone_can_be_recorded_at_the_time_of_the_destruction():
+    record = example("tombstone")
+    assert check_agreement({**record, "occurred_at": record["recorded_at"]})
+
+
+def test_json_has_the_text_itself():
+    assert "見積書_v3.xlsx" in record_from_dict(example("version")).to_json()
+
+
+@pytest.mark.parametrize("labels", [{}, {"x-a": None, "x-b": {"c": None}}])
+@pytest.mark.parametrize("make", [lambda: example("event"), event_relabeled])
+def test_event_has_its_chain_hash(make, labels):
+    record = {**make(), "labels": labels, "recipients": [UUID_V5, UUID_V7]}
+    event = record_from_dict(record)
+
+    assert event.body_digest() == spec_support.body_digest(record)
+    assert event.chain_hash() == spec_support.chain_hash(record)
+    later = record_from_dict({**record, "prev_hash": event.chain_hash()})
+    assert later.chain_hash() != event.chain_hash()
+    assert later.body_digest() == event.body_digest()
+
+
+def test_tombstone_of_the_examples_follows_the_event():
+    event = record_from_dict(example("event"))
+    assert record_from_dict(example("tombstone")).prev_hash == event.chain_hash()
+
+
+def document(**fields) -> Document:
+    record = example("document")
+    names = ("id", "cell_id", "occurred_at", "recorded_at", "source_id", "native_id")
+    return Document(**{name: record[name] for name in names}, labels=Labels(), **fields)
+
+
+def test_code_may_leave_out_what_has_one_value():
+    made = document()
+
+    assert made.to_dict() == {**example("document"), "labels": {}}
+    assert list(made.to_dict())[:3] == ["id", "type", "spec_version"]
+
+
+def test_code_may_give_none_for_an_absent_field():
+    labels = Labels(confidentiality=None, retention=None, hold=None)
+    assert labels.to_dict() == {}
+
+
+@pytest.mark.parametrize("name", ["type", "spec_version"])
+def test_read_record_needs_every_field(name):
+    record = example("document")
+    del record[name]
+    assert not accepts(record)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda record: record.update(filename=None),
+        lambda record: record["labels"].update(confidentiality=None),
+        lambda record: record["labels"]["retention"].update(delete_after=None),
+        lambda record: record["access"][0].update(person_id=None),
+    ],
+)
+def test_read_record_refuses_null_for_an_absent_field(change):
+    record = copy.deepcopy(example("version"))
+    change(record)
+    assert not accepts(record)
+
+
+def test_record_cannot_change():
+    record = record_from_dict(example("version"))
+    with pytest.raises(ValidationError):
+        record.filename = "other.xlsx"
+    with pytest.raises(ValidationError):
+        record.labels.confidentiality = "public"
+    assert isinstance(record.access, tuple)
+    assert len({record, record_from_dict(example("version"))}) == 1
+
+
+@pytest.mark.parametrize(
+    ("record", "message"),
+    [
+        ({**example("document"), "id": UUID_V5}, "version 5 UUID of 'document:"),
+        ({**example("document"), "cell_id": UUID_V5}, "cell_id"),
+        (version_with(ocfl_object=f"urn:uuid:{UUID_V5}"), "does not name its Document"),
+        ({**example("person"), "labels": {"hold": ["LH-1"]}}, "hold label"),
+        (
+            {**event_relabeled(), "target_id": event_relabeled()["id"]},
+            "it targets itself",
+        ),
+        (
+            {
+                **event_relabeled(),
+                "changes": {"set": {"x-a": 1, "x-b": 1}, "unset": ["x-a"]},
+            },
+            "x-a is in both set and unset",
+        ),
+        (
+            {**tombstone_by_retention(), "occurred_at": "2026-12-01T00:00:05+09:00"},
+            "occurred_at is later than its recorded_at",
+        ),
+        (
+            {
+                **example("edge"),
+                "id": UUID_V7,
+                "decided_by": {"kind": "person", "person_id": UUID_V5},
+                "subject_id": UUID_V5,
+                "object_id": UUID_V5,
+            },
+            "subject_id and object_id are the same",
+        ),
+    ],
+)
+def test_rule_for_one_record_is_kept(record, message):
+    assert not check_agreement(record)
+    with pytest.raises(ValidationError, match=message):
+        record_from_dict(record)
+
+
+@pytest.mark.parametrize(
+    "line", [b"", b"[]", b"1", b"{}", b'{"type": "note"}', b'{"a": 1, "a": 1}', b"\xff"]
+)
+def test_read_record_raises_a_value_error(line):
+    with pytest.raises(ValueError):
+        read_record(line)
+
+
+def test_read_record_takes_one_line():
+    line = json.dumps(example("version")).encode()
+    assert read_record(line + b"\n") == read_record(line)
+    for bad in (b" " + line, line + b" ", line + b"\r\n", line + b"\n\n", b"\n" + line):
+        with pytest.raises(ValueError, match="white space"):
+            read_record(bad)
+    with pytest.raises(ValueError, match="more than one line"):
+        read_record(json.dumps(example("version"), indent=1).encode())
+    with pytest.raises(TypeError, match="a line is bytes, not str"):
+        read_record(line.decode())
+
+
+def test_read_record_keeps_to_the_limits():
+    line = json.dumps(example("version")).encode()
+    with pytest.raises(LimitReached):
+        read_record(line, Limits(json_bytes=len(line) - 1))
+    assert read_record(line, Limits(json_bytes=len(line)))

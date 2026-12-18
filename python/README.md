@@ -3,7 +3,7 @@
 The Mekoria open format as code: models for each record type, validators,
 export reading and writing, a connector SDK and a command-line tool.
 
-**Status:** pre-release. `mekoria validate` works. The models, export reading
+**Status:** pre-release. `mekoria validate` and the models work. Export reading
 and writing, the connector SDK, `mekoria inspect` and `mekoria schema` are not
 implemented yet.
 
@@ -42,6 +42,48 @@ print(report.result)
 for finding in report.failed:
     print(finding.name, finding.where, finding.message)
 ```
+
+## Read and make records
+
+`mekoria.models` has a [Pydantic](https://docs.pydantic.dev) model for each of
+the eight record types. `read_record` takes one line of a records file:
+
+```python
+from pathlib import Path
+
+from mekoria.models import read_record
+
+records = Path("path/to/export/data/records")
+with open(records / "version.jsonl", "rb") as lines:
+    for line in lines:
+        version = read_record(line)
+        print(version.filename, version.content.kind, version.labels.custom)
+```
+
+- A model raises a `ValueError` for a record that its schema rejects, or that
+  breaks a rule of the spec for one record, such as how its `id` is made. The
+  rules that compare records need `mekoria validate`.
+- Read JSON with `read_record` or a model's `model_validate_json`. A Pydantic
+  `TypeAdapter`, or your own model with a record as a field, does not see that an
+  object has two members with the same name, which the spec forbids.
+- `Record` can be the type hint of a field in your own Pydantic model. The field
+  takes records, not dicts: make them with `record_from_dict`.
+- Timestamps, identifiers and digests are strings. A record that is read and
+  written again with `to_json()` has the same hash.
+- `chain_hash()` of an Event or a Tombstone gives the `prev_hash` of the next
+  one.
+- Records cannot be changed. `model_copy(update={...})` makes a changed copy and
+  checks it. Pydantic's `model_construct` makes a record without any check.
+- A field that a record does not have is `None`.
+- Two records are equal if they have the same canonical JSON.
+- `mekoria.ids` makes the identifiers of section 3.1 of the spec:
+  `source_id(cell_id, kind, account)`, `document_id(source_id, native_id)`,
+  `version_id(document_id, native_id)`, `person_id`, `event_id`, `edge_id` and
+  `tombstone_id` for the records that software makes, and `uuid7()` for those
+  that a person makes.
+- `mekoria.values.timestamp(time.time_ns())` writes a timestamp in UTC, and
+  `timestamp(nanoseconds, 540)` one with the offset `+09:00`. It keeps every
+  nanosecond.
 
 ## Development
 
