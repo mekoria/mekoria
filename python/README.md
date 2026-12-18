@@ -3,9 +3,9 @@
 The Mekoria open format as code: models for each record type, validators,
 export reading and writing, a connector SDK and a command-line tool.
 
-**Status:** pre-release. `mekoria validate`, the models, the export reader, the
-export writer and the connector SDK work. `mekoria inspect` and `mekoria schema`
-are not implemented yet.
+**Status:** pre-release. The commands `mekoria validate`, `mekoria inspect` and
+`mekoria schema`, the models, the export reader, the export writer and the
+connector SDK work.
 
 ## Validate an export
 
@@ -22,7 +22,7 @@ checked against the others.
 |---|---|---|
 | `valid` | 0 | Every check was made, and none failed. |
 | `invalid` | 1 | At least one check failed. |
-| none | 2 | There is no result: for example, the path is not a directory, or the export follows another version of the spec. |
+| none | 2 | There is no result: for example, the path is not a directory, the export follows another version of the spec, or the output cannot be written. |
 | `incomplete` | 3 | No check failed, and some were not made, for example because an earlier export is missing. |
 
 - `--json` prints the report as JSON, and `--all` prints every finding.
@@ -41,6 +41,63 @@ report = validate(["path/to/export"])
 print(report.result)
 for finding in report.failed:
     print(finding.name, finding.where, finding.message)
+```
+
+## Look at an export
+
+```sh
+mekoria inspect path/to/export
+```
+
+This prints the main parts of the manifest, the number of documents and versions
+of each source, and the number of versions with each kind of content pointer:
+
+```
+/path/to/export
+  export      01a22ee6-b000-7d86-8910-da1ef7180101
+  cell        01a0f4c2-c400-75dc-8d3a-e7fc39d307e2
+  created at  2026-12-01T09:00:00+09:00
+  range       full
+  content     included
+  records     3 source, 6 document, 8 version, 2 edge, 6 event, 4 person, 2 decision, 1 tombstone
+  chain head  sha512:8b70d1a4…
+
+Sources:
+  git "https://git.example.co.jp/sales/quote-tools.git": 1 document, 1 version
+  m365_mail "tanaka@example.co.jp": 2 documents, 2 versions
+  onedrive "sales@example.co.jp": 3 documents, 5 versions
+
+Content pointers of the versions: 6 embedded, 1 referenced, 1 fingerprint
+  Tombstones say that the content of 1 of them was destroyed.
+```
+
+- One export is read alone. Several are read as one series, so give the full
+  export and every one after it, in any order. Without the earlier exports, an
+  incremental one can have documents and versions whose source is not known.
+- `inspect` reads no content and does not check that the export is right:
+  `validate` does. The line `records` has the numbers that the manifest gives.
+  `inspect` reads only the files of the sources, documents, versions and
+  tombstones.
+- A name longer than 100 characters is cut, with `...` after it.
+- `--json` prints the whole manifests, the whole names and the counts as JSON.
+- `chain head` is the cell's chain hash at the time of the export, as the export
+  gives it. If you made the export, you can send the hash to its reader in
+  another way, for `mekoria validate --head`. If you received the export, do not
+  take the hash for `--head` from the export itself: the two always agree.
+- The exit status is 0, or 2 if the exports cannot be read or the output cannot
+  be written.
+
+## Get the schemas
+
+`mekoria schema` prints the names of the JSON Schemas of the spec, and
+`mekoria schema version` prints the one with that name. The schemas refer to each
+other by file name, so a tool that uses one needs the others beside it:
+
+```sh
+mkdir schemas
+for name in $(mekoria schema); do
+  mekoria schema "$name" > "schemas/$name.schema.json"
+done
 ```
 
 ## Read an export

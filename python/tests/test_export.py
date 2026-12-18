@@ -715,17 +715,19 @@ def test_reader_reads_every_export_that_follows_the_rules(seed, tmp_path):
 # The package
 
 
-def test_validator_does_not_import_pydantic():
-    code = "import sys, mekoria.cli; print('pydantic' in sys.modules)"
+@pytest.mark.parametrize("arguments", [["validate", str(GOLDEN_BAG)], ["schema"]])
+def test_only_inspect_needs_pydantic(arguments):
+    code = "import sys; from mekoria.cli import main; print(main(sys.argv[1:]))"
+    code += "; print('pydantic' in sys.modules)"
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
     done = subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", code, *arguments],
         capture_output=True,
         text=True,
         check=True,
         env=environment,
     )
-    assert done.stdout.strip() == "False"
+    assert done.stdout.splitlines()[-2:] == ["0", "False"]
 
 
 def test_manifest_made_in_code():

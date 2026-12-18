@@ -537,6 +537,18 @@ def test_command_fails_for_an_invalid_export(tmp_path, capsys):
     assert "data/notes.txt" in out
 
 
+def test_command_prints_ten_findings_or_all(tmp_path, capsys):
+    shutil.copytree(GOLDEN_BAG, tmp_path / "bag")
+    for number in range(12):
+        write(tmp_path / f"bag/data/notes-{number}.txt", "x")
+
+    for options, shown in (([], 10), (["--all"], 12)):
+        assert main(["validate", *options, str(tmp_path / "bag")]) == 1
+        out = capsys.readouterr().out.split("  bag-files (12)\n")[1]
+        assert out.count("data/notes-") == shown
+        assert ("    and 2 more. Use --all to see them.\n" in out) == (shown == 10)
+
+
 def test_command_tells_incomplete_apart(tmp_path, capsys):
     cell = HonestCell(tmp_path)
     cell.source()
