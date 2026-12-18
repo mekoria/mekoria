@@ -3,9 +3,9 @@
 The Mekoria open format as code: models for each record type, validators,
 export reading and writing, a connector SDK and a command-line tool.
 
-**Status:** pre-release. `mekoria validate` and the models work. Export reading
-and writing, the connector SDK, `mekoria inspect` and `mekoria schema` are not
-implemented yet.
+**Status:** pre-release. `mekoria validate`, the models and the export reader
+work. The export writer, the connector SDK, `mekoria inspect` and
+`mekoria schema` are not implemented yet.
 
 ## Validate an export
 
@@ -42,6 +42,89 @@ print(report.result)
 for finding in report.failed:
     print(finding.name, finding.where, finding.message)
 ```
+
+## Read an export
+
+```python
+from mekoria.export import ContentState, Export
+from mekoria.models import Document, Version
+
+export = Export("path/to/export")
+print(export.manifest.created_at, export.manifest.scope.range)
+
+documents = {document.id: document for document in export.records(Document)}
+for version in export.records(Version):
+    document = documents.get(version.document_id)
+    state = export.content_state(version)
+    print(document and document.native_id, version.filename, state)
+    if state is ContentState.VERIFIED:
+        data = export.read_content(version)
+        print(len(data), "bytes at", export.content_path(version))
+```
+
+- `records()` gives every record, and `records(Version)` those of one type, as
+  the models below. The files are read one line at a time.
+- The reader checks each record alone and against the manifest, and raises an
+  `ExportError` at the first line that breaks a rule. Only `chained()` checks the
+  hash chain. Nothing in the reader checks the checksums of the bag, or compares
+  one record with another in any other way: validate an export before you rely
+  on it.
+- It raises `LimitReached` at a line or a manifest that is over a limit, and
+  `UnsupportedVersion` for an export of another version of the spec. Neither is
+  an `ExportError`. `Export(path, Limits(...))` sets other limits.
+- `content_state` gives the state that section 6.6 of the spec defines.
+  `read_content` returns the bytes only if they are *verified*, and raises
+  `ContentUnavailable` otherwise. It reads the whole content into memory. For a
+  large one, ask `content_state` and then open `content_path`.
+- An `Export` knows its own records only. A later export of the series can have a
+  Tombstone for a Version of this one. Asking an export for the content of a
+  Version that it does not hold raises a `ValueError`. So does a Version with the
+  `id` of one that it holds and any other difference.
+- `chained()` gives the Events and the Tombstones in the order of the hash chain,
+  after it has checked `chain.jsonl`. If the chain breaks a rule, it raises an
+  `ExportError` and gives no record. It keeps them all in memory: about 3 kB for
+  a small record, and more for a larger one. `chained(only)` keeps and gives
+  those for which the function `only` returns `True`, and each other record
+  takes about 0.7 kB. `only` must return `True` or `False`. `destroyed()` gives
+  the ids of the Versions that the export's Tombstones target.
+- The labels of a record are those it was written with. A later `relabeled`
+  Event can change them, and only a `Series` applies it.
+
+### Read a series
+
+A cell can send a full export, and later incremental ones with what it added. A
+`Series` reads them as one:
+
+```python
+from mekoria.export import Series
+from mekoria.models import Version
+
+series = Series(["path/to/full", "path/to/incremental"])
+for version in series.records(Version):
+    labels = series.labels(version)
+    print(version.filename, labels.confidentiality, series.content_state(version))
+```
+
+- Give the full export and every export after it, in any order. A gap in the
+  series, or two exports that build on the same one, raise a `ValueError`. A
+  `Series` cannot know that a later export exists, so it does not report one that
+  you left out at the end.
+- `labels` gives the effective labels of section 3.4 of the spec, as they are at
+  the end of the last export you gave. The record itself does not change, so it
+  keeps its hash. The first call checks the hash chain, which gives the order of
+  the changes.
+- `content_state` and `read_content` take a Tombstone in a later export into
+  account. `content_path` does not.
+- `series.exports` has the exports in order. Unlike an `Export` that you open
+  yourself, each of them also raises an `ExportError` at a record that is not
+  later than the export before.
+- Three properties say where the next export starts. `cell_id` is the cell.
+  `cut` is the `created_at` of the last export: the next one covers the records
+  with a later `recorded_at`. `chain_head` is the `prev_hash` of the first Event
+  or Tombstone after the series. `destroyed()` gives the ids of the Versions that
+  a Tombstone of the series targets.
+- As with one export, validate the series before you rely on it: `validate` takes
+  all of the exports in one call.
 
 ## Read and make records
 
