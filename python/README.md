@@ -7,6 +7,14 @@ export reading and writing, a connector SDK and a command-line tool.
 0.1 of the [spec](https://github.com/mekoria/mekoria/tree/main/spec), which is a
 draft, so the format and the API can still change.
 
+## Install
+
+```sh
+pip install mekoria
+```
+
+This needs Python 3.11 or later.
+
 ## Validate an export
 
 ```sh
