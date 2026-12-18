@@ -1,7 +1,8 @@
 # Release the Python package
 
-A tag such as `python-v0.1.0` publishes the `mekoria` package to PyPI. The
-spec has its own tags, such as `spec-v0.1`, and they publish nothing.
+A tag such as `python-v0.1.0` publishes the `mekoria` package to PyPI, and then
+makes a GitHub release with the same files. The spec has its own tags, such as
+`spec-v0.1`, and they publish nothing.
 
 Before the first release, make the settings below. GitHub does not say if one
 is missing. If the environment `pypi` does not exist, GitHub creates it without
@@ -29,6 +30,9 @@ settings stop a person who can push to the repository.
    - The second restricts updates and deletions. Its bypass list is empty.
 4. Add a branch ruleset for `main` that requires a pull request with passing
    checks, and that blocks force pushes and deletions.
+5. Under **Settings**, in the section **Releases**, select **Enable release
+   immutability**. Nobody can then change the files of a GitHub release, and
+   GitHub signs a list of their hashes. This applies only to later releases.
 
 ## Settings on PyPI
 
@@ -68,6 +72,9 @@ becomes a normal one. Until that release, the name `mekoria` is not reserved.
    git push origin python-v0.1.0a1
    ```
 
+   Do not make the release on GitHub's web page. It would be public before CI
+   has run, and the workflow could not make its own.
+
 3. Wait for the run of the [`Release`](../.github/workflows/release.yml)
    workflow to ask for approval. Before you approve it, check that:
    - you or another maintainer pushed the tag;
@@ -80,6 +87,24 @@ The job `tag` checks that the tag matches the version and that its commit is on
 the wheel. After the approval, the workflow publishes the files of that build,
 each with a signed attestation that names this repository and the workflow.
 
+The job `github-release` then makes the GitHub release. It attaches the same
+files and a software bill of materials (SBOM), which
+[Syft](https://github.com/anchore/syft) makes in CI. The SBOM lists the Python
+packages that a new install had when CI ran, on Linux with Python 3.14. It does
+not list the Rust libraries in `pydantic-core`, which has its own SBOM in its
+wheel. You can edit the notes of the release afterwards.
+
+With the setting for release immutability, a person who downloaded one of these
+files from the GitHub release can check it. The command needs a GitHub account
+and `gh auth login`:
+
+```sh
+gh release verify-asset python-v<version> mekoria-<version>.tar.gz --repo mekoria/mekoria
+```
+
+It cannot check the "Source code" archives. GitHub makes those itself, from the
+whole repository, and they are not the source archive on PyPI.
+
 ## If a release fails
 
 - **A job failed before the approval.** Nothing was published. If the network
@@ -89,5 +114,22 @@ each with a signed attestation that names this repository and the workflow.
   same files. PyPI accepts a file again if its bytes are the same. Do not use
   **Re-run all jobs**, which builds the files again: PyPI refuses a file that
   has a name it knows and other bytes.
-- **The release is published, and it is wrong.** Yank it on PyPI, and publish a
-  new version.
+- **The package is on PyPI, and the job `github-release` failed.** Use **Re-run
+  failed jobs**, which runs only that job again. GitHub allows this for 30 days.
+  If the job fails again, make the release by hand from the files of the run,
+  which GitHub keeps for 90 days:
+
+  ```sh
+  gh run download <run-id> --repo mekoria/mekoria --name package --name sbom --dir release
+  gh release create python-v<version> release/*/* --repo mekoria/mekoria \
+    --verify-tag --title "mekoria <version>" --generate-notes --prerelease
+  ```
+
+  There must be three files in `release`. Leave out `--prerelease` if the
+  version is not an alpha, a beta or a release candidate.
+- **GitHub refuses the release because an immutable release had the same tag.**
+  This version cannot have a GitHub release. The package on PyPI is not
+  affected, so do nothing. For the same reason, never delete a published GitHub
+  release.
+- **The release is published, and it is wrong.** Yank it on PyPI, say so in the
+  notes of the GitHub release, and publish a new version.

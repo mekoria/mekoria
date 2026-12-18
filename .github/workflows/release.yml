@@ -1,7 +1,8 @@
 name: Release
 
 # Publishes the mekoria package to PyPI when a tag such as python-v0.1.0 is
-# pushed. docs/releasing.md has the steps and the settings this needs.
+# pushed, and then makes a GitHub release. docs/releasing.md has the steps and
+# the settings this needs.
 on:
   push:
     tags: ["python-v*"]
@@ -44,3 +45,43 @@ jobs:
       # It also signs an attestation for each file, which names this repository
       # and workflow.
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  # This is last, so GitHub never announces a version that PyPI does not have.
+  github-release:
+    needs: [ci, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ci.outputs.package }},${{ needs.ci.outputs.sbom }}
+          path: dist
+          merge-multiple: true
+      # The download only warns about a missing artifact. The command names each
+      # file, because it fails if one is missing.
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=${GITHUB_REF_NAME#python-v}
+          case $version in
+            *a* | *b* | *rc* | *dev*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          # GitHub shows each line break in the notes.
+          cat > notes.md <<EOF
+          \`\`\`sh
+          pip install mekoria==$version
+          \`\`\`
+
+          \`mekoria-$version-py3-none-any.whl\` and \`mekoria-$version.tar.gz\` are the same files as [on PyPI](https://pypi.org/project/mekoria/$version/). GitHub itself makes the "Source code" archives, from the whole repository.
+
+          \`mekoria-$version.spdx.json\` is a software bill of materials (SBOM). It lists the Python packages that a new install had when CI built this version, on Linux with Python 3.14.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "mekoria $version" \
+            --prerelease="$prerelease" --notes-file notes.md --generate-notes \
+            "dist/mekoria-$version-py3-none-any.whl" \
+            "dist/mekoria-$version.tar.gz" \
+            "dist/mekoria-$version.spdx.json"
