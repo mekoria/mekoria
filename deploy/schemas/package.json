@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "sh build.sh && cf deploy ./public"
+  },
+  "devDependencies": {
+    "cf": "1.2.0"
+  }
+}

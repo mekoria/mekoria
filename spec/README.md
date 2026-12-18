@@ -25,6 +25,8 @@ The spec has its own version, separate from software releases.
 - Every record carries a `spec_version` field, so a reader knows which version
   of the spec a record follows.
 - A software release states which spec versions it reads and writes.
+- The schemas of each version are on `mekoria.dev`, at the URLs in their `$id`.
+  [`deploy/schemas/`](../deploy/schemas/) puts them there.
 
 This folder moves to its own repository, with its history, when the first of
 these happens: the spec reaches 1.0, someone else writes a reader or writer, or
