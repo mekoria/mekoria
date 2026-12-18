@@ -3,8 +3,8 @@
 The Mekoria open format as code: models for each record type, validators,
 export reading and writing, a connector SDK and a command-line tool.
 
-**Status:** pre-release. `mekoria validate`, the models, the export reader and
-the export writer work. The connector SDK, `mekoria inspect` and `mekoria schema`
+**Status:** pre-release. `mekoria validate`, the models, the export reader, the
+export writer and the connector SDK work. `mekoria inspect` and `mekoria schema`
 are not implemented yet.
 
 ## Validate an export
@@ -274,6 +274,108 @@ with open(records / "version.jsonl", "rb") as lines:
 - `mekoria.values.timestamp(time.time_ns())` writes a timestamp in UTC, and
   `timestamp(nanoseconds, 540)` one with the offset `+09:00`. It keeps every
   nanosecond.
+
+## Write a connector
+
+A connector reads one account of a source system. Subclass `Connector`, and say
+in `sync` what the source has:
+
+```python
+from mekoria.sdk import Connector, FoundVersion
+
+
+class Wiki(Connector):
+    kind = "wiki"
+    name = "example-wiki"
+    version = "0.1.0"
+
+    def sync(self, cursor):
+        # The wiki numbers its changes, and the cursor is the last number seen.
+        changes = fetch_changes(self.account, after=cursor)
+        found = [
+            FoundVersion(
+                document=change.page_id,
+                version=str(change.revision),
+                location=change.space,
+                filename=change.title + ".html",
+                occurred_at=change.saved_at,
+                content=change.html.encode(),
+            )
+            for change in changes
+        ]
+        return found, max((change.number for change in changes), default=cursor)
+
+
+result = Wiki("docs.example.com").run("path/to/exports")
+print(result.export, result.skipped)
+```
+
+- `run` reads the source once. It writes what is new as an export in a new
+  directory under the one you give. `result.export` is that export, or `None`
+  if nothing is new. The first export is a full one, and each later one is
+  incremental. The directory holds the exports of one cell: several accounts
+  can share it.
+- One run at a time works on a directory. A run holds a lock of the operating
+  system on the file `.lock` in it, and another run raises a `BlockingIOError`
+  meanwhile. The system releases the lock when the process ends, also if it is
+  killed, and the file itself stays. The names in the directory that start with
+  a dot are the run's own: do not change them. A run deletes the `.spool-` and
+  `.mekoria-` directories that a killed run left.
+- `run` makes the records: a Source for the account, a Document for each
+  document and a Version for each version, with the identifiers of section 3.1
+  of the spec. A connector makes no identifier, so reading the same thing twice
+  cannot make two records.
+- A version that the cell has is left out, whatever `sync` says of it. A change
+  in the source is a new version, with a `version` that the document did not
+  have.
+- `content` is the bytes of the version, a `Path` of a file that has them, or a
+  function that opens such a file or a pipe. It is read once, and only for a
+  new version: `run` copies it into a directory beside the exports, which it
+  deletes at the end, so a run needs twice the space of the new content.
+- A version is left out of the run if reading its file raises an `OSError`, or
+  if the size or the modification time of a regular file changes while it is
+  read. `result.skipped` lists each such version with the error. The cursor is
+  then not saved, so the next run gets the same cursor and tries again. A
+  version that can never be read keeps the cursor where it is: leave it out in
+  `sync` once you know that.
+- `occurred_at` is a timestamp, which `mekoria.values.timestamp` makes.
+- The pointer's `path` is `filename` if section 7.3 of the spec takes it: every
+  system accepts it as a file name, and it is in Unicode Normalization Form C.
+  Otherwise it is `content`. The Version's `filename` has the name in both
+  cases.
+- `cursor` is the one that `run` saved last for the account, or `None`. It is a
+  JSON value, with lists and not tuples, and it is complete when `sync` returns.
+  `run` saves it under `.cursors` in the directory after the export is written.
+  A cursor only saves work: `run` leaves out what the cell has, so `sync` can
+  return everything each time, and a cursor can go back a little to be safe.
+  `run` gives `None` again if the saved cursor is of exports that are not in
+  the directory.
+- If a field of the source can give text that I-JSON forbids, such as a file
+  name with bytes that are not UTF-8, encode every text from that field as
+  section 2 of the spec says, before it goes into a `FoundVersion`.
+- `run(directory, limits=Limits(...))` reads the exports with other limits. No
+  record over the limits is written.
+- A connector cannot yet give a Person, an Event or an Edge, so an entry of
+  `access` cannot have a `person_id`.
+
+`mekoria.sdk.fs` has an example, which reads the files under a folder with the
+standard library only:
+
+```python
+from mekoria.sdk.fs import FsConnector
+
+connector = FsConnector("path/to/folder", account="sales-share")
+result = connector.run("path/to/exports")
+print(result.export, result.skipped, connector.unreadable)
+```
+
+Each file is a Document, named by its path under the folder. Each state of a
+file that a run sees is a Version, named by the file's modification time and
+size. The connector does not follow symbolic links, and it writes nothing when a
+file is deleted. A folder that it cannot list, and a file whose size and time
+it cannot get, are left out and listed in `unreadable`. A file that it cannot open, or that changes after it was listed,
+is in `result.skipped`. The exports cannot be in the folder, nor the folder in
+the directory of the exports. Its module says how it encodes names.
 
 ## Errors
 

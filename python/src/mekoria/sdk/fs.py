@@ -1,0 +1,211 @@
+"""An example connector: the files under one folder.
+
+    from mekoria.sdk.fs import FsConnector
+
+    connector = FsConnector("path/to/folder", account="sales-share")
+    result = connector.run("path/to/exports")
+
+Each regular file is a Document, whose `native_id` is the path of the file under
+the folder, with `/` between the names and none at the start. Each state of a
+file that a run sees is a Version, whose `native_id` is the modification time in
+nanoseconds, a colon and the size in bytes. Its `location` is `/` and the path
+of the file's folder. So a file that changes without a new time or size gets no
+new Version, and one whose time alone changes gets one.
+
+Every name is encoded as section 2 of the spec asks: `%` is written as `%25`,
+and each byte that is not UTF-8 and each character that I-JSON forbids as `%`
+and two uppercase hexadecimal digits for each of its bytes. Decode a name by
+replacing each `%XX` with its byte.
+
+The connector does not follow symbolic links or the junctions of Windows, and
+it leaves out what is not a regular file. A folder that it cannot list, and a
+file whose size and time it cannot get, are left out of the run and listed in
+the connector's `unreadable`. A file that it cannot open, or that changes after
+it was listed, is left out and listed in the `skipped` of the run's result. The
+next run tries all of them again.
+
+It writes nothing when a file is deleted or renamed: a renamed file is a new
+Document. A file system keeps no history, so a state that no run saw is not
+recorded.
+"""
+
+import os
+import sys
+from collections.abc import Iterator
+from functools import partial
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from mekoria import __version__
+from mekoria.sdk.connector import Connector, FoundVersion, RunResult
+from mekoria.values import Limits, timestamp
+
+_MOUNT_POINT = 0xA0000003
+"""stat.IO_REPARSE_TAG_MOUNT_POINT, which only Windows has."""
+
+
+def _is_link(entry: os.DirEntry) -> bool:
+    """Tell whether an entry is a symbolic link or a junction of Windows."""
+    if entry.is_symlink():
+        return True
+    if os.name != "nt":
+        return False
+    if sys.version_info >= (3, 12):
+        return entry.is_junction()
+    tag = getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0)
+    return tag == _MOUNT_POINT
+
+
+def _is_inside(path: Path, directory: Path) -> bool:
+    """Tell whether a path is a directory or is in it. The path need not
+    exist. If the directory does not, the answer is no."""
+    try:
+        wanted = os.stat(directory)
+    except OSError:
+        return False
+    resolved = path.resolve()
+    for above in (resolved, *resolved.parents):
+        try:
+            # Not by the names: a file system can take two spellings of one.
+            if os.path.samestat(os.stat(above), wanted):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def encode_name(name: str) -> str:
+    """Return a name of the file system as the records have it."""
+    text = os.fsencode(name).decode("utf-8", "surrogateescape")
+    return "".join(map(_encoded, text)) if _needs_encoding(text) else text
+
+
+def _needs_encoding(text: str) -> bool:
+    return "%" in text or any(map(_is_forbidden, text))
+
+
+def _is_forbidden(character: str) -> bool:
+    """Tell whether I-JSON forbids a character: a surrogate or a noncharacter."""
+    point = ord(character)
+    if 0xD800 <= point <= 0xDFFF or 0xFDD0 <= point <= 0xFDEF:
+        return True
+    return point & 0xFFFE == 0xFFFE
+
+
+def _encoded(character: str) -> str:
+    if character != "%" and not _is_forbidden(character):
+        return character
+    # A byte that is not UTF-8 was read as a surrogate, and is that byte again.
+    data = character.encode("utf-8", "surrogateescape")
+    return "".join(f"%{byte:02X}" for byte in data)
+
+
+def _version(status: os.stat_result) -> str:
+    return f"{status.st_mtime_ns}:{status.st_size}"
+
+
+def _open(path: Path, version: str) -> BinaryIO:
+    """Open a file, if it is still as it was when it was listed."""
+    file = open(path, "rb")
+    if _version(os.fstat(file.fileno())) != version:
+        file.close()
+        raise OSError("the file changed after it was listed")
+    return file
+
+
+class FsConnector(Connector):
+    """Reads the files under a folder. The module says what it records."""
+
+    kind = "fs"
+    name = "mekoria-fs"
+    version = __version__
+
+    def __init__(self, root: str | os.PathLike, account: str) -> None:
+        """root is the folder. account names it in the records, and the
+        identifiers are made from it: keep it when the folder moves."""
+        super().__init__(account)
+        self.root = Path(root)
+        self.unreadable: list[tuple[Path, str]] = []
+        """The folders that the last `sync` could not list and the files whose
+        size and time it could not get, each with the reason."""
+
+    def run(
+        self,
+        directory: str | os.PathLike,
+        *,
+        cell_id: str | None = None,
+        check: bool = True,
+        limits: Limits | None = None,
+    ) -> RunResult:
+        """Do what `Connector.run` does. The directory cannot be in the folder:
+        each run would then read the exports of the runs before as new files.
+        The folder cannot be in the directory either, which holds exports only.
+
+        Raises ValueError if one is in the other, and FileNotFoundError if
+        the folder does not exist, both before anything is written.
+        """
+        # A folder that does not exist would be made with the directory, if the
+        # directory is in it.
+        os.stat(self.root)
+        if _is_inside(Path(directory), self.root):
+            raise ValueError(f"{directory} is in the folder {self.root} that is read")
+        if _is_inside(self.root, Path(directory)):
+            raise ValueError(f"the folder {self.root} is in the directory {directory}")
+        return super().run(directory, cell_id=cell_id, check=check, limits=limits)
+
+    def sync(self, cursor: Any) -> tuple[list[FoundVersion], dict[str, str]]:
+        """Return the files that changed since the cursor, and a new cursor.
+
+        The cursor has the Version `native_id` of each file, by the Document
+        `native_id`.
+        """
+        seen = cursor if isinstance(cursor, dict) else {}
+        self.unreadable = []
+        found, state = [], {}
+        for names, path in sorted(self._files()):
+            try:
+                status = path.stat(follow_symlinks=False)
+            except OSError as error:
+                self.unreadable.append((path, str(error)))
+                continue
+            document = "/".join(names)
+            version = _version(status)
+            state[document] = version
+            if seen.get(document) != version:
+                found.append(
+                    FoundVersion(
+                        document=document,
+                        version=version,
+                        location="/" + "/".join(names[:-1]),
+                        filename=names[-1],
+                        occurred_at=timestamp(status.st_mtime_ns),
+                        content=partial(_open, path, version),
+                    )
+                )
+        return found, state
+
+    def _files(self) -> Iterator[tuple[tuple[str, ...], Path]]:
+        """Yield the encoded names under the root and the path of each file."""
+        waiting: list[tuple[tuple[str, ...], Path]] = [((), self.root)]
+        while waiting:
+            names, directory = waiting.pop()
+            try:
+                with os.scandir(directory) as listing:
+                    entries = list(listing)
+            except OSError as error:
+                # Not the root: a folder that is gone is not an empty one.
+                if directory == self.root:
+                    raise
+                self.unreadable.append((directory, str(error)))
+                continue
+            for entry in entries:
+                below = (*names, encode_name(entry.name))
+                try:
+                    if _is_link(entry):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        waiting.append((below, Path(entry.path)))
+                    elif entry.is_file(follow_symlinks=False):
+                        yield below, Path(entry.path)
+                except OSError as error:
+                    self.unreadable.append((Path(entry.path), str(error)))
