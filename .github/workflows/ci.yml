@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml runs these jobs for a release tag.
+  workflow_call:
+    outputs:
+      package:
+        description: The id of the artifact with the built package
+        value: ${{ jobs.package.outputs.id }}
 
 permissions:
   contents: read
@@ -41,4 +47,71 @@ jobs:
       - run: uv run ruff format --check
       - run: uv run ty check
       - run: uv run pytest
-      - run: uv build
+
+  # release.yml publishes the files that this job uploads. The build tools have
+  # fixed hashes, and there is no cache, which another workflow run could have
+  # written.
+  package:
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          python-version: "3.14"
+          enable-cache: false
+      - run: uv build --build-constraints build-constraints.txt --require-hashes
+        working-directory: python
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: package
+          path: python/dist/mekoria-*
+          if-no-files-found: error
+
+  # This installs the newest dependencies and runs their code, so it must not
+  # be in the job that builds: they could change the files before the upload.
+  installed:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          python-version: "3.14"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.id }}
+          path: ${{ runner.temp }}/package
+      - name: Install the wheel outside the repository
+        working-directory: ${{ runner.temp }}
+        run: |
+          uv venv
+          uv pip install package/mekoria-*.whl
+      - name: Compare the installed files with the source
+        working-directory: ${{ runner.temp }}
+        run: |
+          site=$(echo .venv/lib/python3.*/site-packages)
+          diff -r "$GITHUB_WORKSPACE/python/src/mekoria" "$site/mekoria"
+          diff "$GITHUB_WORKSPACE/LICENSE" "$site"/mekoria-*.dist-info/licenses/LICENSE
+      - name: Import every module, and run the commands
+        working-directory: ${{ runner.temp }}
+        run: |
+          .venv/bin/python -c '
+          import importlib, pkgutil, mekoria
+          for module in pkgutil.walk_packages(mekoria.__path__, "mekoria."):
+              importlib.import_module(module.name)
+              print(module.name)
+          '
+          bag="$GITHUB_WORKSPACE/spec/examples/golden-bag"
+          .venv/bin/mekoria --version
+          .venv/bin/mekoria validate "$bag"
+          .venv/bin/mekoria inspect "$bag"
+          .venv/bin/mekoria schema version > /dev/null

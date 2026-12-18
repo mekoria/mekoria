@@ -1,0 +1,46 @@
+name: Release
+
+# Publishes the mekoria package to PyPI when a tag such as python-v0.1.0 is
+# pushed. docs/releasing.md has the steps and the settings this needs.
+on:
+  push:
+    tags: ["python-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag against the package's version and main
+        run: sh .github/scripts/check-release-tag.sh "$GITHUB_REF_NAME" refs/remotes/origin/main
+
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  # PyPI accepts a trusted publisher only in the workflow that it names, not in
+  # one that this calls. Only this job can ask for the token that PyPI accepts,
+  # and it runs no code from the repository or its dependencies.
+  publish:
+    needs: [tag, ci]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mekoria/
+    permissions:
+      id-token: write
+    steps:
+      # The id is that of the files as they were built. Another job could replace
+      # them under the same name, but not under the same id.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ci.outputs.package }}
+          path: dist
+      # It also signs an attestation for each file, which names this repository
+      # and workflow.
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

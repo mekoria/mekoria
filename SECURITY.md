@@ -33,5 +33,5 @@ guarantees, even when it would be ordinary behavior in other software. Examples:
 
 ## Supported versions
 
-There is no released version yet. From the first release, the latest release
-receives security fixes.
+The latest release receives security fixes. Before the first release, `main`
+does.

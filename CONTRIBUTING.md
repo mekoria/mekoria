@@ -41,6 +41,9 @@ uv run ty check
 uv run pytest
 ```
 
+[docs/releasing.md](docs/releasing.md) says how maintainers publish the package
+to PyPI.
+
 ## Spec changes
 
 The spec in `spec/` has its own version and changelog. A change to the format
