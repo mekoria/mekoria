@@ -3,9 +3,9 @@
 The Mekoria open format as code: models for each record type, validators,
 export reading and writing, a connector SDK and a command-line tool.
 
-**Status:** pre-release. `mekoria validate`, the models and the export reader
-work. The export writer, the connector SDK, `mekoria inspect` and
-`mekoria schema` are not implemented yet.
+**Status:** pre-release. `mekoria validate`, the models, the export reader and
+the export writer work. The connector SDK, `mekoria inspect` and `mekoria schema`
+are not implemented yet.
 
 ## Validate an export
 
@@ -126,6 +126,113 @@ for version in series.records(Version):
 - As with one export, validate the series before you rely on it: `validate` takes
   all of the exports in one call.
 
+## Write an export
+
+`write_export` writes the records that you give it, and the content of their
+embedded Versions, to a new directory:
+
+```python
+from pathlib import Path
+
+from mekoria.export import Series, write_export
+
+store = Path("path/to/content")
+
+
+def content(version):
+    return store / version.id
+
+
+full = write_export(
+    "path/to/full",
+    records,
+    cell_id=cell_id,
+    created_at="2026-12-01T09:00:00+09:00",
+    content=content,
+)
+write_export(
+    "path/to/incremental",
+    new_records,
+    created_at="2026-12-08T09:00:00+09:00",
+    content=content,
+    previous=Series([full.path]),
+)
+```
+
+- Give every record that the cell wrote up to `created_at`, in any order. With
+  `previous`, give those that it wrote after the last export of that series. The
+  next record that the cell writes needs a `recorded_at` later than `created_at`
+  (section 3.5 of the spec).
+- A full export needs `cell_id`. With `previous`, the cell is that of the series.
+- `content` gives the bytes of a Version's content, or a `Path` (not a string)
+  of a file that has them. It is not called for a Version whose content one of the records, a
+  Tombstone, says was destroyed. The writer checks the digest. `content=None`
+  writes an export of the records only.
+- The writer makes `chain.jsonl`, the manifest, the OCFL objects and the
+  checksums. It does not change a record: the `prev_hash` and the `salt` of an
+  Event or a Tombstone are those it was made with.
+- The writer validates the export, together with those of `previous`, before the
+  export gets its name. It raises an `ExportError` and writes nothing if the
+  export is not valid. `check=False` leaves this out, for example because the
+  earlier exports are large: run `validate` later then. The writer still reads
+  the Versions and Tombstones of the earlier exports if a Document gets a new
+  embedded Version, but not their content.
+- It never replaces anything: if there is something at the path, it raises a
+  `FileExistsError`. The path cannot be inside an export of `previous`. While it
+  works, the files are in a directory beside the path whose name starts with
+  `.mekoria-`. If the process is killed, that directory can stay, and you can
+  delete it.
+
+### Leave records out
+
+A filtered export leaves out records that its reader must not see, and it holds
+no content (section 6.3 of the spec). Give a `RecordFilter` with a description
+for the manifest and a function that says which records the export can hold:
+
+```python
+from mekoria.export import RecordFilter, write_export
+
+public = RecordFilter(
+    "records with a confidentiality of restricted",
+    lambda record, labels: labels.confidentiality != "restricted",
+)
+write_export(
+    "path/to/filtered",
+    records,
+    cell_id=cell_id,
+    created_at="2026-12-01T09:00:00+09:00",
+    content=None,
+    filter=public,
+)
+```
+
+- The function gets each record and its effective labels at `created_at`
+  (section 3.4 of the spec). Decide on those and not on `record.labels`, which
+  are the labels the record was written with: a `relabeled` Event can have
+  changed them since.
+- The function returns `True` or `False`. The writer raises a `TypeError` at
+  another value, so that a mistake in the function does not disclose a record.
+- An Event that the function keeps is held with all its fields. A `relabeled`
+  Event that made a record restricted names that record and the new labels, so
+  leave the Event out too if its reader must not learn of the record.
+- Give the same records as for an export without a filter, those that the filter
+  leaves out included. `chain.jsonl` gets an `omitted` line with the body digest
+  of each Event and Tombstone that is left out, so a reader can still check the
+  hash chain.
+- Two rules of the spec come before the function's answer. A Version is left out
+  if its Document is not in the series, and a Document if its Source is not. A
+  `relabeled` Event or a Tombstone is held if its target is in the series, so the
+  reader has the right labels of every record it holds and knows which content
+  was destroyed. If such an Event or Tombstone has something to hide, the filter
+  does not hide it.
+- A record that an export left out stays out of its series. With `previous`, give
+  only what the cell wrote after the last export, as without a filter.
+- Every export of a series has a filter, or none has. The filter of each export
+  is the one you give for it: the writer does not compare it with the earlier
+  ones.
+- The writer keeps all the records in memory, and it reads every record of the
+  earlier exports for their ids, also with `check=False`.
+
 ## Read and make records
 
 `mekoria.models` has a [Pydantic](https://docs.pydantic.dev) model for each of
@@ -168,13 +275,32 @@ with open(records / "version.jsonl", "rb") as lines:
   `timestamp(nanoseconds, 540)` one with the offset `+09:00`. It keeps every
   nanosecond.
 
+## Errors
+
+```python
+from mekoria.errors import MekoriaError
+from mekoria.export import Export
+
+try:
+    records = list(Export("path/to/export").records())
+except MekoriaError as error:
+    print(error)
+```
+
+- `mekoria.errors` has every error that the package defines: `ExportError`,
+  `LimitReached`, `UnsupportedVersion`, `ContentUnavailable` and `NotIJson`. Each
+  is a `MekoriaError`. `ExportError` and `NotIJson` are also a `ValueError`.
+- The package also raises errors that are not a `MekoriaError`: a `TypeError` or
+  a `ValueError` for an argument that a function cannot use, an `OSError` for a
+  file that it cannot read or write, and Pydantic's `ValidationError`, which is
+  a `ValueError`, for a record that a model rejects.
+
 ## Development
 
 ```sh
 uv sync
 uv run ruff check
 uv run ruff format --check
-uv run ty check
 uv run pytest
 ```
 

@@ -1,0 +1,647 @@
+"""Writes an export as a BagIt bag: spec sections 6 and 7."""
+
+import hashlib
+import json
+import os
+from collections import Counter
+from collections.abc import Callable, Container, Generator, Iterable, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, BinaryIO, Literal, NamedTuple
+
+from mekoria.bag import (
+    CHAIN,
+    LAYOUT,
+    LAYOUT_CONFIG,
+    LAYOUT_CONFIG_FILE,
+    LAYOUT_FILE,
+    MANIFEST,
+    OCFL,
+    content_place,
+    object_directory,
+)
+from mekoria.errors import ExportError
+from mekoria.export.manifest import Chain, Filter, Manifest, RecordCounts, Scope
+from mekoria.export.reader import Export
+from mekoria.export.series import Relabels, Series
+from mekoria.ids import uuid7
+from mekoria.models import (
+    Document,
+    Embedded,
+    Event,
+    Labels,
+    Record,
+    Tombstone,
+    Version,
+    record_from_dict,
+    short_message,
+)
+from mekoria.schema import RECORD_TYPES, SPEC_VERSION, context
+from mekoria.validate import Report, validate
+from mekoria.values import instant
+
+_CHUNK = 1024 * 1024
+
+Content = Callable[[Version], bytes | os.PathLike]
+"""Gives the bytes of a Version's content, or the path of a file that has them."""
+
+
+@dataclass(frozen=True)
+class RecordFilter:
+    """Chooses the records of a filtered export (section 6.3)."""
+
+    description: str
+    """What the filter leaves out, for a person to read. The manifest has it."""
+    keeps: Callable[[Record, Labels], bool]
+    """Called once with each record and its effective labels at the time of the
+    export (section 3.4), which are not those of the record if an Event relabeled
+    it. It returns whether the export can hold the record, as True or False:
+    another value raises a TypeError."""
+
+
+class _Stored(NamedTuple):
+    """What an OCFL inventory says of an embedded Version."""
+
+    id: str
+    recorded_at: str
+    name: str
+    """The OCFL version, such as v1."""
+    path: str
+    digest: str
+    is_filled: bool = True
+
+
+def _stored(version: Version) -> _Stored | None:
+    pointer = version.content
+    if not isinstance(pointer, Embedded):
+        return None
+    return _Stored(
+        version.id, version.recorded_at, pointer.version, pointer.path, pointer.digest
+    )
+
+
+def write_export(
+    path: str | os.PathLike,
+    records: Iterable[Record],
+    *,
+    created_at: str,
+    content: Content | None,
+    cell_id: str | None = None,
+    previous: Series | None = None,
+    filter: RecordFilter | None = None,
+    actor_id: str | None = None,
+    export_id: str | None = None,
+    check: bool = True,
+) -> Export:
+    """Write an export to a new directory, and return it opened.
+
+    records are all that the cell wrote up to created_at, in any order. With
+    previous, the export is incremental: it is added to that series, and records
+    are those that the cell wrote after the series' last export.
+
+    cell_id is needed without previous. With previous, the cell is that of the
+    series, and a cell_id that names another one raises a ValueError.
+
+    content is called for each embedded Version of the records whose content the
+    export holds, which is every one that no Tombstone of the records targets.
+    None writes an export of the records only.
+
+    With filter, the export is filtered: it holds the records that filter keeps,
+    and content must be None. records are still all of them, because the chain
+    has a line for each Event and Tombstone that is left out, and because their
+    `relabeled` Events give the labels that filter is asked with. Two rules of
+    section 6.3 come before what filter answers. A Version is left out if its
+    Document is not in the series, and a Document if its Source is not. A
+    `relabeled` Event or a Tombstone is kept if its target is in the series. A
+    filtered export keeps all the records in memory. Every export of a series
+    has a filter or none has.
+
+    The export is validated with those of previous before it gets its name, which
+    reads all of them, content included. check=False leaves this out. The export is
+    then only as good as the records: validate it.
+
+    The files are written in a directory beside path whose name starts with
+    `.mekoria-`, and which is renamed when all is done. If this raises an error,
+    there is nothing at path. If the process is killed, that directory can stay.
+
+    Raises FileExistsError if there is something at path, ValueError if the
+    records or the arguments cannot make an export, ExportError if the export is
+    not valid, LimitReached if its manifest is over a limit of previous, and what
+    reading previous and content raise.
+    """
+    # Absolute, because content can change the working directory.
+    target = Path(path).absolute()
+    _check_free(target)
+    if previous is not None and not isinstance(previous, Series):
+        raise TypeError(f"previous is a {type(previous).__name__}, not a Series")
+    if filter is not None and not isinstance(filter, RecordFilter):
+        raise TypeError(f"filter is a {type(filter).__name__}, not a RecordFilter")
+    # Not by its truth: a subclass can have a length.
+    if filter is not None and content is not None:
+        raise ValueError("an export with a filter holds records only: give no content")
+    earlier = previous.exports if previous is not None else ()
+    limits = previous.limits if previous is not None else None
+    _check_outside(target, earlier)
+    draft = _draft(
+        earlier,
+        export_id=uuid7() if export_id is None else export_id,
+        cell_id=cell_id,
+        created_at=created_at,
+        actor_id=actor_id,
+        content="omitted" if content is None else "included",
+        filter=None if filter is None else Filter(description=filter.description),
+    )
+    with TemporaryDirectory(prefix=".mekoria-", dir=target.parent) as directory:
+        # Not the directory itself, which only its owner can read.
+        bag = Path(directory, "export")
+        _write_bag(_Files(bag), draft, records, earlier, content, filter)
+        if check:
+            paths = [export.path for export in earlier]
+            report = validate([*paths, bag], limits=limits)
+            if report.result != "valid":
+                raise ExportError(_problem(report, str(bag)))
+        _check_free(target)
+        os.rename(bag, target)
+        try:
+            return Export(target, limits)
+        except BaseException:
+            # Back to the directory that is deleted.
+            os.rename(target, bag)
+            raise
+
+
+def _check_free(target: Path) -> None:
+    if os.path.lexists(target):
+        raise FileExistsError(f"{target} exists, and an export never replaces it")
+
+
+def _check_outside(target: Path, earlier: Iterable[Export]) -> None:
+    """Check that the new export would not be a part of an earlier one."""
+    parent = target.parent.resolve()
+    above = [os.stat(directory) for directory in (parent, *parent.parents)]
+    for export in earlier:
+        found = os.stat(export.path)
+        if any(os.path.samestat(found, directory) for directory in above):
+            raise ValueError(f"{target} is inside the export {export.path}")
+
+
+def _write_bag(
+    files: "_Files",
+    draft: Manifest,
+    records: Iterable[Record],
+    earlier: Sequence[Export],
+    content: Content | None,
+    filter: RecordFilter | None,
+) -> None:
+    chain = _ChainLines(draft.chain.base)
+    written = _Records(draft, earlier, chain, has_content=content is not None)
+    written.write(files, records, filter)
+    manifest = draft.model_copy(
+        update={"chain": chain.write(files), "record_counts": written.counts()}
+    )
+    files.write_json(MANIFEST, manifest.to_dict())
+    # A filter can leave out a Version, so the numbers can have a gap.
+    if filter is None:
+        objects = _objects(written, earlier)
+        if content is not None:
+            _write_content(files, written, objects, content)
+    _write_tags(files, manifest)
+
+
+def _draft(
+    earlier: Sequence[Export],
+    *,
+    export_id: str,
+    cell_id: str | None,
+    content: Literal["included", "omitted"],
+    filter: Filter | None,
+    **fields: Any,
+) -> Manifest:
+    """Return the manifest that the export would have with no records."""
+    before = earlier[-1].manifest if earlier else None
+    if cell_id is None:
+        if not before:
+            raise ValueError("an export without previous needs a cell_id")
+        cell_id = before.cell_id
+    for export in earlier:
+        if export.manifest.export_id == export_id:
+            raise ValueError(f"the export_id is that of {export.path}")
+    head = before.chain.head if before else None
+    manifest = Manifest(
+        export_id=export_id,
+        cell_id=cell_id,
+        scope=Scope(
+            range="incremental" if before else "full",
+            previous_export_id=before.export_id if before else None,
+            content=content,
+            filter=filter,
+        ),
+        record_counts=RecordCounts(**dict.fromkeys(RECORD_TYPES, 0)),
+        chain=Chain(base=head, head=head, length=0, omitted=0),
+        **fields,
+    )
+    if before and (message := manifest.cannot_follow(before)):
+        raise ValueError(f"the export cannot follow previous: {message}")
+    return manifest
+
+
+class _Files:
+    """Writes the files of a new bag, and keeps their checksums and sizes."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self.digests: dict[str, str] = {}
+        self.sizes: dict[str, int] = {}
+
+    @contextmanager
+    def open(self, name: str) -> Generator["_File", None, None]:
+        path = self._root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "xb") as opened:
+            file = _File(opened)
+            yield file
+        self.digests[name] = file.digest.hexdigest()
+        self.sizes[name] = file.size
+
+    def write(self, name: str, data: str | bytes) -> None:
+        with self.open(name) as file:
+            file.write(data.encode("utf-8") if isinstance(data, str) else data)
+
+    def write_json(self, name: str, value: dict[str, Any]) -> None:
+        # Section 7.2 allows no \u escape that JSON does not need.
+        self.write(name, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+class _File:
+    def __init__(self, file: BinaryIO) -> None:
+        self._file = file
+        self.digest = hashlib.sha512()
+        self.size = 0
+
+    def write(self, data: bytes) -> None:
+        self._file.write(data)
+        self.digest.update(data)
+        self.size += len(data)
+
+
+class _ChainLines:
+    """The part of the hash chain that the export covers (section 6.4)."""
+
+    def __init__(self, base: str | None) -> None:
+        self._base = base
+        self._next: dict[str | None, tuple[str, str, str | None]] = {}
+        """Of the record after each hash: its chain hash, its name and, if the
+        export leaves it out, its body digest."""
+
+    def add(self, record: Event | Tombstone, *, is_held: bool = True) -> None:
+        """Add a record that the export holds or leaves out, in any order."""
+        name = f"{record.type} {record.id}"
+        omitted = None if is_held else record.body_digest()
+        link = (record.chain_hash(), name, omitted)
+        other = self._next.setdefault(record.prev_hash, link)
+        if other is not link:
+            raise ValueError(f"{name}: it has the prev_hash of {other[1]}")
+
+    def write(self, files: _Files) -> Chain:
+        """Write the lines, and return what the manifest says of them.
+
+        Raises ValueError if the records are not one chain that starts at base.
+        """
+        base = head = self._base
+        length = left_out = 0
+        with files.open(CHAIN) as file:
+            while found := self._next.pop(head, None):
+                head, _, omitted = found
+                length += 1
+                left_out += omitted is not None
+                line = (
+                    f'{{"omitted":"{omitted}"}}' if omitted else f'{{"hash":"{head}"}}'
+                )
+                file.write(f"{line}\n".encode())
+        if self._next:
+            # The first record that was left, in the order they were added.
+            _, name, _ = next(iter(self._next.values()))
+            start = "the chain.head of previous" if base else "the start of the chain"
+            raise ValueError(f"{name}: its prev_hash does not lead back to {start}")
+        return Chain(base=base, head=head, length=length, omitted=left_out)
+
+
+class _Records:
+    """The records of the export, and what its other files need to know of them."""
+
+    def __init__(
+        self,
+        draft: Manifest,
+        earlier: Sequence[Export],
+        chain: _ChainLines,
+        *,
+        has_content: bool,
+    ) -> None:
+        self._cell_id = draft.cell_id
+        self._base = draft.chain.base
+        self._earlier = earlier
+        self._chain = chain
+        self._has_content = has_content
+        self._created = instant(draft.created_at)
+        cut = earlier[-1].manifest.created_at if earlier else None
+        self._after = None if cut is None else instant(cut)
+        self._counts: Counter[str] = Counter()
+        self.embedded: dict[str, list[_Stored]] = {}
+        """The embedded Versions of each Document."""
+        self.versions: dict[str, Version] = {}
+        """The same Versions by id, if the export has content."""
+        self.destroyed: set[str] = set()
+        """The ids of the Versions that a Tombstone targets."""
+
+    def write(
+        self, files: _Files, records: Iterable[Record], filter: RecordFilter | None
+    ) -> None:
+        held: Iterable[Record] = map(self._checked, records)
+        left_out: list[Event | Tombstone] = []
+        if filter is not None:
+            earlier = (one.id for export in self._earlier for one in export.records())
+            given = list(held)
+            relabels = _relabels(given, self._base)
+            held, left_out = _choose(given, filter, set(earlier), relabels)
+        with ExitStack() as stack:
+            lines = {
+                name: stack.enter_context(files.open(f"data/records/{name}.jsonl"))
+                for name in RECORD_TYPES
+            }
+            for record in held:
+                self._add(record)
+                lines[record.type].write(f"{record.to_json()}\n".encode())
+        for record in left_out:
+            self._chain.add(record, is_held=False)
+
+    def _checked(self, given: Record) -> Record:
+        """Return a record that the cell wrote in the time of the export."""
+        if not isinstance(given, Record):
+            raise TypeError(f"a {type(given).__name__} is not a record")
+        # A record can come from model_construct, which checks nothing.
+        try:
+            record = record_from_dict(given.to_dict())
+        except ValueError as error:
+            name = f"{given.type} {getattr(given, 'id', 'without an id')}"
+            raise ValueError(f"{name}: {short_message(error)}") from None
+        name = f"{record.type} {record.id}"
+        if record.cell_id != self._cell_id:
+            raise ValueError(f"{name}: its cell_id is not that of the export")
+        recorded = instant(record.recorded_at)
+        if recorded > self._created:
+            raise ValueError(f"{name}: its recorded_at is later than created_at")
+        if self._after is not None and recorded <= self._after:
+            message = "its recorded_at is not later than the last export of previous"
+            raise ValueError(f"{name}: {message}")
+        return record
+
+    def _add(self, record: Record) -> None:
+        self._counts[record.type] += 1
+        if isinstance(record, Event | Tombstone):
+            self._chain.add(record)
+        if isinstance(record, Tombstone):
+            self.destroyed.add(record.target_id)
+        if isinstance(record, Version) and (stored := _stored(record)):
+            self.embedded.setdefault(record.document_id, []).append(stored)
+            if self._has_content:
+                self.versions[record.id] = record
+
+    def counts(self) -> RecordCounts:
+        return RecordCounts(**{name: self._counts[name] for name in RECORD_TYPES})
+
+
+def _relabels(records: Iterable[Record], base: str | None) -> Relabels:
+    """Return what the `relabeled` Events of the records changed.
+
+    This follows `prev_hash` from base. If the Events and Tombstones are not one
+    chain that starts at base, it has only those that it reached, and
+    `_ChainLines` raises the error.
+    """
+    after = {r.prev_hash: r for r in records if isinstance(r, Event | Tombstone)}
+    found, head = Relabels(), base
+    while (record := after.pop(head, None)) is not None:
+        if isinstance(record, Event) and record.changes:
+            found.add(record.target_id, record.changes.to_dict())
+        head = record.chain_hash()
+    return found
+
+
+def _choose(
+    records: Iterable[Record], filter: RecordFilter, held: set[str], relabels: Relabels
+) -> tuple[list[Record], list[Event | Tombstone]]:
+    """Return the records that a filtered export holds, and the Events and
+    Tombstones that it leaves out (section 6.3).
+
+    held has the ids of the records in the earlier exports of the series.
+    """
+    chosen: list[Record] = []
+    waiting: dict[str, list[Record]] = {}
+    """The records that the export holds if it holds the record with an id."""
+    left_out: list[Event | Tombstone] = []
+    given: set[str] = set()
+
+    def hold(record: Record) -> None:
+        found = [record]
+        while found:
+            one = found.pop()
+            chosen.append(one)
+            held.add(one.id)
+            found.extend(waiting.pop(one.id, ()))
+
+    for record in records:
+        name = f"{record.type} {record.id}"
+        # The validator cannot see this in the records that are left out.
+        if record.id in given or record.id in held:
+            raise ValueError(f"{name}: another record has its id")
+        given.add(record.id)
+        is_kept = filter.keeps(record, relabels.labels(record))
+        if not isinstance(is_kept, bool):
+            answer = type(is_kept).__name__
+            raise TypeError(f"{name}: the filter gave a {answer}, not True or False")
+        # The id of a record that decides in place of the filter's answer.
+        needs = None
+        if isinstance(record, Version) and is_kept:
+            needs = record.document_id
+        elif isinstance(record, Document) and is_kept:
+            needs = record.source_id
+        elif isinstance(record, Tombstone) and not is_kept:
+            needs = record.target_id
+        elif isinstance(record, Event) and record.changes and not is_kept:
+            needs = record.target_id
+        if needs in held or (needs is None and is_kept):
+            hold(record)
+        elif needs is not None:
+            waiting.setdefault(needs, []).append(record)
+        elif isinstance(record, Event | Tombstone):
+            left_out.append(record)
+    for records_left in waiting.values():
+        left_out += (r for r in records_left if isinstance(r, Event | Tombstone))
+    return chosen, left_out
+
+
+def _objects(records: _Records, earlier: Iterable[Export]) -> dict[str, list[_Stored]]:
+    """Return every version, in order, of the objects that gain one.
+
+    Raises ValueError if their numbers have a gap.
+    """
+    objects: dict[str, list[_Stored]] = {document: [] for document in records.embedded}
+    # With no object, there is no need to read the earlier exports.
+    for export in earlier if objects else ():
+        # A version is filled or empty as the export that holds its record decided.
+        destroyed = export.destroyed()
+        held: dict[str, list[_Stored]] = {}
+        for version in export.records(Version):
+            if version.document_id in objects and (stored := _stored(version)):
+                held.setdefault(version.document_id, []).append(stored)
+        _extend(objects, held, destroyed)
+    _extend(objects, records.embedded, records.destroyed)
+    for versions in objects.values():
+        for number, stored in enumerate(versions, 1):
+            if stored.name != f"v{number}":
+                raise ValueError(
+                    f"version {stored.id}: its content is {stored.name[:20]}, and the "
+                    f"next one of its Document is v{number}"
+                )
+    return objects
+
+
+def _extend(
+    objects: dict[str, list[_Stored]],
+    held: dict[str, list[_Stored]],
+    destroyed: Container[str],
+) -> None:
+    """Add the versions that one export holds."""
+    for document, versions in held.items():
+        # The names have no leading zeros. One can have more digits than int() takes.
+        for stored in sorted(versions, key=lambda found: (len(found.name), found.name)):
+            is_filled = stored.id not in destroyed
+            objects[document].append(stored._replace(is_filled=is_filled))
+
+
+def _write_content(
+    files: _Files,
+    records: _Records,
+    objects: dict[str, list[_Stored]],
+    content: Content,
+) -> None:
+    """Write the OCFL storage root, with the objects that gained a version."""
+    files.write(f"{OCFL}0=ocfl_1.1", "ocfl_1.1\n")
+    description = f"Mekoria spec v{SPEC_VERSION}, 7.1"
+    layout = {"extension": LAYOUT, "description": description}
+    files.write_json(f"{OCFL}{LAYOUT_FILE}", layout)
+    files.write_json(f"{OCFL}{LAYOUT_CONFIG_FILE}", LAYOUT_CONFIG)
+    for document, versions in objects.items():
+        inventory = _Inventory(document)
+        root = f"{OCFL}{object_directory(document)}"
+        files.write(f"{root}/0=ocfl_object_1.1", "ocfl_object_1.1\n")
+        first = len(versions) - len(records.embedded[document])
+        for stored in versions[:first]:
+            inventory.add(stored)
+        for stored in versions[first:]:
+            place = inventory.add(stored)
+            if stored.is_filled:
+                version = records.versions[stored.id]
+                _copy(files, f"{root}/{place}", version, content)
+            inventory.write(files, f"{root}/{stored.name}")
+        inventory.write(files, root)
+
+
+class _Inventory:
+    """The inventory of one OCFL object (section 7.2)."""
+
+    def __init__(self, document: str) -> None:
+        self._value: dict[str, Any] = {
+            "id": f"urn:uuid:{document}",
+            "type": "https://ocfl.io/1.1/spec/#inventory",
+            "digestAlgorithm": "sha512",
+            "head": "",
+            "manifest": {},
+            "versions": {},
+        }
+
+    def add(self, stored: _Stored) -> str:
+        """Add the next version, and return the place of its content."""
+        place = content_place(stored.name, stored.path)
+        state = {}
+        if stored.is_filled:
+            digest = stored.digest.removeprefix("sha512:")
+            state = {digest: [stored.path]}
+            self._value["manifest"].setdefault(digest, []).append(place)
+        self._value["head"] = stored.name
+        self._value["versions"][stored.name] = {
+            "created": stored.recorded_at,
+            "message": stored.id,
+            "state": state,
+        }
+        return place
+
+    def write(self, files: _Files, directory: str) -> None:
+        name = f"{directory}/inventory.json"
+        files.write_json(name, self._value)
+        files.write(f"{name}.sha512", f"{files.digests[name]}  inventory.json\n")
+
+
+def _copy(files: _Files, name: str, version: Version, content: Content) -> None:
+    """Write the content of a Version, and check its digest."""
+    given = content(version)
+    with files.open(name) as file:
+        if isinstance(given, bytes):
+            file.write(given)
+        elif isinstance(given, os.PathLike):
+            with open(given, "rb") as source:
+                while chunk := source.read(_CHUNK):
+                    file.write(chunk)
+        else:
+            raise TypeError(
+                f"content gave a {type(given).__name__} for version {version.id}, "
+                "not bytes or a Path"
+            )
+    if f"sha512:{files.digests[name]}" != version.content.digest:
+        raise ValueError(
+            f"version {version.id}: the content given does not have its digest"
+        )
+
+
+def _write_tags(files: _Files, manifest: Manifest) -> None:
+    """Write the context and the tag files of the bag (sections 6.1 and 6.5)."""
+    files.write("data/context.jsonld", context())
+    payload = sorted(files.digests)
+    scope = manifest.scope
+    label = scope.range + (", metadata-only" if scope.content == "omitted" else "")
+    label += ", filtered" if scope.filter else ""
+    files.write("bagit.txt", "BagIt-Version: 1.0\nTag-File-Character-Encoding: UTF-8\n")
+    files.write(
+        "bag-info.txt",
+        f"Bagging-Date: {manifest.created_at[:10]}\n"
+        f"External-Identifier: urn:uuid:{manifest.export_id}\n"
+        f"Mekoria-Spec-Version: {SPEC_VERSION}\n"
+        f"Mekoria-Cell-Id: {manifest.cell_id}\n"
+        f"Mekoria-Created-At: {manifest.created_at}\n"
+        f"Mekoria-Export-Scope: {label}\n"
+        f"Payload-Oxum: {sum(files.sizes[name] for name in payload)}.{len(payload)}\n",
+    )
+
+    def checksums(names: Iterable[str]) -> str:
+        return "".join(f"{files.digests[name]}  {name}\n" for name in names)
+
+    # The path rules of section 7.3 leave no name that BagIt would escape.
+    files.write("manifest-sha512.txt", checksums(payload))
+    tags = ("bag-info.txt", "bagit.txt", "manifest-sha512.txt")
+    files.write("tagmanifest-sha512.txt", checksums(tags))
+
+
+def _problem(report: Report, bag: str) -> str:
+    """Return a message with the first problem that the validator found."""
+    if report.failed:
+        first = report.failed[0]
+        text = f"{first.name} fails at {first.where}: {first.message}"
+    else:
+        first = report.not_made[0]
+        text = f"{first.name} was not made: {first.reason}"
+    if first.export != bag:
+        text = f"in {first.export}, {text}"
+    more = len(report.failed or report.not_made) - 1
+    others = f" (and {more} more)" if more else ""
+    return f"the export is not valid, so it was not written: {text[:1000]}{others}"

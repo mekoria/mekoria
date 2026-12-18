@@ -8,6 +8,8 @@
         print(version.filename, export.content_state(version))
 
 `Series` reads a full export and the incremental exports after it as one.
+`write_export` writes a full export, or the next one of a `Series`. With a
+`RecordFilter`, it leaves records out.
 
 To know whether an export follows the spec, validate it with `mekoria.validate`.
 """
@@ -21,6 +23,7 @@ from mekoria.errors import (
 from mekoria.export.manifest import Chain, Filter, Manifest, RecordCounts, Scope
 from mekoria.export.reader import ContentState, Export
 from mekoria.export.series import Series
+from mekoria.export.writer import RecordFilter, write_export
 from mekoria.values import Limits
 
 __all__ = [
@@ -34,7 +37,9 @@ __all__ = [
     "Limits",
     "Manifest",
     "RecordCounts",
+    "RecordFilter",
     "Scope",
     "Series",
     "UnsupportedVersion",
+    "write_export",
 ]
