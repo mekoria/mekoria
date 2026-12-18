@@ -35,6 +35,7 @@ dev = [
     "rfc3339-validator>=0.1.4",
     "rfc8785>=0.1.4",
     "ruff>=0.8",
+    "ty>=1.5.0",
 ]
 
 [tool.hatch.build.targets.sdist]
@@ -52,3 +53,10 @@ filterwarnings = ["ignore::DeprecationWarning:bagit"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ty.src]
+# Many tests give a value of the wrong type on purpose.
+include = ["src"]
+
+[tool.ty.terminal]
+error-on-warning = true

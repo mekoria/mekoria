@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.13"
+          version: "0.13.17"
           python-version: ${{ matrix.python }}
       - name: Install rocfl, which validates the OCFL root of the golden bag
         env:
@@ -39,5 +39,6 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff check
       - run: uv run ruff format --check
+      - run: uv run ty check
       - run: uv run pytest
       - run: uv build
