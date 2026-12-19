@@ -368,7 +368,7 @@ hash of a node that covers several.
 
 A checkpoint has about 300 bytes, however many records the cell has. It shows
 the number of records and nothing else about them. v0.1 does not define how a
-checkpoint is signed (open question 5).
+checkpoint is signed (open question 4).
 
 ## 4. Record types
 
@@ -381,7 +381,12 @@ string with at least one character.
 |---|---|---|---|
 | `kind` | yes | string | The source system. Known values: `m365_mail`, `onedrive`, `box`, `gmail`, `git`, `fs`. Other values matching `[a-z][a-z0-9_]*` are allowed. |
 | `account` | yes | text | The account, mailbox, repository or root folder inside the source system |
-| `connector` | yes | object | `name` and `version` of the connector that reads the source |
+| `connector` | yes | object | `name` and `version` of the connector that read the source when the record was written |
+
+The `id` of a Source comes from the `cell_id`, the `kind` and the `account`
+([3.1](#31-identifiers)), so a cell writes one record for each account.
+`connector` therefore keeps its values when the connector is upgraded or
+replaced, and v0.1 has no record that says so (open question 2).
 
 ### 4.2 Document
 
@@ -405,7 +410,9 @@ Documents, which Edges between their Versions can link.
 | `access` | no | array | Who can read the version in the source, below |
 
 **Content pointer.** `kind` says which of three forms it is. Every form has a
-`digest`, which is the digest of the plaintext bytes.
+`digest`, which is the digest of the plaintext bytes, with no key and no salt.
+Anyone who has a file can therefore find out whether it is the one that a
+Version was made from. So can someone who can guess the file's bytes.
 
 | `kind` | Other fields | Use |
 |---|---|---|
@@ -543,11 +550,13 @@ copy destroys the content and writes a Tombstone ([4.8](#48-tombstone)).
 
 | Field | Required | Type | Meaning |
 |---|---|---|---|
-| `display_name` | yes | text | The name as the source shows it |
+| `display_name` | yes | text | The name as the source showed it when the record was written |
 | `identifiers` | yes | array | At least one `{"scheme", "value"}`. Known schemes: `email`, `entra_oid`, `git_author`, `pseudonym`. Other schemes matching `[a-z][a-z0-9_]*` are allowed. |
 | `source_id` | no | UUID | The Source the person was read from |
 
-`display_name` and identifier values MAY be pseudonyms.
+`display_name` and identifier values MAY be pseudonyms. A cell writes a Person
+that it reads from a source once, like a Source ([4.1](#41-source)), so a later
+change of the name is not recorded (open question 2).
 
 ### 4.7 Decision
 
@@ -574,7 +583,9 @@ no such record, it is the time when the reason was stated or inferred.
 ### 4.8 Tombstone
 
 A Tombstone records that a Version's content was destroyed on purpose. The
-Version record and everything that points to it stay.
+Version record and everything that points to it stay. The record has the digest
+of the destroyed bytes ([4.3](#43-version)), so a reader who has the file from
+elsewhere can still confirm that its bytes are the same.
 
 | Field | Required | Type | Meaning |
 |---|---|---|---|
@@ -648,8 +659,10 @@ alternate ([PROV-CONSTRAINTS](https://www.w3.org/TR/prov-constraints/),
 inferences 17, 18 and 20). One pair of duplicates would therefore make every
 version of both Documents an alternate of every other one.
 
-Record identifiers are bare UUIDs, so a JSON-LD processor resolves them
-against a base IRI that the reader supplies.
+**Base IRI.** Record identifiers are bare UUIDs, so a JSON-LD processor
+resolves them against a base IRI that the reader supplies. Written as
+`urn:uuid:` IRIs they would need no base, but every reference in every record
+would be longer.
 
 ## 6. Export
 
@@ -744,7 +757,7 @@ holds. Its schema is `manifest.schema.json`.
 A filtered export MUST have `content` of `omitted`. An OCFL object numbers
 its versions without gaps, and its inventory lists every version. An object
 for a Document with a left-out Version would have to show that Version's
-place, and v0.1 does not define how (open question 7).
+place, and v0.1 does not define how (open question 5).
 
 **Series.** A full export and the incremental exports that build on it, each
 naming the one before as `previous_export_id`, form a series. A reader that
@@ -938,7 +951,7 @@ for the root above says. One whose `size` is the export's `tree.size` always
 can be, so the cell can send the checkpoint that the export gives in another
 way than the export. An older one often cannot: if an export holds only record
 5 of 1,000,000, it gives the root for 27 of the 1,000,001 sizes from 0 to
-1,000,000 (open question 8).
+1,000,000 (open question 6).
 
 ### 6.5 bag-info.txt
 
@@ -1043,6 +1056,14 @@ the two `extensions` directories that contain the third, and the directories
 the layout makes for the objects, and nothing else. A reader compares the
 two JSON files with the table above as JSON values, so white space and the
 order of the members do not matter.
+
+Not every OCFL tool knows this extension. Of three validators tried on a storage
+root built as section 7 says, rocfl 1.7.0 accepted all of it, ocfl-py 2.1.0
+validated the objects and rejected the layout as unknown, and gocfl 2.0.5
+failed. rocfl finds an object through the layout, but its `validate` command
+also accepts an object in a directory that the layout does not give. The
+extension 0004 is more widely supported. It names an object's directory by a
+hash, so a person could not find a Document's directory from its `id`.
 
 ### 7.2 Objects and their inventories
 
@@ -1564,48 +1585,33 @@ v0.1 leaves these parts open:
 
 ## Open questions
 
-1. **Plaintext digest.** A content pointer's `digest` covers the plaintext, so
-   anyone who holds a candidate file can confirm the cell stored it. A keyed
-   hash would prevent that and would also stop two cells from comparing
-   digests.
-2. **Filters are described in prose only.** `scope.filter` says that records
+1. **Filters are described in prose only.** `scope.filter` says that records
    were left out and describes them for a person. A reader cannot tell from
    the export which rule chose them. A filtered export also discloses how
    many records it left out, the position of each, between which times it was
    written, and its identifier if a record in the export refers to it
    ([6.4](#64-the-record-tree-in-an-export)).
-3. **Sources and Persons that change.** A record is immutable and its
-   identifier is deterministic, so v0.1 cannot record that a connector was
-   upgraded or that a person's display name changed. The Source record keeps
-   the connector version it was first written with.
-4. **The same person in two Sources.** Two Sources produce two Person records
+2. **Sources and Persons that change.** v0.1 cannot record that a connector was
+   upgraded ([4.1](#41-source)) or that a person's display name changed
+   ([4.6](#46-person)). A record is never rewritten, and the identifier of a
+   second record for the same account or person would be that of the first. An
+   Event could carry the new values, as a `relabeled` one does for labels.
+3. **The same person in two Sources.** Two Sources produce two Person records
    for one human. v0.1 has no record that links them.
-5. **Signed checkpoints.** A checkpoint shows nothing about who made it or
+4. **Signed checkpoints.** A checkpoint shows nothing about who made it or
    when. v0.1 does not define a signature, which would stop an outsider from
    forging one, or a timestamp from a third party, which would also stop the
    cell's operator from rewriting the records before it. Either can cover the
    checkpoint as it is.
-6. **Record identifiers as IRIs.** A bare UUID becomes a relative IRI in
-   JSON-LD. Writing identifiers as `urn:uuid:` IRIs would remove the need for a
-   base IRI and would make every reference longer.
-7. **Content in a filtered export.** A filtered export holds records only.
+5. **Content in a filtered export.** A filtered export holds records only.
    To carry content, the object of a Document with a left-out Version could
    give that Version an empty OCFL version, as
    [7.3](#73-filled-and-empty-versions) does for destroyed content. The export
    would then disclose how many embedded Versions each Document has.
-8. **A small export for an older checkpoint.** A filtered export that holds few
+6. **A small export for an older checkpoint.** A filtered export that holds few
    records can be compared with few of the cell's older checkpoints
    ([6.4](#64-the-record-tree-in-an-export)). The manifest's `tree` could list
    sizes at which the lines of `tree.jsonl` end, as they do at `tree.base`. A
    cell could then prove a record to someone who holds any one of its
    checkpoints, with at most 19 lines more for each size in a cell of 1,000,000
    records.
-9. **Tool support for the layout.** Not every OCFL tool knows the layout
-    extension 0007. Of three validators tried on a storage root built as
-    section 7 says, rocfl 1.7.0 accepted all of it, ocfl-py 2.1.0 validated
-    the objects and rejected the layout as unknown, and gocfl 2.0.5 failed.
-    rocfl finds an object through the layout, but its `validate` command also
-    accepts an object in a directory that the layout does not give.
-    The extension 0004 is more widely supported, and it names an object's
-    directory by a hash, so a person cannot find a Document's directory from
-    its `id`.
