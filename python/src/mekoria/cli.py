@@ -20,6 +20,8 @@ SHOWN = 10
 """How many findings of each check or note validate prints without --all."""
 LONGEST = 100
 """How many characters of a name from an export inspect prints as text."""
+CHECKPOINT_BYTES = 1024 * 1024
+"""The largest file that validate takes as a checkpoint. One needs about 300."""
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -129,12 +131,11 @@ def _validate(options: argparse.Namespace) -> int:
 
 def _read_checkpoint(path: str) -> dict[str, Any]:
     """Return the JSON object of a file, with the path in the message of an error."""
-    limits = Limits()
     with open(path, "rb") as file:
         # One byte more than parse takes, so that it refuses a larger file.
-        data = file.read(limits.json_bytes + 1)
+        data = file.read(CHECKPOINT_BYTES + 1)
     try:
-        value = parse(data, limits)
+        value = parse(data, Limits(json_bytes=CHECKPOINT_BYTES))
         read_checkpoint(value)
     except (MekoriaError, TypeError, ValueError) as error:
         raise ValueError(f"{path}: {error}") from None

@@ -125,8 +125,9 @@ def write_export(
     has a filter or none has.
 
     The export is validated with those of previous before it gets its name, which
-    reads all of them, content included. check=False leaves this out. The export is
-    then only as good as the records: validate it.
+    reads all of them, content included, and keeps all their records in memory:
+    about 3 kB for a short one. check=False leaves this out. The export is then
+    only as good as the records: validate it.
 
     The files are written in a directory beside path whose name starts with
     `.mekoria-`, and which is renamed when all is done. If this raises an error,

@@ -1405,7 +1405,7 @@ an error.
 | `content-omitted` | The state is *intentionally omitted*. | [6.6](#66-content-states) |
 | `reference-omitted` | In a filtered export, a field names a record that the run does not hold: it is *not in this export*. | [6.3](#63-scope) |
 | `checkpoint-reach` | The largest checkpoint whose root was compared with a run has a lower `size` than the run's last export. The note gives both numbers. The checkpoints show nothing about the records from that `size` on. | [6.4](#64-the-record-tree-in-an-export) |
-| `cell-not-compared` | Two runs of a cell end at different sizes, and the run with the larger one does not give the root for the smaller one. `cell-checkpoint` then did not compare these roots, and the two runs can have different records that no check finds. | [6.4](#64-the-record-tree-in-an-export) |
+| `cell-not-compared` | Two runs of a cell end at different sizes, and the run with the larger one does not give the root for the smaller one. `cell-checkpoint` then did not compare these roots. Unless the comparisons with other runs rule it out, the two runs can have different records that no check finds. | [6.4](#64-the-record-tree-in-an-export) |
 | `ocfl-warning` | An OCFL validator gave a warning, such as the one for a version with no `user` or for a version directory with no inventory. | [7.2](#72-objects-and-their-inventories) |
 
 A validator MAY add notes of its own, for example where an export departs
@@ -1423,7 +1423,8 @@ need to check them. A validator cannot tell:
 - whether `created_at`, `scope` and the other fields of `manifest.json` that
   the record tree does not cover are as the cell wrote them;
 - whether two runs of one cell have the same history, where the note
-  `cell-not-compared` says that their roots were not compared;
+  `cell-not-compared` says that their roots were not compared, and the
+  comparisons with other runs do not show it;
 - whether a filter left out a `relabeled` Event or a Tombstone that targets a
   record in the series, which section 6.3 forbids. The validator sees only
   that a position has no record, unless another run has it

@@ -126,7 +126,8 @@ def _note_not_compared(runs: list[Run], report: Recorder) -> None:
     """Note each run that gives no root for the size at which a smaller one ends.
 
     If it gives the root, cell-checkpoint compared it. Without it, the records
-    that one of the two runs has only a hash for can differ between them.
+    that one of the two runs has only a hash for can differ between them, unless
+    the comparisons with other runs rule that out, which this does not look at.
     """
     smaller: dict[int, list[Export]] = defaultdict(list)
     """The last export of each run, by its size."""
@@ -142,7 +143,8 @@ def _note_not_compared(runs: list[Run], report: Recorder) -> None:
         message = f"it does not give the root of the first {size} records, to compare"
         message = f"{message} it with export {smaller[size][0].id}"
         if number > 1:
-            message += f" and {number - 1} other{'s' if number > 2 else ''}"
+            others = "1 other export" if number == 2 else f"{number - 1} other exports"
+            message = f"{message}, and none to compare with {others}"
         report.note("cell-not-compared", last.path, MANIFEST, message)
 
 

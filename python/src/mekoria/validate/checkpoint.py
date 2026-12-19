@@ -42,7 +42,9 @@ def read_checkpoint(value: Mapping[str, Any]) -> Checkpoint:
     except RecursionError:
         raise ValueError(f"{wrong}: its values are nested too deep") from None
     if found:
-        raise ValueError(f"{wrong}: {found[0]}")
+        # The name of a field in it can have any length.
+        first = found[0] if len(found[0]) <= 300 else f"{found[0][:300]}…"
+        raise ValueError(f"{wrong}: {first}")
     return _checkpoint(value, value)
 
 

@@ -11,9 +11,9 @@ from honest_cell import DAY, HOUR, HonestCell, timestamp
 from spec_support import UUID_V7, leaf_hash, tree_root
 from test_validate_faults import records_of
 
-from mekoria.cli import main
+from mekoria.cli import CHECKPOINT_BYTES, main
 from mekoria.export import Export
-from mekoria.validate import Limits, validate
+from mekoria.validate import validate
 
 MANIFEST = "data/manifest.json"
 
@@ -271,17 +271,36 @@ def test_a_checkpoint_with_values_that_cannot_be_compared(s):
             validate(s.paths, checkpoints=[s.right[0] | change])
 
 
+def test_the_message_for_a_long_name_is_short(s):
+    wrong = s.right[0] | {"x" * 100_000: 1}
+    with pytest.raises(ValueError, match="not a checkpoint of this spec") as caught:
+        validate(s.paths, checkpoints=[wrong])
+    assert len(str(caught.value)) < 400
+
+
+def test_a_file_of_the_largest_size(s, tmp_path, capsys):
+    file = tmp_path / "padded.json"
+    text = json.dumps(s.right[2])
+    command = ["validate", "--checkpoint", str(file), str(s.paths[0])]
+    write(file, text.ljust(CHECKPOINT_BYTES))
+    assert main(command) == 0
+    write(file, text.ljust(CHECKPOINT_BYTES + 1))
+    assert main(command) == 2
+    message = f"{file}: a JSON text is over {CHECKPOINT_BYTES} bytes"
+    assert message in capsys.readouterr().err
+
+
 def test_only_the_start_of_a_large_file_is_read(s, tmp_path, capsys):
     large = tmp_path / "large.json"
     with large.open("wb") as file:
-        file.truncate(4 * Limits().json_bytes)
+        file.truncate(64 * CHECKPOINT_BYTES)
     tracemalloc.start()
     status = main(["validate", "--checkpoint", str(large), str(s.paths[0])])
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
     assert status == 2
     assert f"{large}: a JSON text is over " in capsys.readouterr().err
-    assert peak < 2 * Limits().json_bytes
+    assert peak < 4 * CHECKPOINT_BYTES
 
 
 def test_one_checkpoint_is_not_a_list_of_them(s):

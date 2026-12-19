@@ -41,7 +41,8 @@ note `cell-not-compared` says where.
 
 - `--json` prints the report as JSON, and `--all` prints every finding.
 - `--checkpoint FILE` gives a checkpoint of the cell, if you have one from
-  somewhere else than the exports. Repeat it for each file.
+  somewhere else than the exports. Repeat it for each file. A file can have up
+  to 1 MiB.
 
 The validator reads only files inside the directories you give it and the
 checkpoint files, does not follow symbolic links in an export, and opens no
@@ -80,9 +81,12 @@ mekoria validate --checkpoint checkpoint.json path/to/export
 - A checkpoint can be older than the export. It then shows nothing about the
   records that the cell wrote after it, and the note `checkpoint-reach` says how
   many of the records it covers.
-- If the checkpoint covers more records than every export you give, the roots
-  cannot be compared, and a changed record is not found. The result is
-  `incomplete`. The same happens if one hash of a filtered export is for records
+- The checkpoint is compared with each series you give, and a full export with no
+  later ones is a series too. If the checkpoint covers more records than the last
+  export of one of them, the roots cannot be compared there, and the result is
+  `incomplete`, also if another series agrees with it. So give a new checkpoint
+  with the newest export and those it builds on, without older full exports.
+- The result is also `incomplete` if one hash of a filtered export is for records
   on both sides of the checkpoint's `size`.
 - In an export with a filter, a record can be taken out and its hash put in its
   place, and a checkpoint does not show it.
@@ -99,7 +103,9 @@ for finding in report.failed:
 ```
 
 `validate(paths, checkpoints=[...])` takes checkpoints as dicts, such as those
-that `json.load` returns.
+that `json.load` returns. `json.load` does not see that an object has two members
+with the same name, which the spec forbids: it keeps the last one. The command
+refuses such a file.
 
 ## Look at an export
 
@@ -283,15 +289,18 @@ write_export(
   writes an export of the records only.
 - The writer makes the manifest with the root of the record tree, `tree.jsonl`,
   the OCFL objects and the checksums. It does not change a record: its `seq` and
-  its `salt` are those it was made with. It keeps about 400 bytes in memory for
-  each record, and with `previous` about 220 for each record of the last export.
+  its `salt` are those it was made with.
 - The writer validates the export, together with those of `previous`, before the
   export gets its name. It raises an `ExportError` and writes nothing if the
-  export is not valid. `check=False` leaves this out, for example because the
-  earlier exports are large: run `validate` later then. The writer still reads
-  every record of the last export of `previous`, because their hashes are a part
-  of the tree. It also reads the Versions and Tombstones of every earlier export
-  if a Document gets a new embedded Version. It does not read their content.
+  export is not valid. This keeps every record of all these exports in memory,
+  about 3 kB for a short one.
+- `check=False` leaves this out, for example because the earlier exports are
+  large: run `validate` later then. The writer still reads every record of the
+  last export of `previous`, because their hashes are a part of the tree. It also
+  reads the Versions and Tombstones of every earlier export if a Document gets a
+  new embedded Version. It does not read their content. It then keeps about 400
+  bytes in memory for each record, and about 220 for each record of the last
+  export of `previous`.
 - It never replaces anything: if there is something at the path, it raises a
   `FileExistsError`. The path cannot be inside an export of `previous`. While it
   works, the files are in a directory beside the path whose name starts with

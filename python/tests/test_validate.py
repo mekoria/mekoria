@@ -489,19 +489,76 @@ def test_one_note_for_each_run_that_cannot_be_compared(tmp_path):
     exports = []
     for number in range(7):
         cell.document(source, str(number))
-        exports.append(cell.export(keep=lambda record: record["seq"] < 1))
+        for _ in range(2 if number == 5 else 1):
+            exports.append(cell.export(keep=lambda record: record["seq"] < 1))
         cell.clock += DAY
 
     report = validate([export.path for export in exports])
 
     assert report.result == "valid"
-    # The exports have 2 to 8 records. The one with 8 has the hashes of record 1,
-    # of 2 and 3, and of 4 to 7, so it gives no root for 3, 5, 6 or 7 records.
+    assert [one.manifest["tree"]["size"] for one in exports] == [2, 3, 4, 5, 6, 7, 7, 8]
     found = [one for one in report.notes if one.name == "cell-not-compared"]
     assert [one.export for one in found] == [str(one.path) for one in exports[2:]]
-    last = f"the first 7 records, to compare it with export {exports[-2].id}"
-    assert found[-1].message.endswith(f"{last} and 3 others")
-    assert found[0].message.endswith(exports[1].id)
+    # With 4 records, it has the hash of 2 and 3, so it gives no root for 3 records.
+    message = "it does not give the root of the first {} records, to compare it with "
+    assert found[0].message == message.format(3) + f"export {exports[1].id}"
+    # With 6 records, it has that of 4 and 5 too, so it gives none for 3 or 5.
+    one = f"export {exports[3].id}, and none to compare with 1 other export"
+    assert found[2].message == message.format(5) + one
+    # With 8 records, it has that of 4 to 7, so it gives none for 3, 5, 6 or 7. Two
+    # exports have 7.
+    many = f"export {exports[5].id}, and none to compare with 4 other exports"
+    assert found[-1].message == message.format(7) + many
+
+
+def test_a_note_on_a_run_of_two_exports(tmp_path):
+    """The cell changes a record that only the second export of a run has."""
+    cell = HonestCell(tmp_path)
+    for number in range(3):
+        cell.source(str(number))
+    first = cell.export()
+    cell.clock += DAY
+    for number in range(3, 5):
+        cell.source(str(number))
+    second = cell.export(first)
+    cell.records[next(reversed(cell.records))]["salt"] = "0" * 64
+    cell.clock += DAY
+    for number in range(5, 8):
+        cell.source(str(number))
+    # It has the hashes of 0 to 3 and of 4 and 5, so it gives no root for 3 or 5
+    # records. Only the one for 5 is that of a whole run.
+    hidden = cell.export(keep=lambda record: record["seq"] == 7)
+
+    report = validate([first.path, second.path, hidden.path])
+
+    assert report.result == "valid"
+    [note] = [one for one in report.notes if one.name == "cell-not-compared"]
+    assert note.export == str(hidden.path)
+    end = f"the first 5 records, to compare it with export {second.id}"
+    assert note.message.endswith(end)
+
+
+def test_no_note_if_any_export_of_the_run_gives_the_root(tmp_path):
+    cell = HonestCell(tmp_path)
+    # There is nothing to compare with an export of no records.
+    paths = [cell.export().path]
+    for number in range(6):
+        cell.source(str(number))
+        cell.clock += DAY
+        if number == 2:
+            paths.append(cell.export().path)
+        if number == 3:
+            first = cell.export()
+    second = cell.export(first)
+    # It has one hash for the first 4 records. Only the export before it has the
+    # records that give the root for 3.
+    lines = (second.path / "data/tree.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["count"] for line in lines] == [4]
+
+    report = validate([*paths, first.path, second.path])
+
+    assert report.result == "valid"
+    assert "cell-not-compared" not in names(report.notes)
 
 
 def test_the_most_that_a_path_and_bag_info_allow(tmp_path):
