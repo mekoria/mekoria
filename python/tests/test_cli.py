@@ -128,6 +128,29 @@ def test_a_closed_output_pipe_without_a_buffer(closed_pipe):
     assert (done.returncode, done.stderr) == (2, b"")
 
 
+@pytest.mark.parametrize(
+    ("platform", "error", "reported"),
+    [
+        ("win32", OSError(errno.EINVAL, "Invalid argument"), False),
+        ("win32", OSError(errno.EINVAL, "Invalid argument", "a?"), True),
+        ("win32", OSError(errno.ENOSPC, "No space left on device"), True),
+        ("linux", OSError(errno.EINVAL, "Invalid argument"), True),
+        ("linux", BrokenPipeError(errno.EPIPE, "Broken pipe"), False),
+    ],
+)
+def test_what_windows_gives_for_a_closed_pipe(
+    platform, error, reported, monkeypatch, capsys
+):
+    def broken(*_, **__):
+        raise error
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr("mekoria.cli.validate", broken)
+    assert main(["validate", str(GOLDEN_BAG)]) == 2
+    expected = f"mekoria validate: {error}\n" if reported else ""
+    assert capsys.readouterr().err == expected
+
+
 @pytest.mark.parametrize("arguments", [["validate", "missing"], ["validate"]])
 def test_a_closed_error_pipe_keeps_the_status(arguments, closed_pipe):
     done = run(*arguments, stderr=closed_pipe)

@@ -1,4 +1,5 @@
 import argparse
+import errno
 import json
 import os
 import sys
@@ -44,14 +45,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.flush()
             sys.stderr.flush()
     except (OSError, MekoriaError, ValueError) as error:
-        # A broken pipe is no error to report: the program that read the output,
-        # such as head, has ended.
-        if not isinstance(error, BrokenPipeError):
+        if not _is_closed_pipe(error):
             with suppress(OSError, ValueError):
                 print(f"{program}: {_printable(str(error))}", file=sys.stderr)
         _drop_unwritten(sys.stdout)
         _drop_unwritten(sys.stderr)
         return NO_RESULT
+
+
+def _is_closed_pipe(error: Exception) -> bool:
+    """Tell whether the program that read the output, such as head, has ended.
+
+    That is no error to report. Windows gives EINVAL for it, as it does for a file
+    name that it does not accept. An error about a file has its name.
+    """
+    if isinstance(error, BrokenPipeError):
+        return True
+    return (
+        sys.platform == "win32"
+        and isinstance(error, OSError)
+        and error.errno == errno.EINVAL
+        and error.filename is None
+    )
 
 
 def _drop_unwritten(stream: TextIO) -> None:
