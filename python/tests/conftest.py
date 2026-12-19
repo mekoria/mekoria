@@ -8,11 +8,16 @@ runs the installed package under strace, with
 .github/scripts/check-no-network.sh.
 """
 
+import platform
 import sys
 
 import pytest
 
 _attempts = []
+
+# pytest-xdist asks for the platform. For the answer, Python on Windows gets the name
+# of the computer from the module socket. It does so once, and keeps the answer.
+platform.uname()
 
 
 def _refuse_sockets(event, arguments):

@@ -3,13 +3,14 @@
 import json
 import os
 import random
+import re
 import stat
 import tracemalloc
 from pathlib import Path
 
 import bagit
 import pytest
-from bag_writer import sha512
+from bag_writer import sha512, write
 from golden_bag import GOLDEN_BAG
 from honest_cell import DAY, HonestCell, timestamp
 from spec_support import DIGEST, UUID_V7, leaf_hash, tree_nodes, tree_root
@@ -694,7 +695,7 @@ def test_a_series_that_is_not_valid(filled, tmp_path):
         file.write(b"\n")
     filled.clock += DAY
     series = Series([first.path])
-    message = f"not valid.*: in {first.path}, bag-"
+    message = f"not valid.*: in {re.escape(str(first.path))}, bag-"
     is_refused(filled, tmp_path / "bag", ExportError, message, [], previous=series)
     filled.send(tmp_path / "bag", [], previous=series, check=False)
 
@@ -705,7 +706,7 @@ def test_an_export_id_that_the_series_has(filled, tmp_path):
     series = Series([first.path, second.path])
     for export in series.exports:
         options = {"previous": series, "export_id": export.manifest.export_id}
-        message = f"the export_id is that of {export.path}$"
+        message = f"the export_id is that of {re.escape(str(export.path))}$"
         is_refused(filled, tmp_path / "bag", ValueError, message, [], **options)
 
 
@@ -729,7 +730,8 @@ def test_a_manifest_over_a_limit_of_the_series(cell, tmp_path):
     # Its manifest is longer, because it has the id of the first one.
     path = tmp_path / "bag"
     options = {"previous": series, "check": False}
-    is_refused(cell, path, LimitReached, f"^{path}/data/manifest.json", [], **options)
+    message = f"^{re.escape(str(path / 'data/manifest.json'))}"
+    is_refused(cell, path, LimitReached, message, [], **options)
 
 
 @pytest.mark.parametrize("by_records", [True, False])
@@ -829,7 +831,7 @@ def test_a_tree_of_previous_that_is_wrong(cell, tmp_path, edit, message):
     path = first.path / "data/tree.jsonl"
     lines = [json.loads(line) for line in path.read_text().splitlines()]
     edit(lines)
-    path.write_text("".join(f"{json.dumps(line)}\n" for line in lines))
+    write(path, "".join(f"{json.dumps(line)}\n" for line in lines))
     options = {"content": None, "filter": PUBLIC, "previous": Series([first.path])}
     for check in (True, False):
         options["check"] = check
@@ -842,7 +844,7 @@ def test_a_size_of_previous_that_is_wrong(cell, tmp_path):
     path = first.path / "data/manifest.json"
     manifest = json.loads(path.read_bytes())
     manifest["tree"]["size"] += 1
-    path.write_text(json.dumps(manifest))
+    write(path, json.dumps(manifest))
     options = {"content": None, "filter": PUBLIC, "previous": Series([first.path])}
     cell.clock += DAY
     record = cell.document(cell.source_1, "new")

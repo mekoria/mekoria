@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -107,9 +108,9 @@ def test_a_bagit_library_accepts_the_bag():
 def test_an_ocfl_validator_accepts_the_storage_root():
     rocfl = shutil.which("rocfl")
     if rocfl is None:
-        # CI installs rocfl, the one validator known to accept layout 0007.
+        # CI installs rocfl, the one validator known to accept layout 0007, on Linux.
         # An assert would print the environment, secrets included, to the log.
-        if os.environ.get("CI"):
+        if os.environ.get("CI") and sys.platform == "linux":
             pytest.fail("rocfl is not installed", pytrace=False)
         pytest.skip("rocfl is not installed")
 

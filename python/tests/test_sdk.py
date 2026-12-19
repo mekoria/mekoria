@@ -461,6 +461,10 @@ def test_a_version_that_cannot_be_read_is_left_out(tmp_path):
     assert hidden(tmp_path) == {".cursors"}
 
 
+TICK = 100
+"""The nanoseconds in the unit of the file times of Windows."""
+
+
 class Changing:
     """A file that changes while it is read: its size, or its time only."""
 
@@ -483,7 +487,8 @@ class Changing:
         if data == b"line":
             status = os.stat(self.path)
             if self.time_only:
-                os.utime(self.path, ns=(status.st_atime_ns, status.st_mtime_ns + 1))
+                later = status.st_mtime_ns + TICK
+                os.utime(self.path, ns=(status.st_atime_ns, later))
             else:
                 with open(self.path, "ab") as more:
                     more.write(b"more")
@@ -859,7 +864,7 @@ def test_a_folder(tmp_path):
     folder, exports = tmp_path / "folder", tmp_path / "exports"
     day = 1_793_952_151_000_000_000
     write(folder / "a.txt", b"a", day)
-    write(folder / "営業" / "2026" / "見積書 100%.txt", b"quote", day + 123_456_789)
+    write(folder / "営業" / "2026" / "見積書 100%.txt", b"quote", day + 123_456_700)
     (folder / "empty").mkdir()
     os.symlink(folder / "a.txt", folder / "link.txt")
     os.symlink(folder / "営業", folder / "linked")
@@ -890,16 +895,16 @@ def test_a_folder(tmp_path):
     assert plain.occurred_at == timestamp(day) == "2026-11-06T08:02:31Z"
     assert plain.content.path == "a.txt"
     assert (quote.native_id, quote.location, quote.filename) == (
-        f"{day + 123_456_789}:5",
+        f"{day + 123_456_700}:5",
         "/営業/2026",
         "見積書 100%25.txt",
     )
-    assert quote.occurred_at == "2026-11-06T08:02:31.123456789Z"
+    assert quote.occurred_at == "2026-11-06T08:02:31.1234567Z"
     assert quote.content.path == "content"
     assert first.read_content(quote) == b"quote"
 
     assert run(connector, exports) is None
-    write(folder / "a.txt", b"bb", day + 1)
+    write(folder / "a.txt", b"bb", day + TICK)
     write(folder / "new.txt", b"new", day)
     os.rename(folder / "営業", folder / "sales")
     second = run(connector, exports)
@@ -911,9 +916,9 @@ def test_a_folder(tmp_path):
         if document.id == version.document_id
     }
     assert changed == {
-        ("a.txt", f"{day + 1}:2", "v2"),
+        ("a.txt", f"{day + TICK}:2", "v2"),
         ("new.txt", f"{day}:3", "v1"),
-        ("sales/2026/見積書 100%25.txt", f"{day + 123_456_789}:5", "v1"),
+        ("sales/2026/見積書 100%25.txt", f"{day + 123_456_700}:5", "v1"),
     }
     assert len(list(second.records(Document))) == 2
     assert run(connector, exports) is None
@@ -926,18 +931,18 @@ def test_a_folder(tmp_path):
 
 def test_the_cursor_of_a_folder(tmp_path):
     write(tmp_path / "a.txt", b"a", 10**18)
-    write(tmp_path / "b" / "c.txt", b"c", 10**18 + 5)
+    write(tmp_path / "b" / "c.txt", b"c", 10**18 + 5 * TICK)
     connector = FsConnector(tmp_path, account="x")
     everything, cursor = connector.sync(None)
-    assert cursor == {"a.txt": f"{10**18}:1", "b/c.txt": f"{10**18 + 5}:1"}
+    assert cursor == {"a.txt": f"{10**18}:1", "b/c.txt": f"{10**18 + 5 * TICK}:1"}
     assert [one.document for one in everything] == ["a.txt", "b/c.txt"]
     with everything[1].content() as file:
         assert file.read() == b"c"
     assert connector.sync(cursor) == ([], cursor)
-    write(tmp_path / "a.txt", b"a", 10**18 + 1)
+    write(tmp_path / "a.txt", b"a", 10**18 + TICK)
     changed, later = connector.sync(cursor)
-    assert [one.version for one in changed] == [f"{10**18 + 1}:1"]
-    assert later == cursor | {"a.txt": f"{10**18 + 1}:1"}
+    assert [one.version for one in changed] == [f"{10**18 + TICK}:1"]
+    assert later == cursor | {"a.txt": f"{10**18 + TICK}:1"}
     for other in ("text", [1], 5):
         assert [one.document for one in connector.sync(other)[0]] == [
             "a.txt",
@@ -1050,7 +1055,7 @@ def test_a_file_that_changes_after_it_is_listed_is_left_out(tmp_path):
     class Slow(FsConnector):
         def sync(self, cursor):
             result = super().sync(cursor)
-            write(folder / "a.txt", b"later", 10**18 + 1)
+            write(folder / "a.txt", b"later", 10**18 + TICK)
             return result
 
     result = Slow(folder, account="x").run(exports, cell_id=CELL)
@@ -1060,7 +1065,7 @@ def test_a_file_that_changes_after_it_is_listed_is_left_out(tmp_path):
     # The next run records the state that it finds.
     export = run(FsConnector(folder, account="x"), exports)
     [version] = export.records(Version)
-    assert version.native_id == f"{10**18 + 1}:5"
+    assert version.native_id == f"{10**18 + TICK}:5"
     assert read(exports).read_content(version) == b"later"
 
 
@@ -1148,7 +1153,9 @@ def test_a_name_that_is_not_utf_8(tmp_path):
         pytest.skip("this file system has UTF-8 names only")
     export = run(FsConnector(folder, account="x"), tmp_path / "exports")
     [version] = export.records(Version)
-    assert version.filename == "report%80.txt"
+    # Windows has half of a UTF-16 pair there, and no byte.
+    expected = "report%ED%B2%80.txt" if os.name == "nt" else "report%80.txt"
+    assert version.filename == expected
     assert version.content.path == "content"
     assert export.read_content(version) == b"data"
     assert validate([export.path]).result == "valid"

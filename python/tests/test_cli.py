@@ -494,7 +494,8 @@ def test_inspect_prints_nothing_of_exports_it_cannot_read(tmp_path, capsys):
 
     for paths, message in (
         ([tmp_path / "bag"], "version.jsonl:1: "),
-        ([tmp_path / "missing"], "No such file"),
+        # The rest of the message is that of the system.
+        ([tmp_path / "missing"], "missing"),
         ([later.path, after.path], "no full export was given"),
     ):
         assert main(["inspect", *map(str, paths)]) == 2

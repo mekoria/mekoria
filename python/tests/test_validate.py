@@ -861,6 +861,7 @@ def test_command_prints_the_report_as_json(capsys):
     assert report["exports"][0]["range"] == "full"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such names")
 def test_command_escapes_control_characters(tmp_path, capsys):
     shutil.copytree(GOLDEN_BAG, tmp_path / "bag")
     write(tmp_path / "bag/data/\x1b[2J.txt", "x")

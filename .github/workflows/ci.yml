@@ -55,6 +55,30 @@ jobs:
       - run: uv run ty check
       - run: uv run pytest
 
+  # The package has code of its own for each of these systems. The job `python`
+  # checks all else, such as the style and what rocfl says about the golden bag.
+  python-other-systems:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        python: ["3.11", "3.15"]
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      # In one process, the tests take 12 to 17 minutes on Windows.
+      - run: uv run pytest --numprocesses auto
+
   # The tests start a PostgreSQL server of their own, from the programs that the
   # machines of GitHub have.
   core:

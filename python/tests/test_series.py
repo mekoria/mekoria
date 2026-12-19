@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from bag_writer import json_file, json_line, sha512
+from bag_writer import json_file, json_line, sha512, write
 from golden_bag import GOLDEN_BAG
 from honest_cell import DAY, HonestCell, timestamp
 from spec_support import UUID_V7
@@ -62,12 +62,12 @@ def change(path: Path, edit) -> None:
     if path.suffix == ".json":
         value = json.loads(data)
         edit(value)
-        path.write_text(json_file(value), encoding="utf-8")
+        write(path, json_file(value))
     else:
         # str.splitlines would split at other characters too.
         values = [json.loads(line) for line in data.split("\n") if line]
         edit(values)
-        path.write_text("".join(map(json_line, values)), encoding="utf-8")
+        write(path, "".join(map(json_line, values)))
 
 
 def change_manifest(path: Path, section: str | None = None, **fields) -> None:
