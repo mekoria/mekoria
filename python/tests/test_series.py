@@ -436,6 +436,27 @@ def test_the_series_in_a_directory(tmp_path):
         assert found is None
 
 
+def test_what_no_writer_left_in_a_directory(tmp_path):
+    """A file or a link with the name of a writer's directory stays as it is."""
+    directory, other = tmp_path / "exports", tmp_path / "other"
+    other.mkdir()
+    (other / "kept.txt").write_text("kept")
+    directory.mkdir()
+    (directory / ".mekoria-file").write_text("kept")
+    links = [directory / ".spool-link", directory / ".mekoria-broken"]
+    try:
+        links[0].symlink_to(other, target_is_directory=True)
+        links[1].symlink_to(tmp_path / "nothing")
+    except OSError:
+        links = []  # Windows needs a permission to make a link.
+
+    with series_in(directory) as found:
+        assert found is None
+    assert (directory / ".mekoria-file").read_text() == "kept"
+    assert all(link.is_symlink() for link in links)
+    assert (other / "kept.txt").read_text() == "kept"
+
+
 # What does not make a series
 
 

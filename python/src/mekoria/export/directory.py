@@ -107,7 +107,9 @@ def _locked(directory: Path) -> Generator[None]:
         try:
             for prefix in _LEFT:
                 for left in directory.glob(f"{prefix}*"):
-                    shutil.rmtree(left)
+                    # No writer makes a file or a link with such a name.
+                    if left.is_dir() and not left.is_symlink():
+                        shutil.rmtree(left)
             yield
         finally:
             # A process that the writer made with fork, and that leaves through
