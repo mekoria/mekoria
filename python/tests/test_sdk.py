@@ -16,6 +16,7 @@ import pytest
 from honest_cell import DAY, HonestCell
 
 import mekoria.sdk.connector
+import mekoria.sdk.found
 import mekoria.sdk.fs
 from mekoria import __version__, ids
 from mekoria.errors import ExportError, LimitReached
@@ -285,6 +286,33 @@ def test_each_salt_is_drawn_from_the_secure_generator(tmp_path, monkeypatch):
     assert [record.salt for record in records] == drawn and len(drawn) == 5
 
 
+def test_sync_changes_the_account(tmp_path):
+    """The run goes on with the account that it started with, so it does not write
+    everything again as that of another account."""
+
+    class Renaming(Fixed):
+        def sync(self, cursor):
+            self.account = "the name that the server gives"
+            return super().sync(cursor)
+
+    connector = Renaming()
+    connector.found = [found()]
+    with pytest.raises(ValueError, match="version 5 UUID"):
+        connector.run(tmp_path)
+    assert exports_in(tmp_path) == []
+
+    same, again = Fixed(), Renaming()
+    same.found = again.found = [found()]
+    run(same, tmp_path)
+    assert run(again, tmp_path) is None
+
+
+def test_the_names_in_the_module_of_the_connector():
+    """Version 0.1.0a2 has these there too, so a connector can import them."""
+    for name in ("Content", "FoundVersion", "Skipped"):
+        assert getattr(mekoria.sdk.connector, name) is getattr(mekoria.sdk, name)
+
+
 def test_two_accounts_share_a_cell(tmp_path):
     first = run(Fixed("sales"), tmp_path, cell_id=CELL)
     other = Fixed("legal")
@@ -495,10 +523,10 @@ def test_content_from_a_pipe(tmp_path):
     # The size and the time of a pipe change while it is read, on some systems
     # only if the writer is slow, so a pipe is not asked for them.
     with content() as pipe:
-        assert mekoria.sdk.connector._state(pipe) is None
+        assert mekoria.sdk.found._state(pipe) is None
     with open(__file__, "rb") as file:
         status = os.stat(__file__)
-        assert mekoria.sdk.connector._state(file) == (
+        assert mekoria.sdk.found._state(file) == (
             status.st_mtime_ns,
             status.st_size,
         )

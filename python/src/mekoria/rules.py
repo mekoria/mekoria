@@ -22,7 +22,7 @@ REFERENCES: dict[str, dict[str, tuple[str, ...]]] = {
         "source_id": ("source",),
         "actor_id": ("person",),
         "recipients[]": ("person",),
-        # The validator knows the other ones of a relabeled or an embedded Event.
+        # Other ones for a relabeled or an embedded Event: see target_types.
         "target_id": ("version", "document"),
     },
     "person": {"source_id": ("source",)},
@@ -46,6 +46,15 @@ def references(record: dict) -> Iterator[tuple[str, str]]:
     for path in REFERENCES.get(record["type"], {}):
         for target in _values(record, path.split(".")):
             yield path, target
+
+
+def target_types(record: dict, path: str) -> tuple[str, ...]:
+    """Return the types of record that a field of this record can name."""
+    if path == "target_id" and record.get("action") == "relabeled":
+        return RECORD_TYPES
+    if path == "target_id" and record.get("action") == "embedded":
+        return ("version",)
+    return REFERENCES[record["type"]][path]
 
 
 def _values(node: dict, path: list[str]) -> Iterator[str]:

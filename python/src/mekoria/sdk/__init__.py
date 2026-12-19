@@ -8,14 +8,30 @@ cell. `mekoria.sdk.fs` has an example that reads a folder.
 
 `mekoria.ids` makes the identifiers of the records, and
 `mekoria.values.timestamp` their timestamps.
+
+Software that keeps the records of a cell in another way than `Connector.run`,
+such as in a database, calls `sync` itself. `make_drafts` then makes the records
+of what it found, and `read_content` reads a content.
 """
 
-from mekoria.sdk.connector import (
-    Connector,
+from mekoria.sdk.connector import Connector, RunResult, cursor_text
+from mekoria.sdk.found import (
     Content,
+    Draft,
     FoundVersion,
-    RunResult,
     Skipped,
+    make_drafts,
+    read_content,
 )
 
-__all__ = ["Connector", "Content", "FoundVersion", "RunResult", "Skipped"]
+__all__ = [
+    "Connector",
+    "Content",
+    "Draft",
+    "FoundVersion",
+    "RunResult",
+    "Skipped",
+    "cursor_text",
+    "make_drafts",
+    "read_content",
+]

@@ -8,8 +8,7 @@ from itertools import pairwise
 from typing import NamedTuple
 
 from mekoria.bag import MANIFEST
-from mekoria.rules import REFERENCES, references
-from mekoria.schema import RECORD_TYPES
+from mekoria.rules import references, target_types
 from mekoria.tree import roots, to_text
 from mekoria.validate.checkpoint import Checkpoint, disagreements
 from mekoria.validate.export import UNREADABLE, Export
@@ -118,15 +117,6 @@ class Run:
         if not self.is_complete:
             return UNREADABLE
         return None if self.is_whole else self.not_whole
-
-
-def _types(record: dict, path: str) -> tuple[str, ...]:
-    """Return the types of record that a field of this record can name."""
-    if path == "target_id" and record.get("action") == "relabeled":
-        return RECORD_TYPES
-    if path == "target_id" and record.get("action") == "embedded":
-        return ("version",)
-    return REFERENCES[record["type"]][path]
 
 
 def _parent(record: dict) -> str | None:
@@ -246,7 +236,7 @@ def _check_references(
                 if run.place[target] > position and not export.is_filtered:
                     message = f"{path} names {target}, which a later export has"
                     report.fail("reference-found", export.path, where, message)
-                if found["type"] not in _types(record, path):
+                if found["type"] not in target_types(record, path):
                     message = f"{path} names a record of type {found['type']}"
                     report.fail("reference-type", export.path, where, message)
                 if in_order and found["seq"] >= seq:

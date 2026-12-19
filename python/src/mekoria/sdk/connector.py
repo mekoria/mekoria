@@ -1,17 +1,14 @@
 """The base class of a connector, which reads one account of a source system."""
 
 import errno
-import hashlib
 import json
 import os
-import secrets
 import shutil
-import stat
 import sys
 import time
 import unicodedata
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain
@@ -19,21 +16,27 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, BinaryIO, ClassVar
 
-from mekoria import ids, models
+from mekoria import ids
 from mekoria.export import Export, Series, write_export
 from mekoria.models import (
     Document,
     Embedded,
     Event,
-    Labels,
     Record,
     Source,
     Version,
     read_record,
 )
+from mekoria.sdk.found import Content as Content  # Version 0.1.0a2 has it here.
+from mekoria.sdk.found import (
+    Draft,
+    FoundVersion,
+    Skipped,
+    make_drafts,
+    read_content,
+)
 from mekoria.values import Limits, instant, timestamp
 
-_CHUNK = 1024 * 1024
 _UNIX_EPOCH = instant("1970-01-01T00:00:00Z")
 _FALLBACK_PATH = "content"
 _LOCK = ".lock"
@@ -42,49 +45,6 @@ _LEFT = (_SPOOL, ".mekoria-")
 """How the names start of what a killed run leaves: its copies of the content,
 and the directory that `write_export` works in."""
 _CURSORS = ".cursors"
-
-Content = bytes | os.PathLike | Callable[[], BinaryIO]
-"""The bytes of a version, the path of a file that has them (a `Path`, not a
-string), or a function that opens a binary file with them."""
-
-
-@dataclass(frozen=True)
-class FoundVersion:
-    """One version of one document, as a connector found it in the source."""
-
-    document: str
-    """The source's own identifier of the document. It is the same each time the
-    connector reads the source."""
-    version: str
-    """The source's own identifier of this version. It need only tell the version
-    from the others of the document, and it is also the same each time."""
-    location: str
-    """Where the version is in the source, such as the path of its folder."""
-    occurred_at: str
-    """When the version came to exist, as the source reports it: a timestamp of
-    section 3.2 of the spec, which `mekoria.values.timestamp` makes."""
-    content: Content
-    """The content. A file is read once, and only if the version is new. If
-    reading it raises an OSError, or if its size or its modification time
-    changes while it is read, the version is left out of this run."""
-    filename: str | None = None
-    """The name of the file, as the source gives it."""
-    labels: Labels | None = None
-    """The labels of the Version, if the source gives any."""
-    access: tuple[models.AccessEntry, ...] | None = None
-    """Who can read the version in the source, if the source reports it. An
-    entry cannot have a `person_id`: a connector cannot give a Person yet."""
-
-
-@dataclass(frozen=True)
-class Skipped:
-    """A version that a run left out, to try again in the next run."""
-
-    found: FoundVersion
-    reason: str
-    """The message of the error."""
-    error: OSError
-    """The error that reading the content raised."""
 
 
 @dataclass(frozen=True)
@@ -209,7 +169,7 @@ class Connector(ABC):
             saved = directory / _CURSORS / f"{source_id}.json"
 
             found, cursor = self.sync(_read_cursor(saved, series))
-            cursor_text = _cursor_text(cursor)
+            text = cursor_text(cursor)
             writing = _Writing(self, cell_id, source_id, series, Path(spool), limits)
             records = writing.records(found)
             first = next(records, None)
@@ -231,7 +191,7 @@ class Connector(ABC):
                     export = Export(export.path, limits)
             last = export or (series.exports[-1] if series else None)
             if last is not None and not writing.skipped:
-                _write_cursor(saved, last.manifest.export_id, cursor_text)
+                _write_cursor(saved, last.manifest.export_id, text)
             return RunResult(export, tuple(writing.skipped))
 
 
@@ -300,17 +260,8 @@ class _Writing:
     def content(self, version: Version) -> bytes | os.PathLike:
         return self.contents[version.id]
 
-    def _record(self, model: type[Record], id: str, **fields: Any) -> Record:
-        fields.setdefault("occurred_at", self.now)
-        fields.setdefault("labels", Labels())
-        record = model(
-            id=id,
-            cell_id=self.cell_id,
-            recorded_at=self.now,
-            seq=self.seq,
-            salt=secrets.token_hex(32),
-            **fields,
-        )
+    def _write(self, draft: Draft) -> Record:
+        record = draft.write(cell_id=self.cell_id, recorded_at=self.now, seq=self.seq)
         # The series is read with these limits in the next run.
         read_record(record.to_json().encode("utf-8"), self.limits)
         self.seq += 1
@@ -318,91 +269,37 @@ class _Writing:
         return record
 
     def records(self, found: Iterable[FoundVersion]) -> Iterator[Record]:
-        connector = self.connector
-        if self.source_id not in self.known:
-            yield self._record(
-                Source,
-                self.source_id,
-                kind=connector.kind,
-                account=connector.account,
-                connector=models.Connector(
-                    name=connector.name, version=connector.version
-                ),
-            )
-        for one in found:
-            if not isinstance(one, FoundVersion):
-                kind = type(one).__name__
-                raise TypeError(f"sync gave a {kind}, not a FoundVersion")
-            document = ids.document_id(self.source_id, one.document)
-            version = ids.version_id(document, one.version)
-            if version in self.known:
-                continue
-            if any(entry.person_id is not None for entry in one.access or ()):
-                message = "an access entry has a person_id, and a connector cannot "
-                raise ValueError(message + "give the Person yet")
-            read = self._read(version, one.content)
-            if isinstance(read, OSError):
-                self.skipped.append(Skipped(one, str(read), read))
-                continue
-            content, digest = read
-            if document not in self.known:
-                yield self._record(
-                    Document,
-                    document,
-                    occurred_at=one.occurred_at,
-                    source_id=self.source_id,
-                    native_id=one.document,
-                )
-            self.contents[version] = content
-            yield self._record(
-                Version,
-                version,
-                occurred_at=one.occurred_at,
-                labels=Labels() if one.labels is None else one.labels,
-                document_id=document,
-                native_id=one.version,
-                location=one.location,
-                filename=one.filename,
-                content=self._pointer(document, one.filename, digest),
-                access=one.access,
-            )
+        drafts = make_drafts(
+            self.connector,
+            self.source_id,
+            found,
+            holds=self.known.__contains__,
+            keep=self._keep,
+        )
+        for one in drafts:
+            if isinstance(one, Skipped):
+                self.skipped.append(one)
+            else:
+                yield self._write(one)
 
-    def _read(
-        self, version: str, content: Content
-    ) -> tuple[bytes | os.PathLike, str] | OSError:
-        """Return the content as the writer takes it, and its digest, or the
-        error that reading it raised.
+    def _keep(
+        self, one: FoundVersion, document: str, version: str
+    ) -> Embedded | OSError:
+        """Keep the content of a new version for the writer, and return its pointer.
 
         A file is copied, so that the writer gets the bytes of the digest also
-        if the file changes later. An error of the copy is not one of the
-        source: it is raised, and ends the run.
+        if the file changes later.
         """
-        if isinstance(content, bytes):
-            return content, f"sha512:{hashlib.sha512(content).hexdigest()}"
-        if not isinstance(content, os.PathLike) and not callable(content):
-            kind = type(content).__name__
-            raise TypeError(f"content is a {kind}, not bytes, a Path or a function")
-        copy, found = self.spool / version, hashlib.sha512()
-        with open(copy, "wb") as target:
-            try:
-                is_path = isinstance(content, os.PathLike)
-                file = open(content, "rb") if is_path else content()
-            except OSError as error:
-                return error
-            with file:
-                before = _state(file)
-                while True:
-                    try:
-                        part = file.read(_CHUNK)
-                    except OSError as error:
-                        return error
-                    if not part:
-                        break
-                    found.update(part)
-                    target.write(part)
-                if before != _state(file):
-                    return OSError("the file changed while it was read")
-        return copy, f"sha512:{found.hexdigest()}"
+        if isinstance(one.content, bytes):
+            kept, digest = one.content, read_content(one.content)
+        else:
+            kept = self.spool / version
+            with open(kept, "wb") as copy:
+                digest = read_content(one.content, copy)
+        if isinstance(digest, OSError):
+            return digest
+        self.contents[version] = kept
+        return self._pointer(document, one.filename, digest)
 
     def _pointer(self, document: str, name: str | None, digest: str) -> Embedded:
         number = self._next_number(document)
@@ -428,21 +325,6 @@ class _Writing:
                 pass
         # The Version's filename still has the name.
         return pointer(_FALLBACK_PATH)
-
-
-def _state(file: BinaryIO) -> tuple[int, int] | None:
-    """Return the modification time and the size of an open regular file.
-
-    Not those of a pipe, which change while it is read, nor of a file that has
-    no descriptor.
-    """
-    try:
-        status = os.fstat(file.fileno())
-    except (AttributeError, OSError, ValueError):
-        return None
-    if not stat.S_ISREG(status.st_mode):
-        return None
-    return status.st_mtime_ns, status.st_size
 
 
 def _lock(file: BinaryIO) -> None:
@@ -513,7 +395,7 @@ def _series(directory: Path, limits: Limits) -> Series | None:
     return Series(paths, limits) if paths else None
 
 
-def _cursor_text(cursor: Any) -> str:
+def cursor_text(cursor: Any) -> str:
     """Return a cursor as JSON, or raise TypeError if it is not a JSON value."""
     try:
         text = json.dumps(cursor, ensure_ascii=False, allow_nan=False)
@@ -544,8 +426,8 @@ def _read_cursor(saved: Path, series: Series | None) -> Any:
     return cursor
 
 
-def _write_cursor(saved: Path, export_id: str, cursor_text: str) -> None:
-    text = f'{{"export_id":{json.dumps(export_id)},"cursor":{cursor_text}}}\n'
+def _write_cursor(saved: Path, export_id: str, cursor: str) -> None:
+    text = f'{{"export_id":{json.dumps(export_id)},"cursor":{cursor}}}\n'
     saved.parent.mkdir(exist_ok=True)
     partial = saved.with_name(f"{saved.name}.partial")
     partial.write_text(text, encoding="utf-8")
