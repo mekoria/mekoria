@@ -1,0 +1,317 @@
+"""The content that a cell keeps: its files, their keys, and the tables about both.
+
+The order of the steps is what keeps a killed process from doing harm.
+
+To keep a content, a store writes the file, then the record and the key of the file in
+one transaction. If it is killed before the commit, the next writer removes the file.
+
+To destroy a content, a store first makes a new master key. In one transaction it
+removes the key of the content, encrypts all the others with the new master key, and
+notes the Tombstones to write. Then it saves a copy of the encrypted keys and destroys
+the old master key. Now nobody can read the content, also not with an older copy of the
+database. Last, it writes the Tombstones and removes the note, in one transaction. If
+it is killed after the first transaction, the next writer does the rest.
+"""
+
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO, LiteralString
+from uuid import UUID
+
+import psycopg
+
+from mekoria.models import Embedded, Event, Version, read_record
+from mekoria_core.content import ContentStore, Placed
+from mekoria_core.keys import KeyDirectory
+
+_IN_USE = int.from_bytes(b"content")
+"""The key of the advisory lock that a store shares while it reads contents, and that
+it has alone while it destroys one."""
+_PAGE = 10_000
+"""How many keys are read at a time."""
+
+
+@dataclass(frozen=True)
+class Kept:
+    """A content that the cell keeps, or that it kept and destroyed."""
+
+    version_id: str
+    pointer: Embedded
+    master_key_id: str | None
+    wrapped: bytes | None
+    """The encrypted key, or None if it was destroyed."""
+
+    @property
+    def is_destroyed(self) -> bool:
+        return self.wrapped is None
+
+
+class Vault:
+    """The content of one cell, for one store and its connection."""
+
+    def __init__(
+        self, connection: psycopg.Connection, cell_id: str, directory: Path, keys: Path
+    ) -> None:
+        """Raises ValueError if one of the two directories is in the other."""
+        one, other = directory.resolve(), keys.resolve()
+        if one.is_relative_to(other) or other.is_relative_to(one):
+            message = "a backup of the content would have the master key too"
+            raise ValueError(f"{directory} and {keys} are not apart: {message}")
+        self._connection = connection
+        self._cell_id = cell_id
+        # A destruction removes all the others here, so each cell has its own.
+        self._keys = KeyDirectory(keys / cell_id)
+        self.files = ContentStore(directory)
+
+    # Opening
+
+    def is_begun(self) -> bool:
+        """Tell whether the cell keeps content. If so, check that the directories are
+        the ones that it uses.
+
+        Raises ValueError or RuntimeError if they are not.
+        """
+        with self.in_use():
+            row = self._connection.execute(
+                "SELECT directory_id, master_key_id FROM mekoria.content_store"
+            ).fetchone()
+            if row is None:
+                return False
+            self.files.check(self._cell_id, str(row[0]))
+            self._keys.open(str(row[1]))
+            return True
+
+    def begin(self, directory_id: str) -> None:
+        """Make the first master key, for a directory that `files.create` made. The
+        caller is writing.
+
+        Raises ValueError if another store began with another directory meanwhile.
+        """
+        row = self._connection.execute(
+            "SELECT directory_id FROM mekoria.content_store"
+        ).fetchone()
+        if row is not None:
+            return self.files.check(self._cell_id, str(row[0]))
+        self._connection.execute(
+            """
+            INSERT INTO mekoria.content_store (directory_id, master_key_id)
+            VALUES (%s, %s)
+            """,
+            [directory_id, self._keys.create()],
+        )
+
+    @contextmanager
+    def in_use(self) -> Generator[None]:
+        """Let no store destroy a content meanwhile. It waits for one that does."""
+        with self._holding("pg_advisory_lock_shared", "pg_advisory_unlock_shared"):
+            yield
+
+    @contextmanager
+    def alone(self) -> Generator[None]:
+        """Wait until no store reads contents, and let none begin.
+
+        Take this before the lock for writers, as a store does that makes an export.
+        """
+        with self._holding("pg_advisory_lock", "pg_advisory_unlock"):
+            yield
+
+    @contextmanager
+    def _holding(self, lock: LiteralString, unlock: LiteralString) -> Generator[None]:
+        self._connection.execute(f"SELECT {lock}(%s)", [_IN_USE])
+        try:
+            yield
+        finally:
+            # A connection that is lost has no lock.
+            if not self._connection.closed:
+                self._connection.execute(f"SELECT {unlock}(%s)", [_IN_USE])
+
+    # Keeping a content
+
+    def numbers(self, documents: Iterable[str]) -> dict[str, int]:
+        """Return how many embedded Versions each Document has, if it has any."""
+        rows = self._connection.execute(
+            """
+            SELECT document_id, max(number) FROM mekoria.content
+            WHERE document_id = ANY(%s) GROUP BY document_id
+            """,
+            [[UUID(document) for document in documents]],
+        )
+        return {str(document): number for document, number in rows}
+
+    def add(self, placed: list[tuple[int, Placed]]) -> None:
+        """Keep contents whose pointer records are written in this transaction, each
+        with the `seq` of its pointer record."""
+        if not placed:
+            return
+        master_key_id = self._master_key_id()
+        master = self._keys.open(master_key_id)
+        with self._connection.cursor() as cursor:
+            cursor.executemany(
+                """
+                INSERT INTO mekoria.content
+                    (document_id, number, version_id, pointer_seq)
+                VALUES (%s, %s, %s, %s)
+                """,
+                [
+                    (one.document, one.number, one.version_id, seq)
+                    for seq, one in placed
+                ],
+            )
+            cursor.executemany(
+                """
+                INSERT INTO mekoria.content_key (version_id, master_key_id, wrapped)
+                VALUES (%s, %s, %s)
+                """,
+                [
+                    (
+                        one.version_id,
+                        master_key_id,
+                        master.wrap(one.version_id, one.staged.key),
+                    )
+                    for _, one in placed
+                ],
+            )
+        # Last: if the database refuses a row, no file was moved.
+        self.files.add(one for _, one in placed)
+
+    def repair(self) -> None:
+        """Remove the files of a killed writer whose records were not written.
+
+        The caller is writing, and calls `files.settle` after its transaction. If it is
+        killed before that, the next writer does this again.
+        """
+        documents = self.files.unfinished()
+        if documents:
+            numbers = self.numbers(documents)
+            for document in documents:
+                self.files.cut(document, numbers.get(document, 0))
+
+    # Reading a content
+
+    def find(self, version_id: str) -> Kept | None:
+        """Return what the cell keeps of a Version, or None if it never kept it."""
+        row = self._connection.execute(
+            """
+            SELECT body, master_key_id, wrapped
+            FROM mekoria.content JOIN mekoria.record ON seq = pointer_seq
+            LEFT JOIN mekoria.content_key USING (version_id)
+            WHERE version_id = %s
+            """,
+            [version_id],
+        ).fetchone()
+        if row is None:
+            return None
+        body, master_key_id, wrapped = row
+        record = read_record(body.encode("utf-8"))
+        assert isinstance(record, Version | Event)
+        assert isinstance(record.content, Embedded)
+        id = None if master_key_id is None else str(master_key_id)
+        return Kept(version_id, record.content, id, wrapped)
+
+    def open(self, kept: Kept) -> BinaryIO:
+        """Open a content to read its plain bytes. The caller is `in_use`.
+
+        Opening and reading raise RuntimeError if the stored file or its key is
+        damaged, and FileNotFoundError if the file is gone.
+        """
+        if kept.master_key_id is None or kept.wrapped is None:
+            message = f"the content of Version {kept.version_id} was destroyed"
+            raise RuntimeError(message)
+        master = self._keys.open(kept.master_key_id)
+        key = master.unwrap(kept.version_id, kept.wrapped)
+        pointer = kept.pointer
+        number = int(pointer.version.removeprefix("v"))
+        return self.files.open(pointer.document_id, number, pointer.path, key)
+
+    # Destroying contents
+
+    def begin_destruction(
+        self, version_ids: list[str], tombstones: str, not_before: int
+    ) -> None:
+        """Remove the keys of contents from the database, and change the master key.
+
+        The caller is `alone` and writing. tombstones is what `finish_destruction`
+        gives back, with not_before, the time of this in nanoseconds since 1970.
+        """
+        old = self._master_key_id()
+        self._connection.execute(
+            "DELETE FROM mekoria.content_key WHERE version_id = ANY(%s)",
+            [[UUID(id) for id in version_ids]],
+        )
+        # If this fails, no row names the new key, and the next destruction removes it.
+        new = self._keys.create()
+        before, after = self._keys.open(old), self._keys.open(new)
+        for page in self._wrapped_keys():
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    DELETE FROM mekoria.content_key
+                    WHERE version_id BETWEEN %s AND %s
+                    """,
+                    [page[0][0], page[-1][0]],
+                )
+                columns = "(version_id, master_key_id, wrapped)"
+                command = f"COPY mekoria.content_key {columns} FROM STDIN"
+                with cursor.copy(command) as copy:
+                    for id, wrapped in page:
+                        key = before.unwrap(id, wrapped)
+                        copy.write_row((id, new, after.wrap(id, key)))
+        self._connection.execute(
+            "UPDATE mekoria.content_store SET master_key_id = %s", [new]
+        )
+        self._connection.execute(
+            """
+            INSERT INTO mekoria.destruction (not_before_ns, tombstones)
+            VALUES (%s, %s)
+            """,
+            [not_before, tombstones],
+        )
+
+    def finish_destruction(self) -> tuple[str, int] | None:
+        """Destroy the old master key of a destruction that was begun.
+
+        Returns the Tombstones to write in this transaction, and the time that they are
+        not earlier than, or None if none was begun. This can be done again if it was
+        interrupted.
+        """
+        row = self._connection.execute(
+            "SELECT not_before_ns, tombstones FROM mekoria.destruction"
+        ).fetchone()
+        if row is None:
+            return None
+        not_before, tombstones = row
+        new = self._master_key_id()
+        # The old key can be gone already. But if the new one is not there, this is not
+        # the directory of the keys, and the old one can still be in another.
+        self._keys.open(new)
+        self.files.save_keys(
+            new, (key for page in self._wrapped_keys() for key in page)
+        )
+        self._keys.destroy_others(new)
+        self._connection.execute("DELETE FROM mekoria.destruction")
+        return tombstones, not_before
+
+    def _master_key_id(self) -> str:
+        row = self._connection.execute(
+            "SELECT master_key_id FROM mekoria.content_store"
+        ).fetchone()
+        assert row is not None, "the store began with its content when it opened"
+        return str(row[0])
+
+    def _wrapped_keys(self) -> Iterator[list[tuple[str, bytes]]]:
+        """Yield the encrypted keys, in pages that are in the order of the ids."""
+        last = UUID(int=0)
+        while True:
+            page = self._connection.execute(
+                """
+                SELECT version_id, wrapped FROM mekoria.content_key
+                WHERE version_id > %s ORDER BY version_id LIMIT %s
+                """,
+                [last, _PAGE],
+            ).fetchall()
+            if not page:
+                return
+            yield [(str(id), wrapped) for id, wrapped in page]
+            last = page[-1][0]

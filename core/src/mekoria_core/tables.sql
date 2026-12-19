@@ -21,10 +21,13 @@ CREATE TABLE mekoria.record (
     -- refuses the escape \u0000 and does not keep every number as it is written.
     body text NOT NULL,
     leaf_hash bytea NOT NULL CHECK (octet_length(leaf_hash) = 64),
+    -- The target of an Event or a Tombstone, to find those of a record.
+    target_id uuid,
     -- A row needs the one before it, so the positions have no gap.
     previous_seq bigint GENERATED ALWAYS AS (NULLIF(seq, 0) - 1) STORED
         REFERENCES mekoria.record (seq)
 );
+CREATE INDEX ON mekoria.record (target_id, seq) WHERE target_id IS NOT NULL;
 
 -- Every export that the store began to write. The app can add a row, and cannot
 -- change or remove one.
@@ -43,4 +46,43 @@ CREATE TABLE mekoria.export (
 CREATE TABLE mekoria.connector_cursor (
     source_id uuid PRIMARY KEY,
     value text NOT NULL
+);
+
+-- Where the cell keeps content: one row, or none if it has never kept any.
+CREATE TABLE mekoria.content_store (
+    -- The id in the file cell.json of the directory.
+    directory_id uuid NOT NULL,
+    -- The key that the rows of content_key are encrypted with. It is in a file.
+    master_key_id uuid NOT NULL,
+    is_only boolean PRIMARY KEY DEFAULT true CHECK (is_only)
+);
+
+-- Every Version whose bytes the cell has copied. The app can add a row, and cannot
+-- change or remove one, also after the content was destroyed.
+CREATE TABLE mekoria.content (
+    document_id uuid NOT NULL REFERENCES mekoria.record (id),
+    -- The number of the version in the OCFL object of the Document.
+    number integer NOT NULL CHECK (number > 0),
+    version_id uuid NOT NULL UNIQUE REFERENCES mekoria.record (id),
+    -- The record with the pointer: the Version itself, or an embedded Event.
+    pointer_seq bigint NOT NULL UNIQUE REFERENCES mekoria.record (seq),
+    PRIMARY KEY (document_id, number)
+);
+
+-- The key of each content that was not destroyed, encrypted with the master key. A
+-- destruction writes all rows again for a new master key, and removes the old ones.
+CREATE TABLE mekoria.content_key (
+    version_id uuid PRIMARY KEY,
+    master_key_id uuid NOT NULL,
+    wrapped bytea NOT NULL
+);
+
+-- A destruction of content that was begun and not finished: one row, or none. The
+-- next writer finishes it.
+CREATE TABLE mekoria.destruction (
+    -- The Tombstones get no earlier time, in nanoseconds since 1970.
+    not_before_ns bigint NOT NULL,
+    -- Their ids and fields, as JSON.
+    tombstones text NOT NULL,
+    is_only boolean PRIMARY KEY DEFAULT true CHECK (is_only)
 );

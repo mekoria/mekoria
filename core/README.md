@@ -1,13 +1,13 @@
 # core
 
-The store of one Mekoria cell. It keeps the cell's records in PostgreSQL, and
-writes them as exports, as version 0.1 of the [spec](../spec/) describes both.
+The store of one Mekoria cell. It keeps the cell's records in PostgreSQL and the
+content of files in an encrypted directory. It writes both as exports, as version
+0.1 of the [spec](../spec/) describes them.
 
-**Status:** the store keeps no content yet. A Version has the digest of its file,
-and the exports hold records only. The store cannot filter an export. There is no
-way yet to change the tables of an older version of this package: make a new store
-then. The triage core, the policy checks and the verification of update signatures
-are not implemented.
+**Status:** the store works on one computer with Linux or macOS, with the content on
+a local disk. It cannot filter an export. There is no way yet to change the tables
+of an older version of this package: make a new store then. The triage core, the
+policy checks and the verification of update signatures are not implemented.
 
 ## Use
 
@@ -51,6 +51,62 @@ with Store("dbname=mekoria user=app") as store:
   series starts there, with all the records. Check the exports with
   `mekoria validate`.
 
+### Content
+
+The store in the example above keeps the digest of each file, and not the file. To
+keep the content of some files too, give the store two directories, and tell `run`
+which versions to copy:
+
+```python
+with Store(
+    "dbname=mekoria user=app", content="path/to/content", keys="path/to/keys"
+) as store:
+    connector = FsConnector("path/to/folder", account="sales-share")
+    store.run(connector, keeps=lambda found: found.filename.endswith(".pdf"))
+    store.export("path/to/exports-with-content")
+```
+
+- `content` is the directory of the encrypted files, and `keys` is that of the
+  master key. The store makes both the first time. From then on, every store that
+  writes to the cell needs them.
+- `embed` copies the content of a Version later, if the source still has the same
+  bytes.
+- `read_content` returns the bytes of a content.
+- `destroy` destroys the content of Versions, and writes their Tombstones. It takes
+  the Person who asked for it, and a `Policy`: a deletion request, or the retention
+  policy that a label of the Version names. It refuses a Version with a hold, one
+  whose Document has a hold, and one whose retention is not over.
+- An export of a store with content has the files as they were, not encrypted. All
+  the exports in one directory have the content, or none has.
+
+### The directories and their backup
+
+Nobody can read the content without the master key, also not we. It is a file of 32
+bytes in the directory `keys`. `destroy` makes a new master key and destroys the
+old one, because older backups of the database still have the key of the destroyed
+content. [Decision 0005](../docs/decisions/0005-content-keys.md) has the reasons.
+
+- **Leave `keys` out of every backup that keeps old files.** Whoever has an old
+  master key and an old backup of the database can read what was destroyed since.
+  On a Mac, `tmutil addexclusion path/to/keys` leaves it out of Time Machine.
+- **Keep one copy of the master key in another place,** such as a password
+  manager, and replace it after each `destroy`.
+- **Keep both directories on an encrypted disk,** such as with FileVault or LUKS. A
+  disk can still have the bytes of a file that was removed.
+- **Back up the database and `content` together,** while no program writes to the
+  cell. If the two do not fit, the store refuses to add a content to a Document
+  whose files are not the ones that the records name.
+- **Make a new backup after each `destroy`.** An older one has the keys of all the
+  contents only under the old master key. `content/wrapped-keys` has a copy of them
+  under the new one, but there is no command yet that puts it back.
+- **Keep the exports with content.** They need no key, so they are a backup of
+  everything. Protect them like the files themselves.
+- **Do not open a copy of the cell with the same `keys`.** A `destroy` in the copy
+  would destroy the master key of the cell.
+
+`content/ocfl` is an OCFL storage root whose digests are those of the encrypted
+files. Any OCFL tool that knows its layout can check it for damage without the key.
+
 ## What the store guarantees
 
 - **Records stay as they are.** The role of the app can add a record, and has no
@@ -70,6 +126,13 @@ with Store("dbname=mekoria user=app") as store:
   continues only a series whose last export it wrote itself. So after the database
   is restored from a backup, it refuses a directory whose last export is newer than
   the backup.
+- **A content is there before its record.** The encrypted file is on the disk before
+  the database commits the record. If a program is killed in between, the next one
+  that writes removes the file.
+- **A destroyed content cannot be read again,** also not with an older backup of the
+  database, if no copy of the old master key is left. If a program is killed while
+  it destroys a content, either nothing was destroyed, or the next program that
+  writes finishes the work and writes the Tombstone.
 
 The store checks a record before it adds it, and the database checks only the
 position and the id. So let no other software use the role of the app. A row that
@@ -87,7 +150,8 @@ One database holds one cell.
 
 The tests need the programs of PostgreSQL, such as `initdb`. They start a server
 of their own in a temporary directory, with no network port, and do not touch
-another one.
+another one. One test checks the stored files with
+[rocfl](https://github.com/pwinckles/rocfl), and is skipped if it is not installed.
 
 ```sh
 cd core

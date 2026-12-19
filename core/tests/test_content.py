@@ -1,0 +1,1238 @@
+"""The content of Versions: kept encrypted, exported in the clear, and destroyed."""
+
+import fcntl
+import hashlib
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tracemalloc
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import psycopg
+import pytest
+from conftest import APP, CELL, conninfo
+from drafts import document, person, scene, source, version
+from psycopg.conninfo import conninfo_to_dict
+from test_export import read
+from test_run import Fixed, found
+
+from mekoria import ids
+from mekoria.errors import ContentUnavailable
+from mekoria.export import Series
+from mekoria.models import (
+    Embedded,
+    Event,
+    Fingerprint,
+    Labels,
+    Policy,
+    Referenced,
+    Tombstone,
+    Version,
+)
+from mekoria.sdk import Draft
+from mekoria.sdk.fs import FsConnector
+from mekoria.values import instant, sha512, timestamp
+from mekoria_core import Store, create_store
+from mekoria_core.content import ContentStore
+from mekoria_core.keys import KeyDirectory
+from mekoria_core.sealing import Damaged, Sealer
+
+SHARE = source(CELL)
+SOMEONE = person(SHARE)
+FILE = document(SHARE)
+REQUEST = Policy(kind="deletion_request", reference="DR-1")
+HIDDEN = {".lock", ".DS_Store"}
+
+
+@pytest.fixture
+def opened(app, tmp_path) -> Iterator[Callable[[], Store]]:
+    """Open stores with the content of the cell, and close them at the end."""
+    stores = []
+
+    def make() -> Store:
+        stores.append(Store(app, content=tmp_path / "content", keys=tmp_path / "keys"))
+        return stores[-1]
+
+    yield make
+    for store in stores:
+        store.close()
+
+
+@pytest.fixture
+def keeping(opened) -> Store:
+    """A store that keeps content, with a person."""
+    store = opened()
+    store.append([SHARE, SOMEONE])
+    return store
+
+
+def keep(store: Store, *contents: bytes, name: str = "a.txt") -> list[Version]:
+    """Write a Version of a Document with each content, which the cell copies."""
+    connector = Fixed()
+    start = store.size()
+    connector.found = [
+        found(name, f"{start}.{number}", content=data, filename=name)
+        for number, data in enumerate(contents)
+    ]
+    store.run(connector, keeps=lambda one: True)
+    return [one for one in store.records(start) if isinstance(one, Version)]
+
+
+def master_keys(directory: Path) -> list[str]:
+    """Return the ids of the master keys that the cell has in its directory."""
+    return sorted(path.stem for path in (directory / "keys" / CELL).glob("*.key"))
+
+
+def files_in(directory: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes()
+        for path in sorted(directory.rglob("*"))
+        if path.is_file() and path.name not in HIDDEN
+    }
+
+
+def check_content(store: Store, directory: Path) -> dict[str, bytes]:
+    """Check every file of the content store against the records, as section 7 and OCFL
+    say, and return the content that can be read, by the id of the Version."""
+    content = directory / "content"
+    records = list(store.records())
+    destroyed = {one.target_id for one in records if isinstance(one, Tombstone)}
+    expected: dict[str, list] = {}
+    for record in records:
+        pointer = record.content if isinstance(record, Version | Event) else None
+        if isinstance(pointer, Embedded):
+            target = record.id if isinstance(record, Version) else record.target_id
+            place = (target, pointer, record.recorded_at)
+            expected.setdefault(pointer.document_id, []).append(place)
+
+    files = files_in(content / "ocfl")
+    directories = {path for path in (content / "ocfl").rglob("*") if path.is_dir()}
+    assert all(any(path.iterdir()) for path in directories)
+    for name in ("0=ocfl_1.1", "ocfl_layout.json"):
+        del files[name]
+    del files["extensions/0007-n-tuple-omit-prefix-storage-layout/config.json"]
+    for document_id, versions in expected.items():
+        root = f"{document_id[:4]}/{document_id[4:8]}/{document_id}"
+        data = files.pop(f"{root}/inventory.json")
+        inventory = json.loads(data)
+        digest = hashlib.sha512(data).hexdigest()
+        sidecar = f"{digest}  inventory.json\n".encode()
+        assert files.pop(f"{root}/inventory.json.sha512") == sidecar
+        assert files.pop(f"{root}/0=ocfl_object_1.1") == b"ocfl_object_1.1\n"
+        manifest, blocks = {}, {}
+        for number, (target, pointer, recorded_at) in enumerate(versions, 1):
+            assert pointer.version == f"v{number}"
+            place = f"v{number}/content/{pointer.path}"
+            stored = hashlib.sha512(files.pop(f"{root}/{place}")).hexdigest()
+            assert stored not in manifest, "two files are encrypted in the same way"
+            manifest[stored] = [place]
+            blocks[f"v{number}"] = {
+                "created": recorded_at,
+                "message": target,
+                "state": {stored: [pointer.path]},
+            }
+        assert inventory == {
+            "id": f"urn:uuid:{document_id}",
+            "type": "https://ocfl.io/1.1/spec/#inventory",
+            "digestAlgorithm": "sha512",
+            "head": f"v{len(versions)}",
+            "manifest": manifest,
+            "versions": blocks,
+        }
+    assert files == {}
+
+    assert not (content / "changing").exists()
+    left = [path for path in (content / "work").rglob("*") if path.is_file()]
+    assert [path for path in left if path.name not in HIDDEN] == []
+
+    readable = {}
+    for versions in expected.values():
+        for target, pointer, _ in versions:
+            if target in destroyed:
+                with pytest.raises(ContentUnavailable, match="intentionally destroyed"):
+                    store.read_content(target)
+            else:
+                readable[target] = store.read_content(target)
+                assert sha512(readable[target]) == pointer.digest
+    return readable
+
+
+def contents_of(series: Series) -> dict[str, bytes]:
+    """Return the content that a series has, by the id of the Version."""
+    found = {}
+    for one in series.records(Version):
+        try:
+            found[one.id] = series.read_content(one)
+        except ContentUnavailable:
+            pass
+    return found
+
+
+# Keeping
+
+
+def test_a_folder(keeping, tmp_path):
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "見積書_v3.xlsx").write_bytes(b"one")
+    (folder / "b.txt").write_bytes(b"b")
+    (folder / "CON.txt").write_bytes(b"a name that Windows has not")
+    connector = FsConnector(folder, account="share")
+    keeps = {"見積書_v3.xlsx", "CON.txt"}
+
+    keeping.run(connector, keeps=lambda one: one.filename in keeps)
+    (folder / "見積書_v3.xlsx").write_bytes(b"three")
+    keeping.run(connector, keeps=lambda one: one.filename in keeps)
+
+    versions = [one for one in keeping.records() if isinstance(one, Version)]
+    pointers = {
+        (one.filename, getattr(one.content, "version", None)): one.content
+        for one in versions
+    }
+    assert pointers[("b.txt", None)] == Fingerprint(digest=sha512(b"b"))
+    assert pointers[("CON.txt", "v1")].path == "content"
+    assert pointers[("見積書_v3.xlsx", "v1")].path == "見積書_v3.xlsx"
+    assert pointers[("見積書_v3.xlsx", "v2")].digest == sha512(b"three")
+    found = check_content(keeping, tmp_path)
+    assert set(found.values()) == {b"one", b"three", b"a name that Windows has not"}
+
+
+def test_no_content_is_kept_without_a_choice(keeping, tmp_path):
+    connector = Fixed()
+    connector.found = [found(content=b"a")]
+    assert keeping.run(connector).written == 3
+    assert check_content(keeping, tmp_path) == {}
+
+
+def test_the_files_do_not_show_the_content(keeping, tmp_path):
+    text = b"a text that is easy to find " * 5000
+    keep(keeping, text, text)
+
+    everything = files_in(tmp_path / "content") | files_in(tmp_path / "keys")
+    assert not any(b"easy to find" in data for data in everything.values())
+    assert sorted(check_content(keeping, tmp_path).values()) == [text, text]
+
+
+def test_several_versions_in_one_batch(keeping, tmp_path, monkeypatch):
+    monkeypatch.setattr("mekoria_core.store._BATCH", 5)
+    data = [b"%d" % number for number in range(12)]
+    first = keep(keeping, *data)
+    keep(keeping, b"of another file", name="b.txt")
+    second = keep(keeping, b"", b"0")
+
+    pointers = [one.content.version for one in first + second]
+    assert pointers == [f"v{number}" for number in range(1, 15)]
+    readable = check_content(keeping, tmp_path)
+    assert [readable[one.id] for one in first + second] == [*data, b"", b"0"]
+
+
+def test_a_large_content_is_not_kept_in_memory(keeping, tmp_path):
+    """It needs no more memory than a small one."""
+
+    def memory(name: str, data: bytes) -> int:
+        (tmp_path / name).write_bytes(data)
+        connector = Fixed()
+        connector.found = [found(name, content=tmp_path / name)]
+        tracemalloc.start()
+        keeping.run(connector, keeps=lambda one: True)
+        keeping.export(tmp_path / "exports", check=False)
+        used = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        return used
+
+    data = random.Random(0).randbytes(1000) * 30_000
+    small = memory("small", b"small")
+
+    assert memory("large", data) < small + 5_000_000
+    assert set(contents_of(read(tmp_path / "exports")).values()) == {b"small", data}
+
+
+def test_a_content_that_cannot_be_read(keeping, tmp_path):
+    connector = Fixed()
+    connector.found = [found("a", content=tmp_path / "missing"), found("b")]
+
+    result = keeping.run(connector, keeps=lambda one: True)
+
+    assert [one.found.document for one in result.skipped] == ["a"]
+    assert list(check_content(keeping, tmp_path).values()) == [b"a"]
+
+
+def test_another_store_writes_the_same_version_first(
+    keeping, opened, tmp_path, monkeypatch
+):
+    def some() -> Iterator:
+        with opened() as other:
+            inner = Fixed()
+            inner.found = [found("a")]
+            assert other.run(inner, keeps=lambda one: True).written == 3
+        yield found("a")
+        # The batch is written, and the copy that it did not need is gone.
+        work = (tmp_path / "content" / "work").rglob("*")
+        assert [path for path in work if path.is_file() and path.name != ".lock"] == []
+        yield found("a", "2", content=b"two")
+
+    monkeypatch.setattr("mekoria_core.store._BATCH", 1)
+    connector = Fixed()
+    connector.found = some()
+    # It is not held when the content is read: the run asks before that.
+    keeping._holds = lambda id: False
+
+    assert keeping.run(connector, keeps=lambda one: True).written == 1
+    assert sorted(check_content(keeping, tmp_path).values()) == [b"a", b"two"]
+
+
+def test_several_stores_keep_versions_of_one_document(opened, keeping, tmp_path):
+    def write(number: int) -> None:
+        store = opened()
+        for step in range(6):
+            connector = Fixed()
+            data = f"{number}.{step}".encode()
+            connector.found = [found(version=data.decode(), content=data)]
+            store.run(connector, keeps=lambda one: True)
+
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(write, range(5)))
+
+    assert len(check_content(keeping, tmp_path)) == 30
+
+
+def test_a_writer_that_loses_its_connection(
+    keeping, opened, owner, tmp_path, monkeypatch
+):
+    """The database lets the next one write then, and this one is still moving files."""
+    other = opened()
+    lost, ended = threading.Event(), []
+    add = ContentStore.add
+
+    def slow(*arguments) -> None:
+        monkeypatch.undo()
+        pid = keeping._connection.info.backend_pid
+        owner.execute("SELECT pg_terminate_backend(%s)", [pid])
+        lost.set()
+        time.sleep(0.5)
+        add(*arguments)
+        ended.append("first")
+
+    def write() -> None:
+        assert lost.wait(30)
+        keep(other, b"second")
+        ended.append("second")
+
+    monkeypatch.setattr(ContentStore, "add", slow)
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(write)
+        with pytest.raises(psycopg.OperationalError):
+            keep(keeping, b"first")
+        waiting.result()
+
+    assert ended == ["first", "second"]
+    assert list(check_content(other, tmp_path).values()) == [b"second"]
+
+
+def test_the_database_refuses_a_content_twice(keeping, app):
+    one, _ = keep(keeping, b"one", b"two")
+    with psycopg.connect(app, autocommit=True) as connection:
+        for number, version_id, seq, name in (
+            (1, SOMEONE.id, 0, "content_pkey"),
+            (3, one.id, 0, "content_version_id_key"),
+            (3, SOMEONE.id, one.seq, "content_pointer_seq_key"),
+        ):
+            with pytest.raises(psycopg.errors.UniqueViolation, match=name):
+                connection.execute(
+                    "INSERT INTO mekoria.content VALUES (%s, %s, %s, %s)",
+                    [one.document_id, number, version_id, seq],
+                )
+
+
+def test_a_run_that_fails_leaves_no_file(keeping, tmp_path):
+    def some() -> Iterator:
+        yield found("a")
+        raise ConnectionError("the source is gone")
+
+    connector = Fixed()
+    connector.found = some()
+    with pytest.raises(ConnectionError):
+        keeping.run(connector, keeps=lambda one: True)
+    assert check_content(keeping, tmp_path) == {}
+
+
+def test_an_ocfl_validator_accepts_the_stored_objects(keeping, tmp_path):
+    """It has no key, so this is what anyone can check."""
+    rocfl = shutil.which("rocfl")
+    if rocfl is None:
+        # An assert would print the environment, secrets included, to the log.
+        if os.environ.get("CI"):
+            pytest.fail("rocfl is not installed", pytrace=False)
+        pytest.skip("rocfl is not installed")
+
+    def run(*arguments: str) -> subprocess.CompletedProcess:
+        command = [rocfl, "-r", str(tmp_path / "content" / "ocfl"), *arguments]
+        return subprocess.run(command, capture_output=True, text=True)
+
+    one, two = keep(keeping, b"one", b"two")
+    keep(keeping, b"three")
+    keep(keeping, b"of another file", name="見積書.txt")
+    keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
+
+    result = run("validate")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Total objects:   2\n" in result.stdout
+    assert "Invalid objects: 0\n" in result.stdout
+    # validate accepts an object in the wrong directory, and info does not.
+    assert run("info", f"urn:uuid:{one.document_id}").returncode == 0
+
+    file = stored_file(keeping, two, tmp_path)
+    file.write_bytes(file.read_bytes() + b"\x00")
+    assert run("validate").returncode != 0
+
+
+# Copying later
+
+
+def test_a_content_that_is_copied_later(keeping, tmp_path):
+    keeping.append([FILE, version(FILE, "1", b"one"), version(FILE, "2", b"two")])
+    one, two = (ids.version_id(FILE.id, name) for name in "12")
+    keeping.export(tmp_path / "exports")
+
+    later = keeping.embed(two, b"two", actor_id=SOMEONE.id)
+    (tmp_path / "one").write_bytes(b"one")
+    last = keeping.embed(one, tmp_path / "one", actor_id=SOMEONE.id)
+    keeping.export(tmp_path / "exports")
+
+    assert (later.id, later.action, later.target_id) == (
+        ids.embedded_id(CELL, two),
+        "embedded",
+        two,
+    )
+    assert [event.content.version for event in (later, last)] == ["v1", "v2"]
+    assert keeping.embed(one, b"one", actor_id=SOMEONE.id) is None
+    assert check_content(keeping, tmp_path) == {one: b"one", two: b"two"}
+    assert contents_of(read(tmp_path / "exports")) == {one: b"one", two: b"two"}
+
+
+def test_what_embed_refuses(keeping, tmp_path):
+    [kept] = keep(keeping, b"kept")
+    keeping.append([FILE, version(FILE, "1", b"one")])
+    one = ids.version_id(FILE.id, "1")
+    size = keeping.size()
+
+    assert keeping.embed(kept.id, b"kept", actor_id=SOMEONE.id) is None
+    for id, content, actor, error, message in (
+        (one, b"two", SOMEONE.id, ValueError, "not the bytes of Version"),
+        (FILE.id, b"one", SOMEONE.id, ValueError, "the cell has no Version"),
+        (ids.uuid7(), b"one", SOMEONE.id, ValueError, "the cell has no Version"),
+        (one, b"one", FILE.id, ValueError, "actor_id names a record of type document"),
+        (one, b"one", ids.uuid7(), ValueError, "no record before it has this id"),
+        (one, tmp_path / "no", SOMEONE.id, FileNotFoundError, "No such file"),
+        (one, "a path", SOMEONE.id, TypeError, "content is a str"),
+    ):
+        with pytest.raises(error, match=message):
+            keeping.embed(id, content, actor_id=actor)
+    assert keeping.size() == size
+    assert check_content(keeping, tmp_path) == {kept.id: b"kept"}
+    keeping.destroy([kept.id], actor_id=SOMEONE.id, policy=REQUEST)
+    with pytest.raises(ValueError, match="was destroyed"):
+        keeping.embed(kept.id, b"kept", actor_id=SOMEONE.id)
+
+
+# Reading
+
+
+def test_why_a_content_cannot_be_read(keeping):
+    reference = Referenced(uri="git:a", version_id="1", digest=sha512(b"b"))
+    keeping.append(
+        [FILE, version(FILE, "1", b"a"), version(FILE, "2", content=reference)]
+    )
+    for name, state in (("1", "fingerprint only"), ("2", "unverified external")):
+        with pytest.raises(ContentUnavailable, match=state):
+            keeping.read_content(ids.version_id(FILE.id, name))
+    with pytest.raises(ValueError, match="the cell has no Version"):
+        keeping.read_content(FILE.id)
+
+
+def stored_file(store: Store, version: Version, directory: Path) -> Path:
+    id, pointer = version.document_id, version.content
+    root = directory / "content" / "ocfl" / id[:4] / id[4:8] / id
+    return root / pointer.version / "content" / pointer.path
+
+
+@pytest.mark.parametrize("damage", ["changed", "cut", "another", "gone"])
+def test_a_stored_file_that_is_damaged(damage, keeping, tmp_path):
+    one, two = keep(keeping, b"one", b"two")
+    file = stored_file(keeping, one, tmp_path)
+    data = file.read_bytes()
+    if damage == "changed":
+        file.write_bytes(data[:20] + bytes([data[20] ^ 1]) + data[21:])
+    elif damage == "cut":
+        file.write_bytes(data[:16])
+    elif damage == "another":
+        shutil.copy(stored_file(keeping, two, tmp_path), file)
+    else:
+        file.unlink()
+
+    state = "missing" if damage == "gone" else "corrupt"
+    with pytest.raises(ContentUnavailable, match=f"is {state}$"):
+        keeping.read_content(one.id)
+    assert keeping.read_content(two.id) == b"two"
+    error = FileNotFoundError if damage == "gone" else RuntimeError
+    with pytest.raises(error, match=str(file)):
+        keeping.export(tmp_path / "exports")
+    assert [path.name for path in (tmp_path / "exports").iterdir()] == [".lock"]
+
+
+def test_a_stored_file_with_other_bytes(keeping, tmp_path):
+    """It has the right key, so only the digest in the record shows it."""
+    [one] = keep(keeping, b"one")
+    vault = keeping._vault
+    kept = vault.find(one.id)
+    key = vault._keys.open(kept.master_key_id).unwrap(one.id, kept.wrapped)
+    with open(stored_file(keeping, one, tmp_path), "wb") as file:
+        sealer = Sealer(file, key)
+        sealer.write(b"two")
+        sealer.finish()
+
+    with pytest.raises(ContentUnavailable, match="is corrupt$"):
+        keeping.read_content(one.id)
+    with pytest.raises(ValueError, match=one.id):
+        keeping.export(tmp_path / "exports")
+
+
+def test_a_stored_key_that_is_damaged(keeping, owner, tmp_path):
+    one, two = keep(keeping, b"one", b"two")
+    owner.execute(
+        """
+        UPDATE mekoria.content_key
+        SET wrapped = set_byte(wrapped, 20, get_byte(wrapped, 20) # 1)
+        WHERE version_id = %s
+        """,
+        [one.id],
+    )
+    with pytest.raises(ContentUnavailable, match="is corrupt"):
+        keeping.read_content(one.id)
+
+    def destroy(version: Version) -> None:
+        keeping.destroy([version.id], actor_id=SOMEONE.id, policy=REQUEST)
+
+    # A destruction writes the keys of all the others again.
+    for use in (lambda: keeping.export(tmp_path / "exports"), lambda: destroy(two)):
+        with pytest.raises(RuntimeError, match=f"key of Version {one.id} is damaged"):
+            use()
+    assert keeping.read_content(two.id) == b"two"
+    destroy(one)
+    assert check_content(keeping, tmp_path) == {two.id: b"two"}
+    assert len(master_keys(tmp_path)) == 1
+
+
+def test_an_inventory_that_is_damaged(keeping, tmp_path):
+    [one] = keep(keeping, b"one")
+    size = keeping.size()
+    inventory = stored_file(keeping, one, tmp_path).parents[2] / "inventory.json"
+    inventory.write_bytes(inventory.read_bytes() + b"\n")
+
+    with pytest.raises(RuntimeError, match="inventory.json does not have its digest"):
+        keep(keeping, b"two")
+    assert keeping.size() == size
+
+
+# Exporting
+
+
+def test_the_exports_of_a_series_are_alike(keeping, opened, app, tmp_path):
+    with_content, without = tmp_path / "with", tmp_path / "without"
+    for data in (b"one", b"two", b"three"):
+        keep(keeping, data)
+        first = keeping.export(with_content)
+        keeping.export(without, content=False)
+    assert first.manifest.scope.content == "included"
+    series = read(with_content)
+    assert sorted(contents_of(series).values()) == [b"one", b"three", b"two"]
+    assert contents_of(read(without)) == {}
+
+    keep(keeping, b"four")
+    for directory, content, has in (
+        (with_content, False, "have"),
+        (without, True, "do not have"),
+    ):
+        with pytest.raises(ValueError, match=f" {has} the content"):
+            keeping.export(directory, content=content)
+
+
+def test_a_cell_that_begins_to_keep_content(store, opened, tmp_path):
+    """The series that it has stays without."""
+    store.append(scene())
+    store.export(tmp_path / "exports")
+    with pytest.raises(ValueError, match="without the directories of the content"):
+        store.export(tmp_path / "other", content=True)
+    with opened() as other:
+        [one] = keep(other, b"one")
+        export = other.export(tmp_path / "exports")
+        assert export.manifest.scope.content == "omitted"
+        other.export(tmp_path / "new")
+    assert contents_of(read(tmp_path / "new")) == {one.id: b"one"}
+    read(tmp_path / "exports")
+
+
+# Opening
+
+
+def test_a_store_without_the_directories_only_reads(keeping, app, tmp_path):
+    [one] = keep(keeping, b"one")
+    with Store(app) as other:
+        assert list(other.records()) == list(keeping.records())
+        for write in (
+            lambda: other.append([FILE]),
+            lambda: other.run(Fixed()),
+            lambda: other.export(tmp_path / "exports"),
+        ):
+            with pytest.raises(ValueError, match="the cell keeps content: open"):
+                write()
+        for use in (
+            lambda: other.read_content(one.id),
+            lambda: other.embed(one.id, b"one", actor_id=SOMEONE.id),
+            lambda: other.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST),
+            lambda: other.run(Fixed(), keeps=lambda one: True),
+        ):
+            with pytest.raises(ValueError, match="opened without the directories"):
+                use()
+
+
+def test_directories_that_are_not_those_of_the_cell(keeping, app, tmp_path):
+    keep(keeping, b"one")
+    content, keys = tmp_path / "content", tmp_path / "keys"
+    other = tmp_path / "other"
+    other.mkdir()
+    again = tmp_path / "again"
+    shutil.copytree(content, again)
+    value = json.loads((again / "cell.json").read_bytes())
+    value["directory_id"] = ids.uuid7()
+    (again / "cell.json").write_text(json.dumps(value))
+    foreign = tmp_path / "foreign"
+    shutil.copytree(content, foreign)
+    (foreign / "cell.json").write_text(json.dumps({**value, "cell_id": ids.uuid7()}))
+
+    for directories, error, message in (
+        ({"content": content}, ValueError, "give both content and keys"),
+        ({"keys": keys}, ValueError, "give both content and keys"),
+        ({"content": other, "keys": keys}, ValueError, "not have the content of a"),
+        ({"content": again, "keys": keys}, ValueError, "is not the directory that"),
+        ({"content": foreign, "keys": keys}, ValueError, "has the content of cell"),
+        ({"content": content, "keys": other}, RuntimeError, "the master key .* is not"),
+        ({"content": content, "keys": content / "keys"}, ValueError, "not apart"),
+        ({"content": keys / "content", "keys": keys}, ValueError, "not apart"),
+        ({"content": keys, "keys": keys}, ValueError, "not apart"),
+    ):
+        with pytest.raises(error, match=message):
+            Store(app, **directories)
+    assert list(other.iterdir()) == []
+
+
+def test_a_directory_with_other_files(app, tmp_path):
+    (tmp_path / "content").mkdir()
+    (tmp_path / "content" / "a.txt").write_bytes(b"a")
+    with pytest.raises(ValueError, match="has another file: a.txt"):
+        Store(app, content=tmp_path / "content", keys=tmp_path / "keys")
+    assert files_in(tmp_path / "content") == {"a.txt": b"a"}
+
+
+def test_stores_that_open_first_at_the_same_time(app, owner, tmp_path):
+    def make(number: int) -> None:
+        Store(app, content=tmp_path / "content", keys=tmp_path / "keys").close()
+
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(make, range(5)))
+    assert len(master_keys(tmp_path)) == 1
+    with pytest.raises(ValueError, match="does not have the content of a cell"):
+        Store(app, content=tmp_path / "other", keys=tmp_path / "keys")
+
+
+def test_another_store_begins_first_with_another_directory(
+    app, opened, tmp_path, monkeypatch
+):
+    create = ContentStore.create
+
+    def late(*arguments) -> str:
+        """The cell had no content when this store looked, and has some now."""
+        monkeypatch.undo()
+        opened()
+        return create(*arguments)
+
+    monkeypatch.setattr(ContentStore, "create", late)
+    with pytest.raises(ValueError, match="other is not the directory that cell"):
+        Store(app, content=tmp_path / "other", keys=tmp_path / "keys")
+    assert len(master_keys(tmp_path)) == 1
+
+
+def test_an_object_that_does_not_fit_the_records(keeping, owner, tmp_path):
+    """As after a backup of only one of the two was restored."""
+    [one] = keep(keeping, b"one")
+    content = tmp_path / "content"
+    shutil.copytree(content / "ocfl", tmp_path / "before")
+    keep(keeping, b"two")
+    shutil.rmtree(content / "ocfl")
+    (tmp_path / "before").rename(content / "ocfl")
+    size = keeping.size()
+
+    with pytest.raises(RuntimeError, match="has 1 versions, and the records name 2"):
+        keep(keeping, b"three")
+    assert keeping.size() == size
+    assert keeping.read_content(one.id) == b"one"
+    assert not (content / "changing").exists()
+
+
+# Destroying
+
+
+def test_a_content_that_is_destroyed(keeping, owner, tmp_path):
+    one, two, three = keep(keeping, b"one", b"two", b"three")
+    keeping.export(tmp_path / "exports")
+    [(old_id,)] = owner.execute("SELECT master_key_id FROM mekoria.content_store")
+    old_rows = dict(
+        owner.execute("SELECT version_id::text, wrapped FROM mekoria.content_key")
+    )
+    stored = files_in(tmp_path / "content" / "ocfl")
+
+    [tombstone] = keeping.destroy([two.id], actor_id=SOMEONE.id, policy=REQUEST)
+
+    assert tombstone == list(keeping.records())[-1]
+    assert (tombstone.target_id, tombstone.method) == (two.id, "key_deleted")
+    assert (tombstone.actor_id, tombstone.policy) == (SOMEONE.id, REQUEST)
+    assert tombstone.id[14] == "7"
+    assert check_content(keeping, tmp_path) == {one.id: b"one", three.id: b"three"}
+    # The encrypted bytes stay, and no key of a copy of the database opens them.
+    assert files_in(tmp_path / "content" / "ocfl") == stored
+    [new] = master_keys(tmp_path)
+    assert new != str(old_id)
+    master = KeyDirectory(tmp_path / "keys" / CELL).open(new)
+    for id, wrapped in old_rows.items():
+        with pytest.raises(Damaged):
+            master.unwrap(id, wrapped)
+    rows = dict(
+        owner.execute("SELECT version_id::text, wrapped FROM mekoria.content_key")
+    )
+    assert set(rows) == {one.id, three.id}
+    # The copy of the keys is for an older backup of the database.
+    [copy] = (tmp_path / "content" / "wrapped-keys").iterdir()
+    assert copy.stem == new
+    lines = [json.loads(line) for line in copy.read_bytes().splitlines()]
+    assert {
+        line["version_id"]: bytes.fromhex(line["wrapped"]) for line in lines
+    } == rows
+
+    keeping.export(tmp_path / "exports")
+    keeping.export(tmp_path / "new")
+    series = read(tmp_path / "exports")
+    assert contents_of(series) == {one.id: b"one", three.id: b"three"}
+    assert contents_of(read(tmp_path / "new")) == contents_of(series)
+
+
+def relabeled(target: str, **changes: object) -> Draft:
+    fields = {"action": "relabeled", "actor_id": SOMEONE.id, "target_id": target}
+    return Draft(Event, ids.uuid7(), {**fields, "changes": changes})
+
+
+def retained(store: Store, name: str, **label: str) -> str:
+    """Keep a content with a retention label, and return the id of its Version."""
+    connector = Fixed()
+    labels = Labels(retention={"policy": "7-years", **label})
+    connector.found = [found(name, labels=labels, content=name.encode())]
+    store.run(connector, keeps=lambda one: True)
+    return list(store.records())[-1].id
+
+
+def test_a_retention_policy(keeping, tmp_path):
+    over = retained(keeping, "over", delete_after="2025-01-01T00:00:00Z")
+    without = retained(keeping, "without")
+    later = retained(keeping, "later", delete_after="2999-01-01T00:00:00Z")
+    [other] = keep(keeping, b"other")
+    policy = Policy(kind="retention", reference="7-years")
+    wrong = Policy(kind="retention", reference="10-years")
+    size = keeping.size()
+
+    for ids_, given, message in (
+        ([over], wrong, "the policy is 10-years, and the Version has 7-years"),
+        ([over, later], policy, "its retention ends at 2999-01-01T00:00:00Z"),
+        ([over, other.id], policy, "and the Version has no retention label"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            keeping.destroy(ids_, actor_id=SOMEONE.id, policy=given)
+    assert keeping.size() == size
+    assert len(check_content(keeping, tmp_path)) == 4
+
+    tombstones = keeping.destroy([over, without], actor_id=SOMEONE.id, policy=policy)
+    assert [one.id for one in tombstones] == [
+        ids.tombstone_id(CELL, "key_deleted", id) for id in (over, without)
+    ]
+    keeping.destroy([later], actor_id=SOMEONE.id, policy=REQUEST)
+    assert check_content(keeping, tmp_path) == {other.id: b"other"}
+    keeping.export(tmp_path / "exports")
+    read(tmp_path / "exports")
+
+
+def test_a_hold(keeping, tmp_path):
+    one, two = keep(keeping, b"one", b"two")
+    file = one.document_id
+
+    def change(target: str, **changes: object) -> None:
+        keeping.append([relabeled(target, **changes)])
+
+    def is_held(version: Version) -> bool:
+        try:
+            keeping.destroy([version.id], actor_id=SOMEONE.id, policy=REQUEST)
+        except ValueError as error:
+            assert "has a hold, LH-" in str(error)
+            return True
+        return False
+
+    change(one.id, set={"hold": ["LH-1", "LH-2"]})
+    assert is_held(one)
+    change(one.id, set={"hold": ["LH-2"]})
+    change(file, set={"hold": ["LH-3"]})
+    assert is_held(one) and is_held(two)
+    change(one.id, unset=["hold"])
+    assert is_held(one)
+    change(file, unset=["hold"])
+    assert check_content(keeping, tmp_path) == {one.id: b"one", two.id: b"two"}
+    change(two.id, set={"hold": ["LH-4"]})
+    assert not is_held(one) and is_held(two)
+    assert check_content(keeping, tmp_path) == {two.id: b"two"}
+    keeping.export(tmp_path / "exports")
+    read(tmp_path / "exports")
+
+
+def test_what_destroy_refuses(keeping, tmp_path):
+    one, two = keep(keeping, b"one", b"two")
+    keeping.append([FILE, version(FILE, "1", b"fingerprint")])
+    keeping.destroy([two.id], actor_id=SOMEONE.id, policy=REQUEST)
+    size, keys = keeping.size(), files_in(tmp_path / "keys")
+
+    for ids_, actor, message in (
+        ([one.id, two.id], SOMEONE.id, "was destroyed before"),
+        ([one.id, ids.version_id(FILE.id, "1")], SOMEONE.id, "the cell does not have"),
+        ([one.id, FILE.id], SOMEONE.id, "the cell has no Version"),
+        ([one.id], FILE.id, "actor_id names a record of type document"),
+        ([one.id], ids.uuid7(), "no record before it has this id"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            keeping.destroy(ids_, actor_id=actor, policy=REQUEST)
+    assert keeping.destroy([], actor_id=SOMEONE.id, policy=REQUEST) == []
+    assert (keeping.size(), files_in(tmp_path / "keys")) == (size, keys)
+    assert check_content(keeping, tmp_path) == {one.id: b"one"}
+
+
+def test_more_keys_than_one_page(keeping, tmp_path, monkeypatch):
+    monkeypatch.setattr("mekoria_core.vault._PAGE", 3)
+    versions = keep(keeping, *(b"%d" % number for number in range(11)))
+    chosen = [one.id for one in versions[::4]]
+
+    tombstones = keeping.destroy(chosen + chosen, actor_id=SOMEONE.id, policy=REQUEST)
+
+    assert [one.target_id for one in tombstones] == chosen
+    assert len(check_content(keeping, tmp_path)) == 8
+    keeping.destroy(
+        [one.id for one in versions if one.id not in chosen],
+        actor_id=SOMEONE.id,
+        policy=REQUEST,
+    )
+    assert check_content(keeping, tmp_path) == {}
+    copies = (tmp_path / "content" / "wrapped-keys").iterdir()
+    assert [path.stem for path in copies] == master_keys(tmp_path)
+    [last] = keep(keeping, b"after")
+    assert check_content(keeping, tmp_path) == {last.id: b"after"}
+
+
+def test_the_clock_goes_back_while_a_content_is_destroyed(
+    keeping, tmp_path, monkeypatch
+):
+    """The Tombstone is not earlier than the end of the retention."""
+    now = time.time_ns()
+    after = timestamp(now + 10**9)
+    over = retained(keeping, "over", delete_after=after)
+    times = iter([now + 2 * 10**9])
+    monkeypatch.setattr(time, "time_ns", lambda: next(times, now))
+
+    policy = Policy(kind="retention", reference="7-years")
+    [tombstone] = keeping.destroy([over], actor_id=SOMEONE.id, policy=policy)
+
+    assert instant(tombstone.occurred_at) >= instant(after)
+    keeping.export(tmp_path / "exports")
+    read(tmp_path / "exports")
+
+
+def test_a_destruction_waits_for_an_export(keeping, opened, tmp_path):
+    """The export has the content, and its Tombstone is later."""
+    [one] = keep(keeping, b"one")
+    other = opened()
+    reached, done = threading.Event(), []
+    open_content = keeping._open_content
+
+    def slow(version: Version):
+        reached.set()
+        time.sleep(0.5)
+        assert done == []
+        return open_content(version)
+
+    keeping._open_content = slow
+
+    def destroy() -> None:
+        reached.wait()
+        done.extend(other.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST))
+
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(destroy)
+        export = keeping.export(tmp_path / "exports")
+        waiting.result()
+
+    assert instant(done[0].occurred_at) > instant(export.manifest.created_at)
+    assert export.read_content(next(iter(export.records(Version)))) == b"one"
+    keeping.export(tmp_path / "exports")
+    assert contents_of(read(tmp_path / "exports")) == {}
+
+
+def test_a_destruction_waits_for_a_reader(keeping, opened):
+    [one] = keep(keeping, b"one")
+    other = opened()
+    reached, done = threading.Event(), []
+    open_content = keeping._vault.open
+
+    def slow(kept):
+        reached.set()
+        time.sleep(0.5)
+        assert done == []
+        return open_content(kept)
+
+    keeping._vault.open = slow
+
+    def destroy() -> None:
+        assert reached.wait(30)
+        done.extend(other.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST))
+
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(destroy)
+        assert keeping.read_content(one.id) == b"one"
+        waiting.result()
+    with pytest.raises(ContentUnavailable, match="intentionally destroyed"):
+        keeping.read_content(one.id)
+
+
+def test_the_wrong_keys_do_not_finish_a_destruction(keeping, app, tmp_path):
+    """If the new master key is not there, the old one can be in another place."""
+    [one] = keep(keeping, b"one")
+    keys = tmp_path / "keys"
+    vault = keeping._vault
+    with vault.alone(), keeping._writing():
+        vault.begin_destruction([one.id], "[]", 0)
+    assert len(master_keys(tmp_path)) == 2
+    keys.rename(tmp_path / "away")
+    keys.mkdir()
+
+    with pytest.raises(RuntimeError, match="the master key .* is not there"):
+        keeping.append([FILE])
+    keys.rmdir()
+    (tmp_path / "away").rename(keys)
+    keeping.append([FILE])
+    assert len(master_keys(tmp_path)) == 1
+
+
+def test_two_cells_with_one_directory_of_keys(keeping, server, new_database, tmp_path):
+    """Each changes its own master key only."""
+    [one, gone] = keep(keeping, b"one", b"gone")
+    other = conninfo(server, new_database())
+    create_store(other, app_role=APP)
+    other = conninfo(server, conninfo_to_dict(other)["dbname"], APP)
+    share = tmp_path / "other"
+    with Store(other, content=share, keys=tmp_path / "keys") as second:
+        origin = source(second.cell_id)
+        someone = person(origin)
+        second.append([origin, someone])
+        [two] = keep(second, b"two")
+        second.destroy([two.id], actor_id=someone.id, policy=REQUEST)
+    keeping.destroy([gone.id], actor_id=SOMEONE.id, policy=REQUEST)
+    assert check_content(keeping, tmp_path) == {one.id: b"one"}
+
+
+def test_a_commit_is_on_the_disk_before_the_old_key_is_gone(keeping, owner, opened):
+    """A role or a database can have another setting."""
+    setting = "SHOW synchronous_commit"
+    for value, used in (("off", "on"), ("local", "local"), ("on", "on")):
+        owner.execute(f"ALTER ROLE {APP} SET synchronous_commit = {value}")
+        try:
+            assert opened()._one(setting) == (used,)
+        finally:
+            owner.execute(f"ALTER ROLE {APP} RESET synchronous_commit")
+
+
+# A process that is killed
+
+
+class Kill:
+    """Ends this process before one of the operations on files in a directory."""
+
+    EVENTS = {"open", "os.mkdir", "os.rename", "os.remove", "os.rmdir", "shutil.rmtree"}
+
+    def __init__(self, directory: Path, number: int) -> None:
+        self.left, self.prefix = number, os.fspath(directory)
+        sys.addaudithook(self)
+
+    def __call__(self, name: str, arguments: tuple) -> None:
+        if name in self.EVENTS and str(arguments[0]).startswith(self.prefix):
+            if self.left == 0:
+                os._exit(9)
+            self.left -= 1
+
+
+def killed_at(directory: Path, number: int, work: Callable[[], None]) -> bool:
+    """Do some work in another process, which is killed before an operation on a file.
+    Return False if the work was done before that."""
+    child = os.fork()
+    if child == 0:
+        status = 1
+        try:
+            Kill(directory, number)
+            work()
+            status = 0
+        finally:
+            os._exit(status)
+    _, status = os.waitpid(child, 0)
+    code = os.waitstatus_to_exitcode(status)
+    assert code in (0, 9), "the work failed"
+    return code == 9
+
+
+def directories(path: Path) -> dict[str, Path]:
+    return {"content": path / "content", "keys": path / "keys"}
+
+
+def test_a_process_that_is_killed_while_it_keeps_content(
+    keeping, opened, app, tmp_path
+):
+    """Before each operation on a file, from the opening to the closing of the store.
+
+    Each time, the next store finds the records and the files as if the killed one had
+    written all of its versions or none.
+    """
+    keep(keeping, b"old", name="old.txt")
+    for number in range(1000):
+        names = [f"{number}.{step}" for step in range(3)]
+        size = keeping.size()
+
+        def work(names: list[str] = names) -> None:
+            with Store(app, **directories(tmp_path)) as store:
+                connector = Fixed()
+                # Two versions of a file that the store has, and one of a new one.
+                connector.found = [
+                    found("old.txt", names[0], content=names[0].encode()),
+                    found("old.txt", names[1], content=names[1].encode()),
+                    found(names[2], names[2], content=names[2].encode()),
+                ]
+                store.run(connector, keeps=lambda one: True)
+
+        was_killed = killed_at(tmp_path, number, work)
+        written = keeping.size() - size
+        assert written in ((0, 4) if was_killed else (4,))
+        with opened() as other:
+            # Any write repairs what was left, also one without content.
+            other.append([person(SHARE, ids.uuid7())])
+            keep(other, b"after")
+            readable = check_content(other, tmp_path)
+        values = set(readable.values())
+        assert {name.encode() in values for name in names} == {written == 4}
+        if not was_killed:
+            break
+    assert number > 40
+    keeping.export(tmp_path / "exports")
+    assert contents_of(read(tmp_path / "exports")) == readable
+
+
+def test_a_process_that_is_killed_while_it_destroys_content(
+    keeping, opened, app, tmp_path
+):
+    """Before each operation on a file. The next store finishes what was begun."""
+    states = set()
+    [stays] = keep(keeping, b"stays")
+    for number in range(1000):
+        [one] = keep(keeping, b"%d" % number)
+        keeping.export(tmp_path / "exports", check=False)
+
+        def work(id: str = one.id) -> None:
+            with Store(app, **directories(tmp_path)) as store:
+                store.destroy([id], actor_id=SOMEONE.id, policy=REQUEST)
+
+        was_killed = killed_at(tmp_path, number, work)
+        is_destroyed = keeping._vault.find(one.id).is_destroyed
+        current = keeping._vault._master_key_id()
+        has_others = master_keys(tmp_path) != [current]
+        is_written = isinstance(list(keeping.records())[-1], Tombstone)
+        states.add((is_destroyed, has_others, is_written))
+        with opened() as other:
+            other.append([person(SHARE, ids.uuid7())])
+            last = list(other.records())[-2]
+            assert isinstance(last, Tombstone) == is_destroyed
+            if is_destroyed:
+                assert last.target_id == one.id
+            # A store that stages content removes the files that were left in work/.
+            [after] = keep(other, b"after")
+            # A new master key that no row names stays until the next destruction.
+            assert current in master_keys(tmp_path)
+            assert not is_destroyed or master_keys(tmp_path) == [current]
+            readable = check_content(other, tmp_path)
+            assert readable[stays.id] == b"stays"
+            assert readable[after.id] == b"after"
+            assert (one.id in readable) == (not is_destroyed)
+        if not was_killed:
+            break
+    assert states == {
+        (False, False, False),
+        # The new master key is there, and then the old one.
+        (False, True, False),
+        (True, True, False),
+        # The old one is gone, and then the Tombstone is there.
+        (True, False, False),
+        (True, False, True),
+    }
+    keeping.export(tmp_path / "exports")
+    keeping.export(tmp_path / "new")
+    assert contents_of(read(tmp_path / "exports")) == readable
+    assert contents_of(read(tmp_path / "new")) == readable
+
+
+# The disk
+
+
+def test_the_order_in_which_files_reach_the_disk(app, tmp_path, monkeypatch):
+    """What a step needs is on the disk before the step, as it is then."""
+    flushed: dict[int, int] = {}
+    drive = []
+    content, keys = tmp_path / "content", tmp_path / "keys"
+    fsync, rename = os.fsync, os.rename
+
+    def record_fsync(descriptor: int) -> None:
+        fsync(descriptor)
+        status = os.fstat(descriptor)
+        flushed[status.st_ino] = status.st_mtime_ns
+        drive.append(False)
+
+    def check(*paths: Path) -> None:
+        """Check the paths, what is in them, and that the drive has all of it. What is
+        in work/ counts only if it is named."""
+        for top in paths:
+            for path in (top, *top.rglob("*")):
+                if path.name == ".lock" or "work" in path.relative_to(top).parts:
+                    continue
+                status = path.stat()
+                assert flushed.get(status.st_ino) == status.st_mtime_ns, path
+        assert drive[-1]
+
+    def check_first(owner: type, name: str, *paths: Path, after: bool = False) -> None:
+        method = getattr(owner, name)
+
+        def checked(*arguments):
+            if not after:
+                check(*paths)
+            result = method(*arguments)
+            if after:
+                check(*paths)
+            steps.append(name)
+            return result
+
+        monkeypatch.setattr(owner, name, checked)
+
+    def record_rename(old, new) -> None:
+        root = content / "ocfl"
+        if Path(new) == root:
+            check(Path(old))
+        elif Path(new).is_relative_to(root):
+            # The note about the objects, and what gets its name in one of them.
+            check(content / "changing", Path(old))
+            steps.append("rename")
+        rename(old, new)
+
+    steps: list[str] = []
+    # As on a Mac, also on Linux, which has no cache of the drive to empty.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(fcntl, "F_FULLFSYNC", 51, raising=False)
+    monkeypatch.setattr(fcntl, "fcntl", lambda *arguments: drive.append(True))
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    monkeypatch.setattr(os, "rename", record_rename)
+
+    with Store(app, **directories(tmp_path)) as store:
+        check(content, keys)
+        store.append([SHARE, SOMEONE])
+        # The database has the records after this one.
+        check_first(ContentStore, "add", content, keys, after=True)
+        check_first(KeyDirectory, "destroy_others", content, keys)
+        [one, _] = keep(store, b"one", b"two")
+        assert steps == ["rename", "add"]
+        keep(store, b"three")
+        keep(store, b"of another file", name="b.txt")
+        assert steps == ["rename", "add"] * 3
+        store.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
+        assert steps[6:] == ["destroy_others"]
+        check(keys)
+
+
+# All together
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_a_random_history_with_content(seed, opened, keeping, tmp_path, monkeypatch):
+    rng = random.Random(seed)
+    now = time.time_ns()
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    stores = [keeping, opened()]
+    data: dict[str, bytes] = {}
+    readable: set[str] = set()
+    held: set[str] = set()
+    for number in range(60):
+        now += rng.choice([0, 1, 10**9, -(10**10)])
+        store = rng.choice(stores)
+        kind = rng.randrange(6)
+        if kind <= 1:
+            connector = Fixed()
+            chosen = set(rng.sample(range(3), rng.randrange(4)))
+            connector.found = [
+                found(
+                    f"{rng.randrange(4)}.txt", f"{number}.{step}", content=b"%d" % step
+                )
+                for step in range(3)
+            ]
+            wanted = {
+                one.version
+                for step, one in enumerate(connector.found)
+                if step in chosen
+            }
+            start = store.size()
+            store.run(connector, keeps=lambda one, wanted=wanted: one.version in wanted)
+            for one in store.records(start):
+                if isinstance(one, Version):
+                    data[one.id] = one.native_id.rpartition(".")[2].encode()
+                    if one.native_id in wanted:
+                        readable.add(one.id)
+        elif kind == 2 and data:
+            id = rng.choice(sorted(data))
+            if store._vault.find(id) is None:
+                store.embed(id, data[id], actor_id=SOMEONE.id)
+                readable.add(id)
+        elif kind == 3 and readable:
+            id = rng.choice(sorted(readable))
+            is_held = id in held
+            changes = {"unset": ["hold"]} if is_held else {"set": {"hold": ["LH"]}}
+            store.append([relabeled(id, **changes)])
+            held ^= {id}
+        elif kind == 4 and readable - held:
+            chosen = rng.sample(sorted(readable - held), 1 + (len(readable - held) > 3))
+            store.destroy(chosen, actor_id=SOMEONE.id, policy=REQUEST)
+            readable -= set(chosen)
+        elif kind == 5:
+            store.export(tmp_path / "exports" / str(rng.randrange(2)), check=False)
+    expected = {id: data[id] for id in readable}
+    assert check_content(keeping, tmp_path) == expected
+    for name in ("0", "1"):
+        keeping.export(tmp_path / "exports" / name)
+        assert contents_of(read(tmp_path / "exports" / name)) == expected

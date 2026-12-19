@@ -239,7 +239,7 @@ def test_an_id_that_a_record_of_another_type_has(store):
     refused(store, [document], "is the id of a person")
 
 
-def test_content_that_the_store_does_not_keep(store):
+def test_append_does_not_change_the_content(store):
     share, someone, file, one = scene()
     store.append([share, someone, file, one])
     digest = one.fields["content"].digest
@@ -257,7 +257,7 @@ def test_content_that_the_store_does_not_keep(store):
         embedded,
         tombstone(someone, one),
     ):
-        refused(store, [draft], "does not keep content yet")
+        refused(store, [draft], "only run, embed and destroy change the content")
 
 
 def test_a_record_that_the_models_refuse(store):
@@ -421,6 +421,17 @@ def test_the_permissions_of_the_app(owner):
         ("connector_cursor", "SELECT"),
         ("connector_cursor", "INSERT"),
         ("connector_cursor", "UPDATE"),
+        ("content", "SELECT"),
+        ("content", "INSERT"),
+        ("content_store", "SELECT"),
+        ("content_store", "INSERT"),
+        ("content_store.master_key_id", "UPDATE"),
+        ("content_key", "SELECT"),
+        ("content_key", "INSERT"),
+        ("content_key", "DELETE"),
+        ("destruction", "SELECT"),
+        ("destruction", "INSERT"),
+        ("destruction", "DELETE"),
     }
 
 
@@ -434,6 +445,7 @@ TOO_MUCH = {
     "for everyone": ["GRANT DELETE ON mekoria.record TO PUBLIC"],
     "delete of an export": ["GRANT DELETE ON mekoria.export TO app"],
     "update of an export": ["GRANT UPDATE (size) ON mekoria.export TO app"],
+    "delete of an embedded Version": ["GRANT DELETE ON mekoria.content TO app"],
     "owner of the table of exports": [
         "ALTER TABLE mekoria.export OWNER TO app",
         "REVOKE ALL ON mekoria.export FROM app",
@@ -523,7 +535,7 @@ def test_no_search_reads_the_whole_table(store, owner):
 
 def test_a_store_does_not_open_tables_of_another_version(owner, app):
     owner.execute("UPDATE mekoria.cell SET tables_version = 1")
-    with pytest.raises(ValueError, match="version 1, not 2"):
+    with pytest.raises(ValueError, match="version 1, not 3"):
         Store(app)
 
 
