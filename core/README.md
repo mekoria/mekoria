@@ -101,6 +101,9 @@ content. [Decision 0005](../docs/decisions/0005-content-keys.md) has the reasons
   under the new one, but there is no command yet that puts it back.
 - **Keep the exports with content.** They need no key, so they are a backup of
   everything. Protect them like the files themselves.
+- **After a `destroy`, remove the exports that were written before.** They still have
+  the file, and the store does not change them. Write a new series into another
+  directory first: it has all the records, and only the content that is left.
 - **Do not open a copy of the cell with the same `keys`.** A `destroy` in the copy
   would destroy the master key of the cell.
 
@@ -129,8 +132,9 @@ files. Any OCFL tool that knows its layout can check it for damage without the k
 - **A content is there before its record.** The encrypted file is on the disk before
   the database commits the record. If a program is killed in between, the next one
   that writes removes the file.
-- **A destroyed content cannot be read again,** also not with an older backup of the
-  database, if no copy of the old master key is left. If a program is killed while
+- **Nobody can read a destroyed content from the store again,** also not with an
+  older backup of the database, if no copy of the old master key is left. An export
+  that was written before still has the content. If a program is killed while
   it destroys a content, either nothing was destroyed, or the next program that
   writes finishes the work and writes the Tombstone.
 
