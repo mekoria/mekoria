@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mekoria-core"
+version = "0.0.0"
+description = "The store of one Mekoria cell"
+readme = "README.md"
+requires-python = ">=3.14"
+license = "Apache-2.0"
+classifiers = [
+    # PyPI refuses a package with this classifier: the core runs from an image.
+    "Private :: Do Not Upload",
+    "Programming Language :: Python :: 3",
+]
+dependencies = [
+    "mekoria",
+    "psycopg[binary]>=3.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+    "ty>=1.5.0",
+]
+
+[tool.uv.sources]
+mekoria = { path = "../python", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mekoria_core"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["mekoria", "mekoria_core"]
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.terminal]
+error-on-warning = true

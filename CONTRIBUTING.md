@@ -48,6 +48,11 @@ code and other processes too.
 [docs/releasing.md](docs/releasing.md) says how maintainers publish the package
 to PyPI.
 
+## Core
+
+The store lives in `core/`, and has the same commands. Its tests also need the
+programs of PostgreSQL: see [core/README.md](core/README.md#develop).
+
 ## Spec changes
 
 The spec in `spec/` has its own version and changelog. A change to the format
