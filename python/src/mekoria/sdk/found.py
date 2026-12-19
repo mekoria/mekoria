@@ -9,9 +9,10 @@ import hashlib
 import os
 import secrets
 import stat
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol
 
 from mekoria import ids, models
 from mekoria.models import (
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from mekoria.sdk.connector import Connector
 
 _CHUNK = 1024 * 1024
+_FALLBACK_PATH = "content"
 
 Content = bytes | os.PathLike | Callable[[], BinaryIO]
 """The bytes of a version, the path of a file that has them (a `Path`, not a
@@ -187,7 +189,46 @@ def make_drafts(
         )
 
 
-def read_content(content: Content, copy: BinaryIO | None = None) -> str | OSError:
+def embedded_pointer(
+    document: str, number: int, filename: str | None, digest: str
+) -> Embedded:
+    """Return the pointer to a content that the cell keeps.
+
+    document is the id of the Document, number is that of the OCFL version, and
+    digest is that of the plain bytes. The `path` is the file name, if section 7.3 of
+    the spec allows it, and otherwise `content`.
+    """
+
+    def pointer(path: str) -> Embedded:
+        return Embedded(
+            ocfl_object=f"urn:uuid:{document}",
+            version=f"v{number}",
+            path=path,
+            digest=digest,
+        )
+
+    # Section 7.3 asks for a name that every system accepts, of at most 255 bytes and
+    # in the normalization form C.
+    if (
+        filename is not None
+        and len(filename.encode("utf-8", "surrogatepass")) <= 255
+        and unicodedata.is_normalized("NFC", filename)
+    ):
+        try:
+            return pointer(filename)
+        except ValueError:
+            pass
+    # The Version's filename still has the name.
+    return pointer(_FALLBACK_PATH)
+
+
+class _Copy(Protocol):
+    """What a content is copied to, such as an open binary file."""
+
+    def write(self, data: bytes, /) -> object: ...
+
+
+def read_content(content: Content, copy: _Copy | None = None) -> str | OSError:
     """Return the digest of a content, or the error that reading it raised.
 
     The content is read once. copy gets the bytes of the digest, so that they can

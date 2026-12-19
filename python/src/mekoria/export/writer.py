@@ -54,8 +54,9 @@ from mekoria.values import instant
 
 _CHUNK = 1024 * 1024
 
-Content = Callable[[Version], bytes | os.PathLike]
-"""Gives the bytes of a Version's content, or the path of a file that has them."""
+Content = Callable[[Version], bytes | os.PathLike | BinaryIO]
+"""Gives the bytes of a Version's content, the path of a file that has them, or an open
+binary file, which is read to its end and closed."""
 
 
 @dataclass(frozen=True)
@@ -663,14 +664,15 @@ def _copy(
     with files.open(name) as file:
         if isinstance(given, bytes):
             file.write(given)
-        elif isinstance(given, os.PathLike):
-            with open(given, "rb") as source:
+        elif isinstance(given, os.PathLike) or hasattr(given, "read"):
+            opened = open(given, "rb") if isinstance(given, os.PathLike) else given
+            with opened as source:
                 while chunk := source.read(_CHUNK):
                     file.write(chunk)
         else:
             raise TypeError(
                 f"content gave a {type(given).__name__} for version {version.id}, "
-                "not bytes or a Path"
+                "not bytes, a Path or an open file"
             )
     if f"sha512:{files.digests[name]}" != digest:
         raise ValueError(

@@ -296,9 +296,10 @@ write_export(
 - The `seq` of the records are 0, 1, 2 and so on, in the order in which the cell
   wrote them, with no gap. With `previous`, they start at `previous.next_seq`.
 - A full export needs `cell_id`. With `previous`, the cell is that of the series.
-- `content` gives the bytes of a Version's content, or a `Path` (not a string)
-  of a file that has them. The writer checks the digest. `content=None` writes an
-  export of the records only.
+- `content` gives the bytes of a Version's content, a `Path` (not a string) of a
+  file that has them, or an open binary file, which the writer reads to its end
+  and closes. The writer checks the digest. `content=None` writes an export of the
+  records only.
 - `content` is called for each Version that the records embed. That is a Version
   of the records with an `embedded` pointer, and the target of an `embedded`
   Event of the records, which can be a Version of `previous`. It is not called

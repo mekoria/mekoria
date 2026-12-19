@@ -3,7 +3,6 @@
 import json
 import os
 import time
-import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -29,13 +28,13 @@ from mekoria.sdk.found import (
     Draft,
     FoundVersion,
     Skipped,
+    embedded_pointer,
     make_drafts,
     read_content,
 )
 from mekoria.values import Limits, instant, timestamp
 
 _UNIX_EPOCH = instant("1970-01-01T00:00:00Z")
-_FALLBACK_PATH = "content"
 _CURSORS = ".cursors"
 
 
@@ -290,32 +289,8 @@ class _Writing:
         if isinstance(digest, OSError):
             return digest
         self.contents[version] = kept
-        return self._pointer(document, one.filename, digest)
-
-    def _pointer(self, document: str, name: str | None, digest: str) -> Embedded:
         number = self._next_number(document)
-
-        def pointer(path: str) -> Embedded:
-            return Embedded(
-                ocfl_object=f"urn:uuid:{document}",
-                version=f"v{number}",
-                path=path,
-                digest=digest,
-            )
-
-        # Section 7.3 asks for a name that every system accepts, of at most 255
-        # bytes and in the normalization form C.
-        if (
-            name is not None
-            and len(name.encode("utf-8", "surrogatepass")) <= 255
-            and unicodedata.is_normalized("NFC", name)
-        ):
-            try:
-                return pointer(name)
-            except ValueError:
-                pass
-        # The Version's filename still has the name.
-        return pointer(_FALLBACK_PATH)
+        return embedded_pointer(document, number, one.filename, digest)
 
 
 def cursor_text(cursor: Any) -> str:

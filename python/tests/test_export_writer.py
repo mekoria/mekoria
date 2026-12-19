@@ -1,5 +1,6 @@
 """The export writer, against the bag writer of the tests and the validator."""
 
+import io
 import json
 import os
 import random
@@ -378,6 +379,29 @@ def test_large_content_is_not_kept_in_memory(cell, tmp_path):
     assert memory[0] < 5_000_000
     large = next(v for v in written.records(Version) if v.native_id == "1")
     assert written.read_content(large) == data
+
+
+def test_content_from_an_open_file(cell, tmp_path):
+    data = random.Random(0).randbytes(3_000_000)
+    cell.version(cell.quote, "1", data)
+    opened = io.BytesIO(data)
+
+    written = cell.send(tmp_path / "bag", content=lambda version: opened)
+
+    assert opened.closed
+    assert [written.read_content(v) for v in written.records(Version)] == [data]
+
+
+def test_content_from_a_file_that_fails(cell, tmp_path):
+    class Failing(io.BytesIO):
+        def read(self, *_):
+            raise RuntimeError("it is damaged")
+
+    cell.version(cell.quote, "1", b"one")
+    opened = Failing()
+    content = {"content": lambda version: opened}
+    is_refused(cell, tmp_path / "bag", RuntimeError, "it is damaged", **content)
+    assert opened.closed
 
 
 def test_the_export_id_is_made(cell, tmp_path, monkeypatch):
