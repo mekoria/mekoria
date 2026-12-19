@@ -4,10 +4,13 @@ Sections named here are those of the spec, in `spec/spec.md`.
 """
 
 import json
+import os
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
+from pathlib import Path
 from typing import Any, LiteralString, Self
 from uuid import UUID
 
@@ -15,6 +18,7 @@ import psycopg
 from psycopg import IsolationLevel, sql
 
 from mekoria import ids
+from mekoria.export import Checkpoint, Export, Series, series_in, write_export
 from mekoria.models import (
     Embedded,
     Event,
@@ -34,15 +38,16 @@ from mekoria.sdk import (
     make_drafts,
     read_content,
 )
-from mekoria.tree import leaf_hash
+from mekoria.tree import Piece, leaf_hash, roots, to_text
 from mekoria.values import instant, timestamp
 
-_TABLES_VERSION = 1
+_TABLES_VERSION = 2
 _WRITING = int.from_bytes(b"mekoria")
-"""The key of the advisory lock that a transaction holds while it adds records."""
+"""The key of the advisory lock that a transaction holds while it adds records or
+chooses the cut point of an export."""
 _UNIX_EPOCH = instant("1970-01-01T00:00:00Z")
 _PAGE = 1000
-"""How many records `records` reads at a time."""
+"""How many records are read at a time."""
 _BATCH = 200
 """How many records of a connector `run` collects before it writes them. It writes
 them in one transaction, after the next Version."""
@@ -56,23 +61,23 @@ def _connect(conninfo: str, **options: Any) -> psycopg.Connection:
 
 
 def _refuse_a_writer(connection: psycopg.Connection, role: str) -> None:
-    """Raise ValueError if a role can change or remove a record.
+    """Raise ValueError if a role can change or remove a row of the tables that only
+    grow: those of the records and of the exports.
 
     It can if it has the permission, or if it can give the permission to itself, as
     an owner can, and before PostgreSQL 16 a role that can create roles. A trigger
-    can leave out records. A role that reaches the files or the programs of the
+    can leave out rows. A role that reaches the files or the programs of the
     server can become a superuser, as the manual of PostgreSQL says. And a role can
     do what those can that it is a member of: SET ROLE gives it their rights, also
     if it does not inherit them.
     """
     [(rights,)] = connection.execute(
         """
-        SELECT string_agg(rolname, ', ' ORDER BY rolname) FROM pg_roles
+        SELECT string_agg(DISTINCT rolname, ', ' ORDER BY rolname)
+        FROM pg_roles, (VALUES ('mekoria.record'), ('mekoria.export')) AS grows (name)
         WHERE pg_has_role(%s::name, oid, 'MEMBER') AND (
-            has_table_privilege(
-                oid, 'mekoria.record', 'UPDATE, DELETE, TRUNCATE, TRIGGER'
-            )
-            OR has_any_column_privilege(oid, 'mekoria.record', 'UPDATE')
+            has_table_privilege(oid, name, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
+            OR has_any_column_privilege(oid, name, 'UPDATE')
             OR rolcreaterole
             OR rolname IN (
                 'pg_execute_server_program',
@@ -80,7 +85,7 @@ def _refuse_a_writer(connection: psycopg.Connection, role: str) -> None:
                 'pg_write_server_files'
             )
             OR oid IN (
-                SELECT relowner FROM pg_class WHERE oid = 'mekoria.record'::regclass
+                SELECT relowner FROM pg_class WHERE oid = name::regclass
                 UNION ALL
                 SELECT nspowner FROM pg_namespace WHERE nspname = 'mekoria'
                 UNION ALL
@@ -91,7 +96,7 @@ def _refuse_a_writer(connection: psycopg.Connection, role: str) -> None:
         [role],
     )
     if rights is not None:
-        message = f"the role {role} can change or remove a record"
+        message = f"the role {role} can change or remove a record or an export's row"
         raise ValueError(f"{message}, with the rights of: {rights}")
 
 
@@ -125,7 +130,7 @@ def create_store(conninfo: str, *, app_role: str, cell_id: str | None = None) ->
         for permission in (
             "USAGE ON SCHEMA mekoria",
             "SELECT ON mekoria.cell",
-            "SELECT, INSERT ON mekoria.record",
+            "SELECT, INSERT ON mekoria.record, mekoria.export",
             "SELECT, INSERT, UPDATE ON mekoria.connector_cursor",
         ):
             connection.execute(
@@ -168,8 +173,8 @@ class Store:
         Raises ValueError if the tables are of another version, or if the role could
         change or remove a record. These are refused: a superuser; the owner of the
         tables, of their schema or of the database; a role that can create roles;
-        one with the permission UPDATE, DELETE, TRUNCATE or TRIGGER on the records;
-        `pg_execute_server_program`, `pg_read_server_files` and
+        one with the permission UPDATE, DELETE, TRUNCATE or TRIGGER on the records or
+        on the list of exports; `pg_execute_server_program`, `pg_read_server_files` and
         `pg_write_server_files`; and a member of one of these.
         """
         self._connection = _connect(conninfo, autocommit=True)
@@ -229,26 +234,40 @@ class Store:
         if start < 0:
             raise ValueError(f"start is {start}, and the first position is 0")
         stop = self.size() if stop is None else stop
+        for [body] in self._rows("SELECT body FROM mekoria.record", start, stop):
+            yield read_record(body.encode("utf-8"))
+
+    def _rows(
+        self, query: LiteralString, start: int, stop: int
+    ) -> Iterator[tuple[Any, ...]]:
+        """Yield what a query gives for the records from start up to stop."""
         while start < stop:
             rows = self._connection.execute(
-                """
-                SELECT body FROM mekoria.record
-                WHERE seq >= %s AND seq < %s ORDER BY seq LIMIT %s
-                """,
+                query + " WHERE seq >= %s AND seq < %s ORDER BY seq LIMIT %s",
                 [start, stop, _PAGE],
             ).fetchall()
             if not rows:
                 return
-            for [body] in rows:
-                yield read_record(body.encode("utf-8"))
+            yield from rows
             start += len(rows)
+
+    @contextmanager
+    def _writing(self) -> Generator[None]:
+        """Work in a transaction, and let no other store write until it ends.
+
+        It waits here, so what it reads then has all that the others have written.
+        """
+        with self._connection.transaction():
+            self._connection.execute("SELECT pg_advisory_xact_lock(%s)", [_WRITING])
+            yield
 
     def append(self, drafts: Iterable[Draft]) -> list[Record]:
         """Write records, and return those that were added.
 
         Either all of them are written or none. They get the next positions of the
-        record tree, in the order given, and the same `recorded_at`: the time now,
-        or that of the last record if the clock went back.
+        record tree, in the order given, and the same `recorded_at`: the time now. If
+        the clock went back, it is that of the last record, or one nanosecond after
+        the last export.
 
         A draft with the id of a record that the cell has is left out, whatever
         else it says. So the same drafts can be given again, for example if the
@@ -261,11 +280,9 @@ class Store:
         """
         drafts = list(drafts)
         wanted = [UUID(draft.id) for draft in drafts]
-        with self._connection.transaction():
-            # Until the transaction ends, no other one can add a record. It waits
-            # here, so it reads the last position after this one has written.
-            self._connection.execute("SELECT pg_advisory_xact_lock(%s)", [_WRITING])
-            seq, recorded_at = self._next()
+        with self._writing():
+            seq, now = self._next()
+            recorded_at = timestamp(now)
             held = self._types(wanted)
             records = []
             for draft in drafts:
@@ -285,17 +302,25 @@ class Store:
             self._insert(records)
         return records
 
-    def _next(self) -> tuple[int, str]:
-        """Return the position and the `recorded_at` of the next record."""
+    def _next(self) -> tuple[int, int]:
+        """Return the position of the next record, and the time of what is written
+        now, in nanoseconds since 1970.
+
+        That is the time of the clock. If the clock went back, it is not earlier than
+        the last record, and later than the last export (section 3.5).
+        """
         now = time.time_ns()
         row = self._connection.execute(
-            "SELECT seq, body FROM mekoria.record ORDER BY seq DESC LIMIT 1"
+            """
+            SELECT seq, body, (SELECT max(created_ns) FROM mekoria.export)
+            FROM mekoria.record ORDER BY seq DESC LIMIT 1
+            """
         ).fetchone()
         if row is None:
-            return 0, timestamp(now)
-        seq, body = row
-        last = instant(json.loads(body)["recorded_at"]) - _UNIX_EPOCH
-        return seq + 1, timestamp(max(now, last))
+            return 0, now
+        seq, body, cut = row
+        now = max(now, instant(json.loads(body)["recorded_at"]) - _UNIX_EPOCH)
+        return seq + 1, now if cut is None else max(now, cut + 1)
 
     def _types(self, wanted: Iterable[UUID]) -> dict[str, str]:
         """Return the type of each record that the cell has, by its id."""
@@ -406,6 +431,118 @@ class Store:
             [source_id],
         ).fetchone()
         return None if row is None else json.loads(row[0])
+
+    def export(
+        self, directory: str | os.PathLike, *, check: bool = True
+    ) -> Export | None:
+        """Write what is new as the next export of the series in a directory, and
+        return it, or None if nothing is new.
+
+        directory holds the exports of one series, each in a directory of its own. It
+        is made if it does not exist. The first export is a full one, and each later
+        one is incremental and has the records that the cell wrote since the one
+        before. So keep all of them there, or start a new series in another directory
+        at any time. The exports have no content, because the store does not keep the
+        content yet.
+
+        Other stores can write meanwhile. The export has the records that the cell has
+        when this chooses its `created_at`, and every later record gets a later
+        `recorded_at`.
+
+        check is that of `mekoria.export.write_export`: the new export is validated
+        with all the earlier ones before it gets its name. This reads all of them, and
+        takes about 3 kB of memory for each record, if the records are short. Without
+        it, the memory is about 400 bytes for each new record, and 220 for each one of
+        the export before. Both also hold up to 1,000 whole records at a time.
+
+        One export at a time is written into a directory: see
+        `mekoria.export.series_in`. If this raises an error, the directory has no new
+        export.
+
+        Raises BlockingIOError if another one is written there; ValueError if the last
+        export in the directory is not one that this store wrote, or if the hashes in
+        the store no longer give its root; RuntimeError if a new record does not have
+        the hash that was saved with it, or if the database did not add the row of the
+        export; and what `series_in` and `write_export` raise.
+
+        So this finds damage to the records, but not a change by someone who can also
+        change the saved hashes. It does not look at the records of earlier exports.
+        """
+        directory = Path(directory).absolute()
+        with series_in(directory) as series:
+            if series is not None:
+                self._refuse_another_series(series)
+            start = 0 if series is None else series.next_seq
+            export_id = ids.uuid7()
+            with self._writing():
+                stop, now = self._next()
+                if start == stop:
+                    return None
+                # Before the files are written: from now on, every record is later. If
+                # writing the files fails, this row names an export that is nowhere,
+                # which does no harm.
+                added = self._connection.execute(
+                    """
+                    INSERT INTO mekoria.export (id, created_ns, size)
+                    VALUES (%s, %s, %s)
+                    """,
+                    [export_id, now, stop],
+                )
+                if added.rowcount != 1:
+                    raise RuntimeError("the database did not add the export's row")
+            return write_export(
+                directory / export_id,
+                self._intact(start, stop),
+                export_id=export_id,
+                cell_id=self.cell_id,
+                created_at=timestamp(now),
+                content=None,
+                previous=series,
+                check=check,
+            )
+
+    def _refuse_another_series(self, series: Series) -> None:
+        """Raise ValueError if this store did not write the last export of a series.
+
+        The root of an export depends on the hash of every record before it, so this
+        compares the saved hashes of all of them. It does not read the records.
+        """
+        last = series.exports[-1]
+        if series.cell_id != self.cell_id:
+            message = f"it is an export of cell {series.cell_id}, not {self.cell_id}"
+            raise ValueError(f"{last.path}: {message}")
+        row = self._connection.execute(
+            "SELECT created_ns, size FROM mekoria.export WHERE id = %s",
+            [last.manifest.export_id],
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"{last.path}: this store did not write this export")
+        created_ns, size = row
+        leaves = self._rows("SELECT seq, leaf_hash FROM mekoria.record", 0, size)
+        root = roots((Piece(seq, 1, hash) for seq, hash in leaves), {size}).get(size)
+        # There is no root if the store now has fewer records than the export.
+        if root is None or last.manifest.checkpoint() != Checkpoint(
+            cell_id=self.cell_id,
+            created_at=timestamp(created_ns),
+            size=size,
+            root=to_text(root),
+        ):
+            message = "it is not as this store wrote it, or the store has changed"
+            raise ValueError(f"{last.path}: {message}")
+
+    def _intact(self, start: int, stop: int) -> Iterator[Record]:
+        """Yield records, and raise RuntimeError if one does not have the hash that
+        was saved with it."""
+        query = "SELECT seq, body, leaf_hash FROM mekoria.record"
+        for seq, body, saved in self._rows(query, start, stop):
+            message = f"the record at position {seq} is not the one that was written"
+            try:
+                record = read_record(body.encode("utf-8"))
+            except ValueError as error:
+                raise RuntimeError(f"{message}: {error}") from error
+            if leaf_hash(record.to_dict()) != saved:
+                raise RuntimeError(f"{message}: its hash is not the one saved with it")
+            yield record
 
 
 def _fingerprint(

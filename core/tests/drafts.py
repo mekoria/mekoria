@@ -3,6 +3,8 @@
 from pathlib import Path
 from typing import Any
 
+from conftest import CELL
+
 from mekoria import ids
 from mekoria.export import write_export
 from mekoria.models import (
@@ -83,6 +85,13 @@ def tombstone(actor: Draft, target: Draft) -> Draft:
     fields = {"target_id": target.id, "method": "key_deleted", "actor_id": actor.id}
     fields["policy"] = {"kind": "deletion_request"}
     return Draft(Tombstone, ids.uuid7(), fields)
+
+
+def scene(*, people: int = 1) -> list[Draft]:
+    """A Source, its people, a Document and a Version, of the cell of the tests."""
+    share = source(CELL)
+    found = [person(share, f"{number}@example.com") for number in range(people)]
+    return [share, *found, document(share), version(document(share))]
 
 
 def check_store(store: Store, directory: Path) -> list[Record]:

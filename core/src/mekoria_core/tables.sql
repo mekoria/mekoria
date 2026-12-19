@@ -26,6 +26,18 @@ CREATE TABLE mekoria.record (
         REFERENCES mekoria.record (seq)
 );
 
+-- Every export that the store began to write. The app can add a row, and cannot
+-- change or remove one.
+CREATE TABLE mekoria.export (
+    id uuid PRIMARY KEY,
+    -- Its created_at, in nanoseconds since 1970. A timestamptz has microseconds
+    -- only. Every record that the cell writes later has a later recorded_at.
+    created_ns bigint NOT NULL UNIQUE,
+    -- The number of records that the cell had then. The hashes of these records
+    -- give the root of the export.
+    size bigint NOT NULL CHECK (size >= 0)
+);
+
 -- What each connector said last, to continue from there. This is no record, and
 -- the app replaces it.
 CREATE TABLE mekoria.connector_cursor (

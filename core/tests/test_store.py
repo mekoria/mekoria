@@ -15,6 +15,7 @@ from drafts import (
     event,
     person,
     relabel,
+    scene,
     source,
     tombstone,
     version,
@@ -28,14 +29,6 @@ from mekoria.sdk import Draft
 from mekoria.tree import to_text
 from mekoria.values import instant
 from mekoria_core import Store, create_store
-
-
-def scene(*, people: int = 1) -> list[Draft]:
-    """A Source, its people, a Document and a Version."""
-    share = source(CELL)
-    found = [person(share, f"{number}@example.com") for number in range(people)]
-    return [share, *found, document(share), version(document(share))]
-
 
 # What the store writes
 
@@ -423,6 +416,8 @@ def test_the_permissions_of_the_app(owner):
         ("cell", "SELECT"),
         ("record", "SELECT"),
         ("record", "INSERT"),
+        ("export", "SELECT"),
+        ("export", "INSERT"),
         ("connector_cursor", "SELECT"),
         ("connector_cursor", "INSERT"),
         ("connector_cursor", "UPDATE"),
@@ -437,6 +432,12 @@ TOO_MUCH = {
     "truncate": ["GRANT TRUNCATE ON mekoria.record TO app"],
     "trigger": ["GRANT TRIGGER ON mekoria.record TO app"],
     "for everyone": ["GRANT DELETE ON mekoria.record TO PUBLIC"],
+    "delete of an export": ["GRANT DELETE ON mekoria.export TO app"],
+    "update of an export": ["GRANT UPDATE (size) ON mekoria.export TO app"],
+    "owner of the table of exports": [
+        "ALTER TABLE mekoria.export OWNER TO app",
+        "REVOKE ALL ON mekoria.export FROM app",
+    ],
     "owner of the table": [
         "ALTER TABLE mekoria.record OWNER TO app",
         "REVOKE ALL ON mekoria.record FROM app",
@@ -521,8 +522,8 @@ def test_no_search_reads_the_whole_table(store, owner):
 
 
 def test_a_store_does_not_open_tables_of_another_version(owner, app):
-    owner.execute("UPDATE mekoria.cell SET tables_version = 2")
-    with pytest.raises(ValueError, match="version 2, not 1"):
+    owner.execute("UPDATE mekoria.cell SET tables_version = 1")
+    with pytest.raises(ValueError, match="version 1, not 2"):
         Store(app)
 
 
