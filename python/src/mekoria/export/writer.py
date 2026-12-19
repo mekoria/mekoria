@@ -14,6 +14,7 @@ from collections.abc import (
 )
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from io import BytesIO
 from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -661,19 +662,19 @@ def _copy(
 ) -> None:
     """Write the content of a Version, and check that it has the digest."""
     given = content(version)
-    with files.open(name) as file:
-        if isinstance(given, bytes):
-            file.write(given)
-        elif isinstance(given, os.PathLike) or hasattr(given, "read"):
-            opened = open(given, "rb") if isinstance(given, os.PathLike) else given
-            with opened as source:
-                while chunk := source.read(_CHUNK):
-                    file.write(chunk)
-        else:
-            raise TypeError(
-                f"content gave a {type(given).__name__} for version {version.id}, "
-                "not bytes, a Path or an open file"
-            )
+    if isinstance(given, bytes):
+        given = BytesIO(given)
+    elif isinstance(given, os.PathLike):
+        given = open(given, "rb")
+    elif not hasattr(given, "read"):
+        raise TypeError(
+            f"content gave a {type(given).__name__} for version {version.id}, "
+            "not bytes, a Path or an open file"
+        )
+    # First what was given, so that it is closed also if the other cannot be opened.
+    with given as source, files.open(name) as file:
+        while chunk := source.read(_CHUNK):
+            file.write(chunk)
     if f"sha512:{files.digests[name]}" != digest:
         raise ValueError(
             f"version {version.id}: the content given does not have its digest"

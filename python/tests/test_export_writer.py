@@ -27,6 +27,7 @@ from mekoria.export import (
     Series,
     write_export,
 )
+from mekoria.export.writer import _Files
 from mekoria.models import (
     Document,
     Event,
@@ -401,6 +402,23 @@ def test_content_from_a_file_that_fails(cell, tmp_path):
     opened = Failing()
     content = {"content": lambda version: opened}
     is_refused(cell, tmp_path / "bag", RuntimeError, "it is damaged", **content)
+    assert opened.closed
+
+
+def test_content_that_cannot_be_written(cell, tmp_path, monkeypatch):
+    """The open file that was given is closed, although nothing read it."""
+    make = _Files.open
+
+    def full(files: _Files, name: str):
+        if "/content/" in name:
+            raise OSError("No space left on device")
+        return make(files, name)
+
+    monkeypatch.setattr(_Files, "open", full)
+    cell.version(cell.quote, "1", b"one")
+    opened = io.BytesIO(b"one")
+    content = {"content": lambda version: opened}
+    is_refused(cell, tmp_path / "bag", OSError, "No space left", **content)
     assert opened.closed
 
 
