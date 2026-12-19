@@ -2,7 +2,10 @@
 
 import hashlib
 import io
+import os
 import random
+import stat
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -98,6 +101,20 @@ def test_every_change_is_noticed(tmp_path):
         unsealed(tmp_path / "a", stored, new_key())
 
 
+def test_nothing_is_read_after_a_damaged_chunk(tmp_path):
+    data = content(3 * CHUNK)
+    stored = bytearray(seal(data)[0])
+    stored[16 + CHUNK + 16 + 100] ^= 1
+    (tmp_path / "a").write_bytes(stored)
+
+    with open_sealed(tmp_path / "a", KEY) as file:
+        assert file.read(CHUNK) == data[:CHUNK]
+        with pytest.raises(Damaged):
+            file.read(CHUNK)
+        with pytest.raises(ValueError, match="closed file"):
+            file.read(CHUNK)
+
+
 def test_an_empty_content_that_is_cut(tmp_path):
     stored, _ = seal(b"")
     assert len(stored) == 32
@@ -116,6 +133,9 @@ def test_a_wrapped_key_belongs_to_its_version():
     for other, version in ((master, two), (MasterKey(new_key()), one)):
         with pytest.raises(Damaged, match=f"the key of Version {version} is damaged"):
             other.unwrap(version, wrapped)
+    for size in (0, 1, 12, 20, 59):
+        with pytest.raises(Damaged):
+            master.unwrap(one, wrapped[:size])
 
 
 def test_the_files_of_the_master_keys(tmp_path):
@@ -136,18 +156,40 @@ def test_the_files_of_the_master_keys(tmp_path):
     assert [path.name for path in keys.directory.iterdir()] == [f"{two}.key"]
     with pytest.raises(RuntimeError, match="is not there"):
         keys.open(one)
-    files[f"{two}.key"].write_bytes(b"short")
-    with pytest.raises(RuntimeError, match="does not have 32 bytes"):
-        keys.open(two)
+    # What was overwritten, and not removed, is no key either.
+    for other in (b"short", new_key(), bytes(32)):
+        files[f"{two}.key"].write_bytes(other)
+        with pytest.raises(RuntimeError, match="not have the master key with this id"):
+            keys.open(two)
 
 
-def test_a_destroyed_master_key_is_overwritten(tmp_path):
+def test_a_destroyed_master_key_is_overwritten(tmp_path, monkeypatch):
     """Another name of the file shows what was written before it was removed."""
     keys = KeyDirectory(tmp_path / "keys")
-    id = keys.create()
-    (tmp_path / "other").hardlink_to(keys.directory / f"{id}.key")
+    steps = []
+    fsync, unlink = os.fsync, Path.unlink
 
-    keys.destroy_others(ids.uuid7())
+    def record_fsync(descriptor: int) -> None:
+        fsync(descriptor)
+        status = os.fstat(descriptor)
+        if stat.S_ISREG(status.st_mode):
+            steps.append(("fsync", status.st_ino, os.pread(descriptor, 100, 0)))
 
-    assert (tmp_path / "other").read_bytes() == bytes(32)
-    assert list(keys.directory.iterdir()) == []
+    def record_unlink(path: Path, **options) -> None:
+        steps.append(("unlink", path.stat().st_ino, path.read_bytes()))
+        unlink(path, **options)
+
+    for destroy in (keys.destroy, lambda id: keys.destroy_others(ids.uuid7())):
+        id = keys.create()
+        other = tmp_path / id
+        other.hardlink_to(keys.directory / f"{id}.key")
+        steps.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", record_fsync)
+            patch.setattr(Path, "unlink", record_unlink)
+            destroy(id)
+
+        inode = other.stat().st_ino
+        assert steps == [("fsync", inode, bytes(32)), ("unlink", inode, bytes(32))]
+        assert other.read_bytes() == bytes(32)
+        assert list(keys.directory.iterdir()) == []

@@ -206,8 +206,8 @@ class Store:
 
         Without the master key, nobody can read the contents, so keep a copy of it. But
         `destroy` destroys the contents only if it has every copy of the old master key.
-        So let no backup have the directory keys, and replace your copy after each
-        destruction.
+        So let no backup and no snapshot of a disk have the directory keys, and replace
+        your copy after each destruction.
 
         Raises ValueError if the tables are of another version, or if the role could
         change or remove a record. These are refused: a superuser; the owner of the
@@ -216,9 +216,9 @@ class Store:
         the list of exports or on that of the embedded Versions;
         `pg_execute_server_program`, `pg_read_server_files` and
         `pg_write_server_files`; and a member of one of these. Also raises ValueError
-        if one of the two directories is in the other, or if content is not the
-        directory that the cell uses, and RuntimeError if keys does not have the master
-        key.
+        if one of the two directories is in the other, if content is not the directory
+        that the cell uses, or if it has content and the database is from an older
+        backup that has none; and RuntimeError if keys does not have the master key.
         """
         if (content is None) != (keys is None):
             raise ValueError("give both content and keys, or none of them")
@@ -339,7 +339,7 @@ class Store:
                 message = "the cell keeps content: open the store with its directories"
                 raise ValueError(f"{message}, content and keys, to write")
             return
-        self._vault.repair()
+        self._vault.repair(self.size())
         begun = self._vault.finish_destruction()
         if begun is not None:
             text, not_before = begun
@@ -375,7 +375,8 @@ class Store:
         Raises ValueError if a record breaks a rule of the spec, or if it embeds or
         destroys content, which `run`, `embed` and `destroy` do; LimitReached if a
         reader with the default limits could not read it; and RuntimeError if the
-        database left one out, as a trigger can make it do.
+        database left one out, as a trigger can make it do, or if a store was killed
+        while it kept content and the database is from an older backup than that.
         """
         return self._append(drafts, {})
 
@@ -429,7 +430,7 @@ class Store:
                     placed.append((record.seq, one))
             self._insert(records)
             if placed:
-                self._kept_content().add(placed)
+                self._kept_content().add(placed, records[0].seq)
         return records
 
     def _numbering(
@@ -742,6 +743,10 @@ class Store:
             )
             drafts.append(Draft(Tombstone, id, {**fields, "target_id": target}))
         with vault.alone():
+            # If a destruction was begun before, this writes its Tombstones. An error
+            # below must not undo that, such as that this content is destroyed already.
+            with self._writing():
+                pass
             with self._writing():
                 seq, now = self._next()
                 for target in targets:

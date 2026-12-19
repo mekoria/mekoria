@@ -251,7 +251,7 @@ one.
 
 | DP | What must be so | What happens if not |
 |---|---|---|
-| S11 | No backup has an older master key. A person leaves the directory out of backups, and replaces their own copy after each destruction. | Someone with the older key and an older copy of the database can read what was destroyed. |
+| S11 | No backup and no snapshot of the disk has an older master key. A person leaves the directory out of both, and replaces their own copy after each destruction. | Someone with the older key and an older copy of the database can read what was destroyed. |
 | DP4 | A person removes the exports that were written before the destruction. | The file is still there, not encrypted. |
 | S8 | Someone keeps a copy of the master key. | The stored content is lost with the disk. The exports with content are the only other copy. |
 | E7 | The reader got a checkpoint from the cell before the question came up. | The export can be valid and still not be the cell's real history. The validator does not say that no checkpoint was given. |
@@ -269,9 +269,11 @@ These come from the matrices and from a review of the design. None is decided.
    and writes other records at positions that an older export has already. The
    validator then says `invalid` for the two together, as it does for a forged one.
    No code makes a store from an export, and decision 0001 promises import tools.
-2. **FR11 has no DP.** An Edge that a rule wrote by mistake stays, and no record can
-   say that it was wrong. A Decision cannot name an Edge or another Decision. This
-   matters before DP7 writes the first Edge.
+2. **FR11 has no DP.** An Edge that a rule wrote by mistake stays. A `relabeled` Event
+   can give it a label of the cell's own, such as `x-withdrawn`, but the spec does not
+   say what that means, so another reader still takes the Edge for right. A Decision
+   cannot name an Edge or another Decision. This matters before DP7 writes the first
+   Edge.
 3. **DP8 needs an access list that is up to date.** A Version has the list at the time
    when its record was written. If an access is removed in the source and the source
    makes no new version, the cell does not learn it.

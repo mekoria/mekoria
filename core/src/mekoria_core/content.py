@@ -5,9 +5,11 @@ The directory of the content has:
     cell.json      the id of the cell, and that of this directory
     ocfl/          an OCFL storage root, with one object for each Document
     wrapped-keys/  a copy of the encrypted keys, which the last destruction made
-    changing       the Documents whose objects a writer is changing
+    changing       the Documents whose objects a writer is changing, and the number of
+                   records that the cell had before
     work/          files that are not finished
     .lock          what one writer at a time locks
+    .in-use        what those who read contents share, and a destruction has alone
 
 The storage root has the layout and the names of section 7 of the spec. Its files are
 encrypted, and its digests are those of the encrypted bytes, so any OCFL tool can check
@@ -26,7 +28,7 @@ import os
 import shutil
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -53,7 +55,7 @@ class Staged:
     """A content that was read and encrypted, and is in no object yet."""
 
     file: Path
-    key: bytes
+    key: bytes = field(repr=False)
     digest: str
     """That of the plain bytes, with `sha512:` before it."""
     stored_digest: str
@@ -107,6 +109,19 @@ class ContentStore:
             finally:
                 fcntl.flock(file.fileno(), fcntl.LOCK_UN)
 
+    @contextmanager
+    def in_use(self, *, alone: bool = False) -> Generator[None]:
+        """Wait until no other process is here alone, or with alone, until none is here.
+
+        The system releases this too if the process is killed.
+        """
+        with open(self.directory / ".in-use", "ab") as file:
+            fcntl.flock(file.fileno(), fcntl.LOCK_EX if alone else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+
     def create(self, cell_id: str) -> str:
         """Make the directory for a cell, or finish one that was begun for it, and
         return its id.
@@ -145,6 +160,11 @@ class ContentStore:
         if self._directory_id(cell_id) != directory_id:
             message = f"{self.directory} is not the directory that cell {cell_id} uses"
             raise ValueError(f"{message}: that one has the id {directory_id}")
+
+    def has_objects(self) -> bool:
+        return any(
+            path.is_dir() and path.name != "extensions" for path in self._root.iterdir()
+        )
 
     def _directory_id(self, cell_id: str) -> str:
         try:
@@ -212,11 +232,12 @@ class ContentStore:
 
     # Changing the objects, which needs the lock
 
-    def add(self, placed: Iterable[Placed]) -> None:
+    def add(self, placed: Iterable[Placed], size: int) -> None:
         """Put contents into the objects of their Documents, and all of it on the disk.
 
-        The numbers of each Document follow on the versions that its object has.
-        Call `settle` after the database has the records.
+        The numbers of each Document follow on the versions that its object has. size
+        is the number of records that the cell has before. Call `settle` after the
+        database has the records of these contents.
 
         Raises RuntimeError if an object does not have the versions before.
         """
@@ -232,7 +253,8 @@ class ContentStore:
                     f"{message} records name {versions[0].number - 1}: one of the two "
                     "comes from an older backup, or was changed"
                 )
-        self._write(self._changing, [_json(list(objects))])
+        note = {"documents": list(objects), "size": size}
+        self._write(self._changing, [_json(note)])
 
         # Everything is complete and on the disk before it gets its name.
         build = self._workspace() / "build"
@@ -271,12 +293,14 @@ class ContentStore:
         if self._own is not None:
             shutil.rmtree(self._own / "build", ignore_errors=True)
 
-    def unfinished(self) -> list[str]:
-        """Return the ids of the Documents whose objects a killed writer changed."""
+    def unfinished(self) -> tuple[list[str], int] | None:
+        """Return the ids of the Documents whose objects a killed writer changed, and
+        the number of records that the cell had before, or None if none was killed."""
         try:
-            return json.loads(self._changing.read_bytes())
+            note = json.loads(self._changing.read_bytes())
         except FileNotFoundError:
-            return []
+            return None
+        return note["documents"], note["size"]
 
     def cut(self, document: str, number: int) -> None:
         """Remove the versions of an object after the one with a number.

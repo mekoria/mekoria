@@ -14,7 +14,7 @@ it is killed after the first transaction, the next writer does the rest.
 """
 
 from collections.abc import Generator, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, LiteralString
@@ -73,27 +73,22 @@ class Vault:
 
         Raises ValueError or RuntimeError if they are not.
         """
-        with self.in_use():
-            row = self._connection.execute(
-                "SELECT directory_id, master_key_id FROM mekoria.content_store"
-            ).fetchone()
-            if row is None:
-                return False
-            self.files.check(self._cell_id, str(row[0]))
-            self._keys.open(str(row[1]))
-            return True
+        # The lock of the files is in the directory, which may not be there yet.
+        with self._sharing():
+            return self._has_begun()
 
     def begin(self, directory_id: str) -> None:
         """Make the first master key, for a directory that `files.create` made. The
         caller is writing.
 
-        Raises ValueError if another store began with another directory meanwhile.
+        Raises ValueError if the directory has content of which the database does not
+        know; and what `is_begun` raises, if another store began meanwhile.
         """
-        row = self._connection.execute(
-            "SELECT directory_id FROM mekoria.content_store"
-        ).fetchone()
-        if row is not None:
-            return self.files.check(self._cell_id, str(row[0]))
+        if self._has_begun():
+            return
+        if self.files.has_objects():
+            message = "has content, and the database has none: it is from an older"
+            raise ValueError(f"{self.files.directory} {message} backup")
         self._connection.execute(
             """
             INSERT INTO mekoria.content_store (directory_id, master_key_id)
@@ -102,10 +97,25 @@ class Vault:
             [directory_id, self._keys.create()],
         )
 
+    def _has_begun(self) -> bool:
+        row = self._connection.execute(
+            "SELECT directory_id, master_key_id FROM mekoria.content_store"
+        ).fetchone()
+        if row is None:
+            return False
+        self.files.check(self._cell_id, str(row[0]))
+        self._keys.open(str(row[1]))
+        return True
+
     @contextmanager
     def in_use(self) -> Generator[None]:
-        """Let no store destroy a content meanwhile. It waits for one that does."""
-        with self._holding("pg_advisory_lock_shared", "pg_advisory_unlock_shared"):
+        """Let no store destroy a content meanwhile. It waits for one that does.
+
+        The lock in the database gives each store its turn. It is gone if the
+        connection is lost, and an export can still be finished then. So there is one
+        in the directory too.
+        """
+        with self._sharing(), self.files.in_use():
             yield
 
     @contextmanager
@@ -114,8 +124,14 @@ class Vault:
 
         Take this before the lock for writers, as a store does that makes an export.
         """
-        with self._holding("pg_advisory_lock", "pg_advisory_unlock"):
+        with (
+            self._holding("pg_advisory_lock", "pg_advisory_unlock"),
+            self.files.in_use(alone=True),
+        ):
             yield
+
+    def _sharing(self) -> AbstractContextManager[None]:
+        return self._holding("pg_advisory_lock_shared", "pg_advisory_unlock_shared")
 
     @contextmanager
     def _holding(self, lock: LiteralString, unlock: LiteralString) -> Generator[None]:
@@ -123,9 +139,13 @@ class Vault:
         try:
             yield
         finally:
-            # A connection that is lost has no lock.
-            if not self._connection.closed:
+            try:
                 self._connection.execute(f"SELECT {unlock}(%s)", [_IN_USE])
+            except psycopg.OperationalError:
+                # A connection that is lost has no lock. What was done is done, such as
+                # an export, and the next use of the connection raises this.
+                if not self._connection.closed:
+                    raise
 
     # Keeping a content
 
@@ -140,9 +160,10 @@ class Vault:
         )
         return {str(document): number for document, number in rows}
 
-    def add(self, placed: list[tuple[int, Placed]]) -> None:
+    def add(self, placed: list[tuple[int, Placed]], size: int) -> None:
         """Keep contents whose pointer records are written in this transaction, each
-        with the `seq` of its pointer record."""
+        with the `seq` of its pointer record. size is the number of records that the
+        cell had before."""
         if not placed:
             return
         master_key_id = self._master_key_id()
@@ -174,19 +195,31 @@ class Vault:
                 ],
             )
         # Last: if the database refuses a row, no file was moved.
-        self.files.add(one for _, one in placed)
+        self.files.add((one for _, one in placed), size)
 
-    def repair(self) -> None:
+    def repair(self, size: int) -> None:
         """Remove the files of a killed writer whose records were not written.
 
         The caller is writing, and calls `files.settle` after its transaction. If it is
-        killed before that, the next writer does this again.
+        killed before that, the next writer does this again. size is the number of
+        records that the cell has.
+
+        Raises RuntimeError if the cell had more records when the killed one began. The
+        database is from an older backup then, and cannot tell which files are right.
         """
-        documents = self.files.unfinished()
-        if documents:
-            numbers = self.numbers(documents)
-            for document in documents:
-                self.files.cut(document, numbers.get(document, 0))
+        unfinished = self.files.unfinished()
+        if unfinished is None:
+            return
+        documents, before = unfinished
+        if size < before:
+            message = f"the database has {size} records, and had {before} when a writer"
+            raise RuntimeError(
+                f"{message} was killed that changed {self.files.directory}: restore "
+                "the two from the same backup"
+            )
+        numbers = self.numbers(documents)
+        for document in documents:
+            self.files.cut(document, numbers.get(document, 0))
 
     # Reading a content
 
@@ -240,8 +273,23 @@ class Vault:
             "DELETE FROM mekoria.content_key WHERE version_id = ANY(%s)",
             [[UUID(id) for id in version_ids]],
         )
-        # If this fails, no row names the new key, and the next destruction removes it.
         new = self._keys.create()
+        try:
+            self._change_master_key(old, new)
+            self._connection.execute(
+                """
+                INSERT INTO mekoria.destruction (not_before_ns, tombstones)
+                VALUES (%s, %s)
+                """,
+                [not_before, tombstones],
+            )
+        except BaseException:
+            # The transaction is not committed, so no row names the new key. If the
+            # process is killed here, the next destruction removes it.
+            self._keys.destroy(new)
+            raise
+
+    def _change_master_key(self, old: str, new: str) -> None:
         before, after = self._keys.open(old), self._keys.open(new)
         for page in self._wrapped_keys():
             with self._connection.cursor() as cursor:
@@ -260,13 +308,6 @@ class Vault:
                         copy.write_row((id, new, after.wrap(id, key)))
         self._connection.execute(
             "UPDATE mekoria.content_store SET master_key_id = %s", [new]
-        )
-        self._connection.execute(
-            """
-            INSERT INTO mekoria.destruction (not_before_ns, tombstones)
-            VALUES (%s, %s)
-            """,
-            [not_before, tombstones],
         )
 
     def finish_destruction(self) -> tuple[str, int] | None:

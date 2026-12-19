@@ -106,14 +106,18 @@ class _Opened(io.RawIOBase):
     def _unseal(self) -> bytes:
         chunk, self._next = self._next, self._read()
         # The tag of the last chunk covers that it is the last one.
-        self._is_done = not self._next
-        nonce = _nonce(self._number, is_last=self._is_done)
-        self._number += 1
+        is_last = not self._next
+        nonce = _nonce(self._number, is_last=is_last)
         try:
-            return self._cipher.decrypt(nonce, chunk, None)
+            plain = self._cipher.decrypt(nonce, chunk, None)
         except InvalidTag:
+            # Nobody can read on and take what comes next for the rest.
+            self._file.close()
             message = f"{self._file.name} is damaged, or the key is another"
             raise Damaged(message) from None
+        self._number += 1
+        self._is_done = is_last
+        return plain
 
 
 def open_sealed(path: str | os.PathLike, key: bytes) -> BinaryIO:

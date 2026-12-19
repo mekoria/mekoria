@@ -88,14 +88,27 @@ content. [Decision 0005](../docs/decisions/0005-content-keys.md) has the reasons
 
 - **Leave `keys` out of every backup that keeps old files.** Whoever has an old
   master key and an old backup of the database can read what was destroyed since.
-  On a Mac, `tmutil addexclusion path/to/keys` leaves it out of Time Machine.
+  On a Mac, `tmutil addexclusion path/to/keys` leaves it out of the backups of Time
+  Machine.
+- **Leave `keys` out of every snapshot of a disk too.** A snapshot has all the files
+  of a volume, also those that a backup leaves out. Time Machine makes one about
+  every hour and [keeps it for 24 hours](https://support.apple.com/102154), and the
+  one of the last backup for longer. ZFS, btrfs and virtual machines have snapshots
+  too. So put `keys` on a volume of its own that has none. On a Mac, exclude that
+  whole volume from Time Machine. Otherwise an old master key can be read until the
+  last snapshot with it is gone.
 - **Keep one copy of the master key in another place,** such as a password
-  manager, and replace it after each `destroy`.
+  manager, and replace it after each `destroy`. The directory of the cell in `keys`
+  then has one file. If it has more, a program was killed while it made a new key.
+  `SELECT master_key_id FROM mekoria.content_store` gives the name of the current
+  one, and the next `destroy` removes the others.
 - **Keep both directories on an encrypted disk,** such as with FileVault or LUKS. A
   disk can still have the bytes of a file that was removed.
 - **Back up the database and `content` together,** while no program writes to the
   cell. If the two do not fit, the store refuses to add a content to a Document
-  whose files are not the ones that the records name.
+  whose files are not the ones that the records name. If the database is older and a
+  program was killed while it added content, the store refuses every write, because
+  it cannot tell which files are right.
 - **Make a new backup after each `destroy`.** An older one has the keys of all the
   contents only under the old master key. `content/wrapped-keys` has a copy of them
   under the new one, but there is no command yet that puts it back.
@@ -103,7 +116,9 @@ content. [Decision 0005](../docs/decisions/0005-content-keys.md) has the reasons
   everything. Protect them like the files themselves.
 - **After a `destroy`, remove the exports that were written before.** They still have
   the file, and the store does not change them. Write a new series into another
-  directory first: it has all the records, and only the content that is left.
+  directory first: it has all the records, and only the content that is left. Then
+  remove the whole old directory. An export that was killed leaves files in a hidden
+  directory there, with a name such as `.mekoria-bbxuxoqp`.
 - **Do not open a copy of the cell with the same `keys`.** A `destroy` in the copy
   would destroy the master key of the cell.
 
@@ -137,6 +152,9 @@ files. Any OCFL tool that knows its layout can check it for damage without the k
   that was written before still has the content. If a program is killed while
   it destroys a content, either nothing was destroyed, or the next program that
   writes finishes the work and writes the Tombstone.
+- **A destruction is refused if another key is damaged.** `destroy` encrypts the keys
+  of all the other contents again, and cannot do that with a damaged one. Put this
+  key back from a backup of the database, or destroy its content too.
 
 The store checks a record before it adds it, and the database checks only the
 position and the id. So let no other software use the role of the app. A row that

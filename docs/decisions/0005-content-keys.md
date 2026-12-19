@@ -67,8 +67,10 @@ search through the backups.
 - If the master key is lost, nobody can read any stored content. The exports with
   content are not encrypted, so they are the backup that does not need it.
 - The rule is broken by any copy of an old master key. The directory of the master
-  key must not be in a backup that keeps old files, and a copy of the key has to be
-  replaced after each destruction.
+  key must not be in a backup that keeps old files, or on a volume that has
+  snapshots. A copy of the key has to be replaced after each destruction.
+- The id of a master key is a hash of it. So the store notices a file with another key
+  before it encrypts with it, and before it destroys the old one.
 - The store overwrites the old master key before it removes the file. Many disks
   write the new bytes to another place, so the old ones can stay for a while. An
   encrypted disk makes them useless to someone who takes the disk.

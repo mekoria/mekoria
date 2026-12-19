@@ -6,6 +6,7 @@ encrypts all the others with a new master key and destroys the old one. Then the
 gone from every older copy of the database too.
 """
 
+import hashlib
 import os
 import secrets
 from pathlib import Path
@@ -14,7 +15,6 @@ from uuid import UUID
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from mekoria import ids
 from mekoria.export.disk import flush_directory, make_directory
 from mekoria_core.sealing import Damaged
 
@@ -41,15 +41,22 @@ class MasterKey:
         nonce, sealed = wrapped[:_NONCE], wrapped[_NONCE:]
         try:
             return self._cipher.decrypt(nonce, sealed, UUID(version_id).bytes)
-        except InvalidTag:
+        # ValueError: there are not even enough bytes for the nonce.
+        except InvalidTag, ValueError:
             message = f"the key of Version {version_id} is damaged"
             raise Damaged(f"{message}, or the master key is another") from None
+
+
+def _id(key: bytes) -> str:
+    digest = hashlib.sha256(b"mekoria master key\n" + key).digest()
+    return str(UUID(bytes=digest[:16], version=8))
 
 
 class KeyDirectory:
     """The master keys of a cell, each in a file that only its owner can read.
 
-    The file `<id>.key` has the 32 bytes of the key.
+    The file `<id>.key` has the 32 bytes of the key. The id is a hash of them, so a file
+    with another key is noticed. A key is random, so nobody can find it from its id.
     """
 
     def __init__(self, directory: Path) -> None:
@@ -61,25 +68,30 @@ class KeyDirectory:
     def create(self) -> str:
         """Make a new master key, and return its id."""
         make_directory(self.directory)
-        id = ids.uuid7()
+        key = secrets.token_bytes(_SIZE)
+        id = _id(key)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         with open(os.open(self._file(id), flags, 0o600), "wb") as file:
-            file.write(secrets.token_bytes(_SIZE))
+            file.write(key)
             file.flush()
             os.fsync(file.fileno())
         flush_directory(self.directory)
         return id
 
     def open(self, id: str) -> MasterKey:
-        """Raises RuntimeError if the key is not there or is not whole."""
+        """Raises RuntimeError if the key is not there, or if the file has another."""
         path = self._file(id)
         try:
             key = path.read_bytes()
         except FileNotFoundError:
             raise RuntimeError(f"the master key {path} is not there") from None
-        if len(key) != _SIZE:
-            raise RuntimeError(f"the master key {path} does not have {_SIZE} bytes")
+        if _id(key) != str(UUID(id)):
+            raise RuntimeError(f"{path} does not have the master key with this id")
         return MasterKey(key)
+
+    def destroy(self, id: str) -> None:
+        self._destroy(self._file(id))
+        flush_directory(self.directory)
 
     def destroy_others(self, id: str) -> None:
         """Destroy every master key but one.
