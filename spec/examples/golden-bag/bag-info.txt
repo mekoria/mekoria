@@ -4,4 +4,4 @@ Mekoria-Spec-Version: 0.1
 Mekoria-Cell-Id: 01a0f4c2-c400-75dc-8d3a-e7fc39d307e2
 Mekoria-Created-At: 2026-12-01T09:00:00+09:00
 Mekoria-Export-Scope: full
-Payload-Oxum: 39818.44
+Payload-Oxum: 39977.44

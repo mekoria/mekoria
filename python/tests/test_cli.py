@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from bag_writer import write
 from golden_bag import GOLDEN_BAG
-from honest_cell import HonestCell
+from honest_cell import DAY, HonestCell
 from spec_support import SPEC
 from test_validate import history
 
@@ -195,10 +195,13 @@ def test_main_leaves_no_file_open(monkeypatch):
 @on_posix
 @pytest.mark.parametrize("command", ["validate", "inspect"])
 def test_an_error_escapes_control_characters(command, tmp_path, capsys):
-    (tmp_path / "\x1b[2J\u202e").mkdir()
-    head = ["--head", "\x1b[2J\u202e"] if command == "validate" else []
+    path = tmp_path / "\x1b[2J\u202e"
+    path.mkdir()
+    file = path / "checkpoint.json"
+    file.write_text("{}")
+    checkpoint = ["--checkpoint", str(file)] if command == "validate" else []
 
-    assert main([command, str(tmp_path / "\x1b[2J\u202e"), *head]) == 2
+    assert main([command, str(path), *checkpoint]) == 2
     error = capsys.readouterr().err
     assert "\\x1b[2J\\u202e" in error
     assert error.removesuffix("\n").isprintable()
@@ -209,7 +212,7 @@ def test_an_error_escapes_control_characters(command, tmp_path, capsys):
 
 def test_inspect_shows_the_golden_bag(capsys):
     assert main(["inspect", str(GOLDEN_BAG)]) == 0
-    head = json.loads((GOLDEN_BAG / "data/manifest.json").read_bytes())["chain"]["head"]
+    root = json.loads((GOLDEN_BAG / "data/manifest.json").read_bytes())["tree"]["root"]
     assert (
         capsys.readouterr().out
         == f"""\
@@ -221,7 +224,8 @@ def test_inspect_shows_the_golden_bag(capsys):
   content     included
   records     3 source, 6 document, 8 version, 2 edge, 6 event, 4 person, \
 2 decision, 1 tombstone
-  chain head  {head}
+  tree size   32
+  tree root   {root}
 
 Sources:
   git "https://git.example.co.jp/sales/quote-tools.git": 1 document, 1 version
@@ -241,14 +245,19 @@ def test_inspect_counts_what_the_exports_hold(seed, tmp_path, capsys):
             given = random.Random(seed).sample(exports, len(exports))
             found = inspect(capsys, *(one.path for one in given))
 
-            assert found.pop("exports") == [
+            shown = found.pop("exports")
+            assert [one.pop("checkpoint") for one in shown] == [
                 {
-                    "path": str(one.path),
-                    "manifest": json.loads(
-                        (one.path / "data/manifest.json").read_bytes()
-                    ),
+                    "spec_version": "0.1",
+                    "cell_id": one.manifest["cell_id"],
+                    "created_at": one.manifest["created_at"],
+                    "size": len(one.cell_records),
+                    "root": one.manifest["tree"]["root"],
                 }
                 for one in exports
+            ]
+            assert shown == [
+                {"path": str(one.path), "manifest": one.manifest} for one in exports
             ]
             assert found == counts_of(exports)
 
@@ -313,6 +322,7 @@ def test_inspect_does_not_blame_an_earlier_export_for_a_broken_one(
     records["document"] = cell.document(records["source"], "1")
     cell.version(records["document"], "1")
     del cell.records[records[missing]["id"]]
+    cell.renumber()
     full = cell.export()
     later = cell.export(full)
 
@@ -362,21 +372,33 @@ def test_inspect_shows_a_filtered_export(tmp_path, capsys):
 
     assert main(["inspect", str(export.path)]) == 0
     out = capsys.readouterr().out
+    root = export.manifest["tree"]["root"]
     assert (
-        """
+        f"""
   content     omitted, records only
-  left out    "restricted records"
+  left out    1 record: "restricted records"
   records     1 source, 1 document, 1 version, 1 event, 1 person
-  chain       2 records, 1 of them left out
+  tree size   6
+  tree root   {root}
 """
         in out
     )
+
+    # An incremental one counts only those that it covers.
+    cell.clock += DAY
+    for labels in ({"confidentiality": "restricted"}, None):
+        cell.event(person, version, labels)
+    later = cell.export(export, keep=lambda r: "confidentiality" not in r["labels"])
+    assert main(["inspect", str(later.path)]) == 0
+    out = capsys.readouterr().out
+    assert '  left out    1 record: "restricted records"\n' in out
+    assert "  records     1 event\n  tree size   8\n" in out
 
 
 def test_inspect_shows_an_export_with_nothing_in_it(tmp_path, capsys):
     assert main(["inspect", str(HonestCell(tmp_path).export().path)]) == 0
     out = capsys.readouterr().out
-    assert "  records     none\n  chain head  none\n" in out
+    assert "  records     none\n  tree size   0\n  tree root   sha512:cf83e135" in out
     assert out.endswith("\nSources: none\n\nContent pointers of the versions: none\n")
 
 

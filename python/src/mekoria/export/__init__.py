@@ -20,14 +20,21 @@ from mekoria.errors import (
     LimitReached,
     UnsupportedVersion,
 )
-from mekoria.export.manifest import Chain, Filter, Manifest, RecordCounts, Scope
+from mekoria.export.manifest import (
+    Checkpoint,
+    Filter,
+    Manifest,
+    RecordCounts,
+    Scope,
+    Tree,
+)
 from mekoria.export.reader import ContentState, Export
 from mekoria.export.series import Series
 from mekoria.export.writer import RecordFilter, write_export
 from mekoria.values import Limits
 
 __all__ = [
-    "Chain",
+    "Checkpoint",
     "ContentState",
     "ContentUnavailable",
     "Export",
@@ -40,6 +47,7 @@ __all__ = [
     "RecordFilter",
     "Scope",
     "Series",
+    "Tree",
     "UnsupportedVersion",
     "write_export",
 ]

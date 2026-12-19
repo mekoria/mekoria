@@ -9,15 +9,13 @@ from datetime import datetime, timedelta
 
 import pytest
 import rfc8785
-import spec_support
 from golden_bag import GOLDEN_BAG
-from spec_support import RECORD_TYPES, example, validator
+from spec_support import RECORD_TYPES, SPEC, UUID_V7, example, validator
 
 from mekoria.errors import LimitReached, NotIJson
 from mekoria.validate.schemas import errors
 from mekoria.values import (
     Limits,
-    body_digest,
     canonical,
     instant,
     is_real_date,
@@ -79,11 +77,6 @@ def test_canonical_strings():
     text = '€$\u000f\nA\'B"\\\\"/'
 
     assert canonical(text) == '"€$\\u000f\\nA\'B\\"\\\\\\\\\\"/"'
-
-
-def test_body_digest_is_that_of_the_spec_examples():
-    for name in ("event", "tombstone"):
-        assert body_digest(example(name)) == spec_support.body_digest(example(name))
 
 
 @pytest.mark.parametrize(
@@ -168,9 +161,13 @@ def samples() -> list[tuple[str, dict]]:
     for name in RECORD_TYPES:
         for line in (data / f"records/{name}.jsonl").read_bytes().splitlines():
             found.append((name, json.loads(line)))
-    found.append(("manifest", json.loads((data / "manifest.json").read_bytes())))
-    for line in (data / "chain.jsonl").read_bytes().splitlines()[:2]:
-        found.append(("chain", json.loads(line)))
+    manifest = json.loads((data / "manifest.json").read_bytes())
+    found.append(("manifest", manifest))
+    for line in (SPEC / "examples/export/tree.jsonl").read_bytes().splitlines()[:2]:
+        found.append(("tree", json.loads(line)))
+    checkpoint = {name: manifest["tree"][name] for name in ("size", "root")}
+    checkpoint |= {"cell_id": UUID_V7, "created_at": manifest["created_at"]}
+    found.append(("checkpoint", {"spec_version": "0.1", **checkpoint}))
     return found
 
 

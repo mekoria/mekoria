@@ -156,7 +156,7 @@ def write_bag(
     bag.mkdir(parents=True)
     data = bag / "data"
     write(data / "manifest.json", json_file(manifest))
-    write(data / "chain.jsonl", "".join(map(json_line, lines)))
+    write(data / "tree.jsonl", "".join(map(json_line, lines)))
     write(data / "context.jsonld", (SPEC / "context.jsonld").read_bytes())
     for name in RECORD_TYPES:
         of_type = [record for record in records if record["type"] == name]

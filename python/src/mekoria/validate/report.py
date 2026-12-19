@@ -26,18 +26,18 @@ CHECKS = (
     "reference-found",
     "reference-type",
     "filter-parent",
-    "chain-schema",
-    "chain-base",
-    "chain-match",
-    "chain-link",
-    "chain-head",
-    "chain-count",
-    "chain-omitted",
-    "chain-time",
-    "chain-known-head",
+    "tree-schema",
+    "tree-seq",
+    "tree-omitted",
+    "tree-lines",
+    "tree-root",
+    "tree-base",
+    "tree-time",
+    "tree-checkpoint",
     "relabel-names",
     "relabel-target",
     "tombstone-time",
+    "tombstone-target",
     "tombstone-hold",
     "tombstone-policy",
     "tombstone-early",
@@ -53,9 +53,8 @@ CHECKS = (
     "content-missing",
     "content-corrupt",
     "cell-record",
-    "cell-record-kept",
-    "cell-chain",
-    "cell-chain-kept",
+    "cell-tree",
+    "cell-checkpoint",
     "cell-filter-kept",
     "cell-destroyed",
 )
@@ -66,6 +65,8 @@ NOTES = (
     "content-external",
     "content-omitted",
     "reference-omitted",
+    "checkpoint-reach",
+    "cell-not-compared",
     "ocfl-warning",
 )
 
@@ -148,6 +149,11 @@ class Recorder:
             return
         self._count[name, export] += 1
         self._failed[finding] = None
+
+    def has_failed(self, name: str, export: str) -> bool:
+        """Tell whether a check failed in an export so far."""
+        assert name in CHECKS, name
+        return (name, export) in self._count
 
     def skip(self, names: str | Iterable[str], export: str, reason: str) -> None:
         for name in [names] if isinstance(names, str) else names:

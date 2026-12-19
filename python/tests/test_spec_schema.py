@@ -14,8 +14,8 @@ from spec_support import (
     SCHEMAS,
     SPEC,
     UUID_V5,
-    chain_hash,
     example,
+    leaf_hash,
     validator,
 )
 
@@ -26,6 +26,8 @@ COMMON_FIELDS = [
     "cell_id",
     "occurred_at",
     "recorded_at",
+    "seq",
+    "salt",
     "labels",
 ]
 # Written out here, not read from the schemas, so that a field dropped from a
@@ -35,10 +37,10 @@ OWN_REQUIRED_FIELDS = {
     "document": ["source_id", "native_id"],
     "version": ["document_id", "native_id", "location", "content"],
     "edge": ["relation", "subject_id", "object_id", "evidence", "decided_by"],
-    "event": ["action", "actor_id", "target_id", "prev_hash", "salt"],
+    "event": ["action", "actor_id", "target_id"],
     "person": ["display_name", "identifiers"],
     "decision": ["subject_id", "statement", "reason"],
-    "tombstone": ["target_id", "method", "actor_id", "policy", "prev_hash", "salt"],
+    "tombstone": ["target_id", "method", "actor_id", "policy"],
 }
 BASE = "https://mekoria.dev/spec/v0.1/schema/"
 
@@ -177,9 +179,9 @@ def test_patterns_have_no_unicode_escape():
 
 
 def test_every_record_type_has_a_schema_and_an_example():
+    others = ["common", "record", "manifest", "tree", "checkpoint"]
     assert sorted(SCHEMAS) == sorted(
-        f"{name}.schema.json"
-        for name in [*RECORD_TYPES, "common", "record", "manifest", "chain"]
+        f"{name}.schema.json" for name in [*RECORD_TYPES, *others]
     )
     assert sorted(p.stem for p in (SPEC / "examples").glob("*.json")) == sorted(
         RECORD_TYPES
@@ -303,7 +305,6 @@ def with_trailing_newline():
     for field in ("id", "cell_id", "occurred_at", "recorded_at"):
         yield field, changed("document", **{field: example("document")[field] + "\n"})
     yield "kind", changed("source", kind="onedrive\n")
-    yield "prev_hash", changed("event", prev_hash=DIGEST + "\n")
     yield "salt", changed("event", salt="0" * 64 + "\n")
     yield "unset", changed("event", action="relabeled", changes={"unset": ["hold\n"]})
     yield "label name", changed("document", labels={"x-project\n": "A-104"})
@@ -602,42 +603,39 @@ def test_edge_can_be_decided_by_a_person_and_needs_evidence():
     assert errors(changed("edge", evidence=[{}]))
 
 
-@pytest.mark.parametrize("record_type", ["event", "tombstone"])
-def test_chained_record_has_a_prev_hash_which_is_a_digest_or_null(record_type):
-    assert errors(changed(record_type, prev_hash=DIGEST)) == []
-    assert errors(changed(record_type, prev_hash=None)) == []
-    assert errors(changed(record_type, prev_hash="abc"))
+@pytest.mark.parametrize("record_type", RECORD_TYPES)
+def test_record_has_a_seq_which_is_a_whole_number_from_0(record_type):
+    for good in (0, 1, 2**53 - 1):
+        assert errors(changed(record_type, seq=good)) == []
+    for bad in (-1, 1.5, "1", None):
+        assert errors(changed(record_type, seq=bad))
 
 
-@pytest.mark.parametrize("record_type", ["event", "tombstone"])
-def test_chained_record_has_a_salt_of_64_lowercase_hex_digits(record_type):
+@pytest.mark.parametrize("record_type", RECORD_TYPES)
+def test_record_has_a_salt_of_64_lowercase_hex_digits(record_type):
     assert errors(changed(record_type, salt="0123456789abcdef" * 4)) == []
     for bad in ("", "0" * 63, "0" * 65, "A" * 64, "g" * 64, 0, None):
         assert errors(changed(record_type, salt=bad))
 
 
-def test_salt_changes_the_chain_hash_and_examples_have_different_salts():
-    event = example("event")
-
-    assert chain_hash({**event, "salt": "0" * 64}) != chain_hash(event)
-    assert event["salt"] != example("tombstone")["salt"]
+def test_examples_have_different_positions_and_different_salts():
+    for field in ("seq", "salt"):
+        assert len({example(name)[field] for name in RECORD_TYPES}) == 8
 
 
-def test_tombstone_example_links_to_the_event_example_by_its_chain_hash():
-    event = example("event")
-
-    assert event["prev_hash"] is None
-    assert example("tombstone")["prev_hash"] == chain_hash(event)
+@pytest.mark.parametrize("record_type", RECORD_TYPES)
+def test_no_record_has_the_fields_of_the_hash_chain_that_the_tree_replaced(record_type):
+    assert errors(changed(record_type, prev_hash=DIGEST))
 
 
-def test_chain_hash_does_not_depend_on_how_the_record_is_written_down():
+def test_leaf_hash_covers_every_field_and_not_how_the_record_is_written_down():
     event = example("event")
     reordered = dict(reversed(event.items()))
 
     assert list(reordered) != list(event)
-    assert chain_hash(reordered) == chain_hash(event)
-    assert chain_hash({**event, "action": "received"}) != chain_hash(event)
-    assert chain_hash({**event, "prev_hash": DIGEST}) != chain_hash(event)
+    assert leaf_hash(reordered) == leaf_hash(event)
+    for name in event:
+        assert leaf_hash({**event, name: "0"}) != leaf_hash(event)
 
 
 def test_event_action_must_be_a_known_action():

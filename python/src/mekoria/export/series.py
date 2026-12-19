@@ -10,7 +10,7 @@ from typing import Any, overload
 from mekoria.bag import MANIFEST
 from mekoria.errors import ContentUnavailable, ExportError
 from mekoria.export.reader import ContentState, Export, Once, R
-from mekoria.models import Event, Labels, Record, Tombstone, Version
+from mekoria.models import Event, Labels, Record, Version
 from mekoria.values import Limits, instant
 
 _REMOVED = object()
@@ -25,7 +25,7 @@ class Relabels:
         """The last value that Events gave each label, by the target's id."""
 
     def add(self, target_id: str, changes: dict[str, Any]) -> None:
-        """Add the `changes` of an Event. Events are added in chain order."""
+        """Add the `changes` of an Event. Events are added in the order of `seq`."""
         labels = self._last.setdefault(target_id, {})
         labels.update(dict.fromkeys(changes.get("unset", ()), _REMOVED))
         labels.update(changes.get("set", {}))
@@ -49,9 +49,9 @@ class Series:
     before.
 
     The labels of a record and the state of a Version's content are those at the
-    end of the last export given. Reading checks what `Export` does, that each
-    record is later than the export before its own and, for the labels, the hash
-    chain. It does not compare the other records. `mekoria.validate` does.
+    end of the last export given. Reading checks what `Export` does, and that each
+    record is later than the export before its own. It does not check the record
+    tree, or compare one record with another. `mekoria.validate` does.
 
     Raises ValueError if the exports are not those of one whole series, and what
     `Export` raises.
@@ -101,13 +101,12 @@ class Series:
         return self.exports[-1].manifest.created_at
 
     @property
-    def chain_head(self) -> str | None:
-        """The chain hash of the last Event or Tombstone that the series covers,
-        or None if it covers none.
+    def next_seq(self) -> int:
+        """The `seq` of the first record that the next export covers.
 
-        It is the `chain.base` of the next export.
+        It is the number of records that the cell had written at the last export.
         """
-        return self.exports[-1].manifest.chain.head
+        return self.exports[-1].manifest.tree.size
 
     def destroyed(self) -> frozenset[str]:
         """Return the ids of the Versions that a Tombstone of the series targets.
@@ -136,21 +135,30 @@ class Series:
         """Return the effective labels of a record of the series (section 3.4).
 
         They are the labels that it was written with and the changes of every
-        `relabeled` Event that targets it. The first call reads the Events and the
-        Tombstones, and checks the hash chain that gives their order.
+        `relabeled` Event that targets it, in the order of their `seq`. The first
+        call reads the Events.
 
         Raises ValueError if the series does not hold the record, ExportError if
-        the chain does not follow the spec, and what `records` raises.
+        two `relabeled` Events have the same `seq`, and what `records` raises.
         """
         self._holder(record)
         return self._once.get("relabels", self._read_relabels).labels(record)
 
     def _read_relabels(self) -> "Relabels":
         found = Relabels()
+        # Each export covers the positions after those of the export before.
         for export in self.exports:
             # Not the Events themselves, which take six times the memory.
-            for target_id, changes in export._chain(_changes):
-                found.add(target_id, changes)
+            changes = {}
+            for event in export.records(Event):
+                if event.changes is None:
+                    continue
+                if event.seq in changes:
+                    message = f"two relabeled Events have the seq {event.seq}"
+                    raise ExportError(f"{export.path}: {message}")
+                changes[event.seq] = (event.target_id, event.changes.to_dict())
+            for _, change in sorted(changes.items()):
+                found.add(*change)
         return found
 
     def _holder(self, record: Record) -> Export:
@@ -202,13 +210,6 @@ class Series:
         if state in (ContentState.CORRUPT, ContentState.MISSING):
             return state
         return ContentState.DESTROYED if version.id in self.destroyed() else state
-
-
-def _changes(record: Event | Tombstone) -> tuple[str, dict[str, Any]] | None:
-    """Return the target and the `changes` of a `relabeled` Event."""
-    if isinstance(record, Event) and record.changes is not None:
-        return record.target_id, record.changes.to_dict()
-    return None
 
 
 def _in_order(exports: list[Export]) -> tuple[Export, ...]:

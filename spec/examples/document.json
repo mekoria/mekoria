@@ -5,6 +5,8 @@
   "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
   "occurred_at": "2026-11-04T10:12:00+09:00",
   "recorded_at": "2026-11-04T10:15:03+09:00",
+  "seq": 3,
+  "salt": "70632f5a4a00723e17bf7390dcdd16e1caf29e9ce75eb2cec459314d2cbe4fef",
   "labels": { "confidentiality": "confidential" },
   "source_id": "a6e10aaa-480f-5c58-bf8c-f7d1fa905566",
   "native_id": "01ABCDEF"

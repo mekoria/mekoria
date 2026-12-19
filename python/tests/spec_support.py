@@ -1,4 +1,4 @@
-"""Shared by the test_spec_* modules: the spec's files, and the spec's hash chain."""
+"""Shared by the test_spec_* modules: the spec's files, and the spec's record tree."""
 
 import hashlib
 import json
@@ -46,32 +46,94 @@ def example(record_type: str) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _digest_bytes(digest: str | None) -> bytes:
-    """Return the 64 bytes of a digest, or no bytes for null."""
-    return b"" if digest is None else bytes.fromhex(digest.removeprefix("sha512:"))
+# The record tree, written from the spec and from RFC 9162 with nothing from the
+# package, so that the tests compare the two.
 
 
-def body_digest(record: dict) -> str:
-    """Spec section 3.5: SHA-512 of the record without prev_hash, in canonical JSON."""
-    body = {name: value for name, value in record.items() if name != "prev_hash"}
-    return "sha512:" + hashlib.sha512(rfc8785.dumps(body)).hexdigest()
+def _hash(*parts: bytes) -> str:
+    return "sha512:" + hashlib.sha512(b"".join(parts)).hexdigest()
 
 
-def next_chain_hash(previous: str | None, body: str) -> str:
-    """Spec section 3.5: SHA-512 of the previous chain hash and a body digest.
-
-    The first record of a chain has no previous chain hash, and its chain hash
-    is the SHA-512 of its body digest alone.
-    """
-    joined = _digest_bytes(previous) + _digest_bytes(body)
-    return "sha512:" + hashlib.sha512(joined).hexdigest()
+def _bytes(digest: str) -> bytes:
+    return bytes.fromhex(digest.removeprefix("sha512:"))
 
 
-def chain_hash(record: dict) -> str:
-    return next_chain_hash(record["prev_hash"], body_digest(record))
+def leaf_hash(record: dict) -> str:
+    """Spec section 3.5: the hash of the byte 0x00 and the canonical JSON."""
+    return _hash(b"\x00", rfc8785.dumps(record))
 
 
-def chain_problems(
+def parent_hash(left: str, right: str) -> str:
+    """Spec section 3.5: the hash of the byte 0x01 and the two children."""
+    return _hash(b"\x01", _bytes(left), _bytes(right))
+
+
+def _split(count: int) -> int:
+    """Return the largest power of two that is smaller than count."""
+    left = 1
+    while left * 2 < count:
+        left *= 2
+    return left
+
+
+def tree_root(leaves: list[str]) -> str:
+    """RFC 9162, section 2.1.1: the root of the tree over these leaf hashes."""
+    if not leaves:
+        return _hash()
+    if len(leaves) == 1:
+        return leaves[0]
+    left = _split(len(leaves))
+    return parent_hash(tree_root(leaves[:left]), tree_root(leaves[left:]))
+
+
+def tree_nodes(base: int, size: int, held: set[int]) -> list[tuple[int, int]]:
+    """Spec section 6.4: the start and the count of each line of tree.jsonl."""
+
+    def has_line(start: int, count: int) -> bool:
+        covered = range(start, start + count)
+        return (
+            count in {2**power for power in range(54)}
+            and not held.intersection(covered)
+            and len({position < base for position in covered}) == 1
+        )
+
+    def visit(start: int, count: int) -> list[tuple[int, int]]:
+        if has_line(start, count):
+            return [(start, count)]
+        if count == 1:
+            return []
+        left = _split(count)
+        return visit(start, left) + visit(start + left, count - left)
+
+    return visit(0, size) if size else []
+
+
+def tree_lines(leaves: list[str], base: int, held: set[int]) -> list[dict]:
+    """Spec section 6.4: the lines of tree.jsonl, from every leaf hash of the cell."""
+    return [
+        {"start": start, "count": n, "hash": tree_root(leaves[start : start + n])}
+        for start, n in tree_nodes(base, len(leaves), held)
+    ]
+
+
+def root_of(pieces: list[tuple[int, str]]) -> str:
+    """Spec section 6.4, step 3: the root from the count and the hash of each piece."""
+    stack: list[tuple[int, str]] = []
+
+    def join() -> None:
+        (right_count, right), (left_count, left) = stack.pop(), stack.pop()
+        stack.append((left_count + right_count, parent_hash(left, right)))
+
+    for piece in pieces:
+        stack.append(piece)
+        while len(stack) > 1 and stack[-1][0] == stack[-2][0]:
+            join()
+    while len(stack) > 1:
+        join()
+    return stack[0][1] if stack else _hash()
+
+
+def tree_problems(
     manifest: dict,
     lines: list[dict],
     records: list[dict],
@@ -79,42 +141,36 @@ def chain_problems(
 ) -> list[str]:
     """Do the reader's check of spec section 6.4 and return what it finds wrong.
 
-    records are the Events and Tombstones in the export. previous_manifest is
-    the manifest of the export before it, when the reader holds that export.
+    records are all those of the export. previous_manifest is the manifest of the
+    export before it, when the reader holds that export.
     """
-    chain, problems = manifest["chain"], []
-    if previous_manifest and chain["base"] != previous_manifest["chain"]["head"]:
-        problems.append("chain.base is not the chain.head of the export before")
-    by_hash: dict[str, list[dict]] = {}
-    for record in records:
-        by_hash.setdefault(chain_hash(record), []).append(record)
+    tree, problems = manifest["tree"], []
+    base, size = tree["base"], tree["size"]
+    positions = [record["seq"] for record in records]
+    held = set(positions)
+    if len(held) < len(positions):
+        problems.append("two records have the same seq")
+    if not held <= set(range(base, size)):
+        problems.append("a seq is not one that the export covers")
+    if "filter" not in manifest["scope"] and held < set(range(base, size)):
+        problems.append("an export with no filter lacks a record")
+    nodes = [(line["start"], line["count"]) for line in lines]
+    if nodes != tree_nodes(base, size, held):
+        problems.append("the lines are not those of section 6.4")
+    if manifest["scope"]["range"] == "full" and base != 0:
+        problems.append("a full export has a tree.base")
+    if previous_manifest and base != previous_manifest["tree"]["size"]:
+        problems.append("tree.base is not the tree.size of the export before")
+    if problems:
+        return problems
 
-    previous, omitted = chain["base"], 0
-    for number, line in enumerate(lines, start=1):
-        if "hash" in line:
-            matches = by_hash.pop(line["hash"], [])
-            if len(matches) != 1:
-                problems.append(f"line {number}: {len(matches)} records have this hash")
-            elif matches[0]["prev_hash"] != previous:
-                problems.append(f"line {number}: prev_hash is not the hash before it")
-            previous = line["hash"]
-        else:
-            previous = next_chain_hash(previous, line["omitted"])
-            omitted += 1
-
-    if by_hash:
-        problems.append(f"{len(by_hash)} chained records are on no line")
-    if previous != chain["head"]:
-        problems.append("the last chain hash is not chain.head")
-    if len(lines) != chain["length"]:
-        problems.append("the number of lines is not chain.length")
-    if omitted != chain["omitted"]:
-        problems.append("the number of omitted lines is not chain.omitted")
-    if omitted and "filter" not in manifest["scope"]:
-        problems.append("an export with no filter has omitted lines")
-    if manifest["scope"]["range"] == "full" and chain["base"] is not None:
-        problems.append("a full export has a chain.base")
-    counts = manifest["record_counts"]
-    if chain["length"] - chain["omitted"] != counts["event"] + counts["tombstone"]:
-        problems.append("the record counts disagree with the chain summary")
+    pieces = sorted(
+        [(line["start"], line["count"], line["hash"]) for line in lines]
+        + [(record["seq"], 1, leaf_hash(record)) for record in records]
+    )
+    if root_of([piece[1:] for piece in pieces]) != tree["root"]:
+        problems.append("the root is not tree.root")
+    before = root_of([piece[1:] for piece in pieces if piece[0] < base])
+    if previous_manifest and before != previous_manifest["tree"]["root"]:
+        problems.append("the root before tree.base is not that of the export before")
     return problems

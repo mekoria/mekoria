@@ -5,6 +5,8 @@
   "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
   "occurred_at": "2026-11-02T09:00:00+09:00",
   "recorded_at": "2026-11-02T09:00:00+09:00",
+  "seq": 0,
+  "salt": "9eebd09543e1e03718670bfc0e62f1884444ff0bb8eaa9274ff9f7d6de22acce",
   "labels": {},
   "kind": "onedrive",
   "account": "sales@example.co.jp",

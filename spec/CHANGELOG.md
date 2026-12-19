@@ -13,28 +13,34 @@ No spec version is published yet. The first is `spec-v0.1`. Drafted so far:
   records made by software, version 7 for records made by a person), the
   timestamp profile and the SHA-512 digest format.
 - Records are I-JSON (RFC 7493), and every number in them is between −(2⁵³−1)
-  and 2⁵³−1.
+  and 2⁵³−1. The same holds for `manifest.json`, `tree.jsonl` and a checkpoint.
 - The labels: `confidentiality` with four levels, `retention` with a policy
   name and an optional `delete_after` time, and `hold`, which blocks the
   destruction of content and is allowed on a Version or a Document. Consent
   has no defined label and goes in `x-consent`.
 - The `relabeled` Event, which changes a record's labels without rewriting
   the record, and the rule for a record's effective labels.
-- The hash chain over Events and Tombstones, and chain order. A record's
-  chain hash is built from the previous chain hash and the record's body
-  digest, so a reader can follow the chain past a record it does not have.
-  Each chained record has a random `salt`, so its body digest cannot confirm
-  a guess at the record.
+- The record tree: one Merkle tree over every record of a cell, built as in
+  RFC 9162 with SHA-512. Each record has its position in the tree, `seq`, which
+  gives the order of the records, and a random `salt`, so its leaf hash cannot
+  confirm a guess at the record.
+- The checkpoint: the size and the root of a cell's record tree at one time,
+  which a reader can keep and check exports against.
+- An earlier draft, which the package `0.1.0a1` follows, had a hash chain over
+  Events and Tombstones in place of the record tree. Records and exports of
+  that draft do not conform to this one.
 - The rules a Tombstone must meet: no hold on its target, and for a retention
   policy the policy's name and its `delete_after` time.
 - A JSON-LD context and a vocabulary file that map records to W3C PROV.
 - The export: a BagIt bag with `manifest.json`, one records file per type,
-  `chain.jsonl` and an optional OCFL storage root. Its scope is a range (full
+  `tree.jsonl` and an optional OCFL storage root. Its scope is a range (full
   or incremental), content included or omitted, and an optional filter.
 - A series of exports, what each export of a series covers, and what a
   filter must keep. A filtered export holds records only, with no content.
-- How a reader checks the hash chain of an export, including one that leaves
-  records out, and the content states that are not errors.
+- How a reader checks the record tree of an export, including one that leaves
+  records out, and how a filtered export proves that a few records are in a
+  cell.
+- The content states that are not errors.
 - The content: the OCFL 1.1 storage root in an export, with one object for
   each Document that has an embedded Version and one OCFL version for each
   embedded Version, and what the records require of a cell's own encrypted

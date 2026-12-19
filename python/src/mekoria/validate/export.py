@@ -1,26 +1,23 @@
 """Reads one export, and makes the checks that need no other export."""
 
 import os
-from collections import defaultdict
+from bisect import bisect_right
 from collections.abc import Iterator
 from functools import cached_property
+from itertools import accumulate, zip_longest
 
-from mekoria.bag import CHAIN, MANIFEST, Bag
+from mekoria.bag import MANIFEST, TREE, Bag
 from mekoria.errors import LimitReached, NotIJson, UnsupportedVersion
 from mekoria.rules import broken_rules
 from mekoria.schema import RECORD_TYPES, SPEC_VERSION
+from mekoria.tree import Piece, Stack, from_text, leaf_hash, missing_nodes, to_text
 from mekoria.validate.bag import check_bag
 from mekoria.validate.report import ExportSummary, Recorder
 from mekoria.validate.schemas import errors
-from mekoria.values import (
-    Limits,
-    body_digest,
-    instant,
-    next_chain_hash,
-    parse,
-)
+from mekoria.values import Limits, instant, parse
 
 NEEDS_MANIFEST = "it needs manifest-schema"
+UNREADABLE = "some records could not be read"
 
 
 class Export:
@@ -35,19 +32,51 @@ class Export:
         self.complete = True
         """Whether every record could be read."""
         self.lines: list[dict] | None = None
-        """The lines of chain.jsonl, if all of them could be read."""
-        self.chain_ok = False
-        self.chained: list[dict] = []
-        """The export's Events and Tombstones, in chain order."""
-        self.chained_hashes: list[str] = []
-        """The chain hash of each of them."""
-        self.hashes: list[str] = []
-        """The chain hash after each line of chain.jsonl."""
+        """The lines of tree.jsonl, if all of them could be read."""
+        self.pieces: list[Piece] | None = None
+        """The records and the lines, as nodes that cover each position of the tree
+        once and in order. None if tree-lines failed or was not made."""
 
     @cached_property
     def destroyed(self) -> set[str]:
         """The targets of its Tombstones. Use this when all records are read."""
         return {r["target_id"] for r in self.records if r["type"] == "tombstone"}
+
+    # These three are in the order of seq, and are used when all records are read.
+
+    @cached_property
+    def in_order(self) -> list[dict]:
+        """The records."""
+        return sorted(self.records, key=lambda record: record["seq"])
+
+    @cached_property
+    def positions(self) -> list[int]:
+        """The seq of each record."""
+        # JSON has one kind of number, and the schema takes 1.0 for an integer.
+        return [int(record["seq"]) for record in self.in_order]
+
+    @cached_property
+    def latest(self) -> list[dict]:
+        """For each record, the first one with the latest recorded_at up to it."""
+        return list(accumulate(self.in_order, lambda *two: max(two, key=_recorded)))
+
+    @cached_property
+    def earliest(self) -> list[dict]:
+        """For each record, the first one with the earliest recorded_at from it on."""
+
+        def earlier(after: dict, record: dict) -> dict:
+            return min(record, after, key=_recorded)
+
+        return list(accumulate(self.in_order[::-1], earlier))[::-1]
+
+    def place_of(self, position: int) -> str:
+        """Return where the export has the piece that covers a position."""
+        assert self.lines is not None
+        index = bisect_right(self.positions, position) - 1
+        if index >= 0 and self.positions[index] == position:
+            return self.in_order[index]["id"]
+        number = bisect_right(self.lines, position, key=lambda line: line["start"])
+        return f"{TREE}:{number}"
 
     @property
     def run_manifest(self) -> dict:
@@ -81,6 +110,14 @@ class Export:
     def previous_id(self) -> str | None:
         return self.run_manifest["scope"].get("previous_export_id")
 
+    @cached_property
+    def base(self) -> int:
+        return int(self.run_manifest["tree"]["base"])
+
+    @cached_property
+    def size(self) -> int:
+        return int(self.run_manifest["tree"]["size"])
+
     def summary(self) -> ExportSummary:
         count = len(self.records)
         if self.manifest is None:
@@ -101,9 +138,13 @@ def read_export(path: str | os.PathLike, limits: Limits, report: Recorder) -> Ex
     check_bag(export.bag, export.manifest, report)
     _read_records(export, report)
     _check_records(export, report)
-    _read_chain(export, report)
-    _check_chain(export, report)
+    _read_tree(export, report)
+    _check_tree(export, report)
     return export
+
+
+def _recorded(record: dict) -> int:
+    return instant(record["recorded_at"])
 
 
 def _read_manifest(export: Export, report: Recorder) -> None:
@@ -230,7 +271,7 @@ def _check_records(export: Export, report: Recorder) -> None:
             *("record-cell", "record-time", "id-version", "id-name"),
             *("version-pointer", "edge-ends", "relabel-names"),
         )
-        report.skip(checks, export.path, "some records could not be read")
+        report.skip(checks, export.path, UNREADABLE)
 
     for record in export.records:
         if manifest:
@@ -247,91 +288,96 @@ def _check_records(export: Export, report: Recorder) -> None:
             fail("id-version", record, "its cell_id is not a version 7 UUID")
 
 
-def _read_chain(export: Export, report: Recorder) -> None:
-    if CHAIN not in export.bag.files:
-        report.skip("chain-schema", export.path, f"{CHAIN} is missing")
+def _read_tree(export: Export, report: Recorder) -> None:
+    if TREE not in export.bag.files:
+        report.skip("tree-schema", export.path, f"{TREE} is missing")
         return
     lines: list[dict] | None = []
     try:
-        for where, line in _read_lines(export, CHAIN, "chain-schema", report):
-            found = errors("chain.schema.json", line) if line is not None else []
+        for where, line in _read_lines(export, TREE, "tree-schema", report):
+            found = errors("tree.schema.json", line) if line is not None else []
             for error in found:
-                report.fail("chain-schema", export.path, where, error)
+                report.fail("tree-schema", export.path, where, error)
             if line is None or found:
                 lines = None
             elif lines is not None:
                 lines.append(line)
     except LimitReached as error:
-        report.skip("chain-schema", export.path, str(error))
+        report.skip("tree-schema", export.path, str(error))
         return
-    export.lines = lines
+    if not report.has_failed("tree-schema", export.path):
+        export.lines = lines
 
 
-def _check_chain(export: Export, report: Recorder) -> None:
+def _check_tree(export: Export, report: Recorder) -> None:
     """Do the reader's check of section 6.4 that needs this export only."""
-    checks = (
-        *("chain-base", "chain-match", "chain-link", "chain-head"),
-        *("chain-count", "chain-omitted"),
-    )
-    if export.manifest is None or export.lines is None:
-        needs = NEEDS_MANIFEST if export.manifest is None else "it needs chain-schema"
-        report.skip(checks, export.path, needs)
-        return
-    chain = export.manifest["chain"]
-    export.chain_ok = True
 
     def fail(check: str, where: str, message: str) -> None:
-        export.chain_ok = False
         report.fail(check, export.path, where, message)
 
-    if export.is_full and chain["base"] is not None:
-        fail("chain-base", MANIFEST, "chain.base is not null in a full export")
+    if export.manifest is None:
+        checks = ("tree-seq", "tree-omitted", "tree-lines", "tree-root", "tree-base")
+        report.skip(checks, export.path, NEEDS_MANIFEST)
+        return
+    base, size = export.base, export.size
+    if export.is_full and base:
+        fail("tree-base", MANIFEST, "tree.base is not 0 in a full export")
+    if base > size:
+        fail("tree-base", MANIFEST, "tree.base is higher than tree.size")
 
-    unmatched: dict[str, list[dict]] = defaultdict(list)
-    for record in export.records:
-        if record["type"] in ("event", "tombstone"):
-            digest = next_chain_hash(record["prev_hash"], body_digest(record))
-            unmatched[digest].append(record)
-    if not export.complete:
-        export.chain_ok = False
-        report.skip(
-            ("chain-match", "chain-link"),
-            export.path,
-            "some records could not be read",
-        )
-
-    previous, omitted = chain["base"], 0
-    for number, line in enumerate(export.lines, start=1):
-        where = f"{CHAIN}:{number}"
-        if "omitted" in line:
-            omitted += 1
-            if not export.is_filtered:
-                fail("chain-omitted", where, "only a filtered export can omit a record")
-            previous = next_chain_hash(previous, line["omitted"])
+    held: list[int] = []
+    for record, position in zip(export.in_order, export.positions, strict=True):
+        if not base <= position < size:
+            message = f"its seq is {position}, and the export covers {base} to"
+            fail("tree-seq", record["id"], f"{message} {size - 1}")
+        elif held and held[-1] == position:
+            fail("tree-seq", record["id"], f"another record has the seq {position}")
         else:
-            matches = unmatched.pop(line["hash"], [])
-            if len(matches) == 1:
-                [record] = matches
-                export.chained.append(record)
-                export.chained_hashes.append(line["hash"])
-                if record["prev_hash"] != previous:
-                    message = "its prev_hash is not the chain hash before its line"
-                    fail("chain-link", record["id"], message)
-            elif matches or export.complete:
-                message = f"{len(matches)} records left to match have this chain hash"
-                fail("chain-match", where, message)
-            previous = line["hash"]
-        export.hashes.append(previous)
-    for record in (record for records in unmatched.values() for record in records):
-        fail("chain-match", record["id"], f"no line of {CHAIN} has its chain hash")
+            held.append(position)
+    if not export.complete:
+        checks = ("tree-seq", "tree-omitted", "tree-lines", "tree-root")
+        report.skip(checks, export.path, UNREADABLE)
+        return
+    if not export.is_filtered:
+        # By the gaps: size is what the export says, and can be very large.
+        for position, following in zip([base - 1, *held], [*held, size], strict=True):
+            if following - position > 1:
+                gap = f"from {position + 1} to {following - 1}"
+                fail("tree-omitted", MANIFEST, f"no record has a seq {gap}")
 
-    if previous != chain["head"]:
-        fail("chain-head", MANIFEST, "chain.head is not the last chain hash")
-    counts = export.manifest["record_counts"]
-    for name, value in (("length", len(export.lines)), ("omitted", omitted)):
-        if chain[name] != value:
-            message = f"chain.{name} is {chain[name]}, and {CHAIN} gives {value}"
-            fail("chain-count", MANIFEST, message)
-    if chain["length"] - chain["omitted"] != counts["event"] + counts["tombstone"]:
-        message = "record_counts disagree with chain.length and chain.omitted"
-        fail("chain-count", MANIFEST, message)
+    if export.lines is None:
+        report.skip(("tree-lines", "tree-root"), export.path, "it needs tree-schema")
+        return
+    for check in ("tree-seq", "tree-omitted"):
+        if report.has_failed(check, export.path):
+            report.skip(("tree-lines", "tree-root"), export.path, f"it needs {check}")
+            return
+    if not _has_right_lines(export, held, fail):
+        report.skip("tree-root", export.path, "it needs tree-lines")
+        return
+    lines = (
+        Piece(int(line["start"]), int(line["count"]), from_text(line["hash"]))
+        for line in export.lines
+    )
+    leaves = (
+        Piece(position, 1, leaf_hash(record))
+        for record, position in zip(export.in_order, held, strict=True)
+    )
+    export.pieces = sorted([*lines, *leaves])
+    if to_text(Stack(export.pieces).root()) != export.manifest["tree"]["root"]:
+        fail("tree-root", MANIFEST, "tree.root is not the root of the records")
+
+
+def _has_right_lines(export: Export, held: list[int], fail) -> bool:
+    """Make the check tree-lines. It stops at the first line that is wrong."""
+    assert export.lines is not None
+    nodes = missing_nodes(export.base, export.size, held)
+    for number, (line, node) in enumerate(zip_longest(export.lines, nodes), start=1):
+        if line and node and (line["start"], line["count"]) == node:
+            continue
+        message = "no line belongs here"
+        if node:
+            message = f"a line with start {node[0]} and count {node[1]} belongs here"
+        fail("tree-lines", f"{TREE}:{number}" if line else TREE, message)
+        return False
+    return True

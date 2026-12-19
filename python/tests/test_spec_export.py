@@ -1,8 +1,9 @@
-"""Checks the export schemas, the example export files and the chain check."""
+"""Checks the export schemas, the example export files and the check of the tree."""
 
 import copy
 import json
 import uuid
+from itertools import pairwise
 
 import pytest
 from spec_support import (
@@ -12,10 +13,13 @@ from spec_support import (
     SPEC,
     UUID_V5,
     UUID_V7,
-    body_digest,
-    chain_hash,
-    chain_problems,
     example,
+    leaf_hash,
+    parent_hash,
+    tree_lines,
+    tree_nodes,
+    tree_problems,
+    tree_root,
     validator,
 )
 
@@ -27,7 +31,7 @@ MANIFEST_REQUIRED = [
     "created_at",
     "scope",
     "record_counts",
-    "chain",
+    "tree",
 ]
 OTHER_DIGEST = "sha512:" + "1" * 128
 
@@ -45,8 +49,8 @@ def manifest_with(section: str, **fields) -> dict:
     return found
 
 
-def chain_lines() -> list[dict]:
-    text = (EXPORT / "chain.jsonl").read_text(encoding="utf-8")
+def example_lines() -> list[dict]:
+    text = (EXPORT / "tree.jsonl").read_text(encoding="utf-8")
     return [json.loads(line) for line in text.splitlines()]
 
 
@@ -80,7 +84,7 @@ def test_manifest_created_at_must_be_a_timestamp():
     assert not valid("manifest", manifest(created_at="2026-12-15"))
 
 
-@pytest.mark.parametrize("section", [None, "scope", "record_counts", "chain"])
+@pytest.mark.parametrize("section", [None, "scope", "record_counts", "tree"])
 def test_manifest_rejects_an_unknown_field(section):
     found = manifest()
     (found if section is None else found[section])["hidden"] = 1
@@ -139,37 +143,25 @@ def test_record_counts_needs_a_whole_number_for_every_record_type(record_type):
     assert not valid("manifest", manifest_with("record_counts", **{record_type: "1"}))
 
 
-def test_chain_summary_has_a_base_a_head_and_two_counts():
-    empty = {"base": None, "head": None, "length": 0, "omitted": 0}
-    assert valid("manifest", manifest(chain=empty))
+def test_tree_summary_has_a_base_a_size_and_a_root():
+    empty = {"base": 0, "size": 0, "root": tree_root([])}
+    assert valid("manifest", manifest(tree=empty))
     for field in empty:
         partial = {key: value for key, value in empty.items() if key != field}
-        assert not valid("manifest", manifest(chain=partial))
-    assert not valid("manifest", manifest_with("chain", head="abc"))
-    assert not valid("manifest", manifest_with("chain", length=-1))
-    assert not valid("manifest", manifest_with("chain", omitted=-1))
-    assert not valid("manifest", manifest_with("chain", length=2.5))
+        assert not valid("manifest", manifest(tree=partial))
+    for wrong in ("abc", None):
+        assert not valid("manifest", manifest_with("tree", root=wrong))
+    for wrong in (-1, 2.5, "1", None):
+        assert not valid("manifest", manifest_with("tree", size=wrong))
+        assert not valid("manifest", manifest_with("tree", base=wrong))
 
 
-def test_only_an_incremental_export_has_a_chain_base():
-    later = {"base": DIGEST, "head": OTHER_DIGEST, "length": 5, "omitted": 3}
-    assert not valid("manifest", manifest(chain=later))
+def test_only_an_incremental_export_starts_after_position_0():
+    assert not valid("manifest", manifest_with("tree", base=3))
 
-    incremental = manifest(chain=later)
+    incremental = manifest_with("tree", base=3)
     incremental["scope"].update(range="incremental", previous_export_id=UUID_V7)
     assert valid("manifest", incremental)
-    incremental["chain"]["base"] = "abc"
-    assert not valid("manifest", incremental)
-
-
-def test_only_a_filtered_export_omits_chained_records():
-    assert valid("manifest", manifest_with("chain", length=5, omitted=3))
-
-    unfiltered = manifest_with("chain", length=5, omitted=3)
-    del unfiltered["scope"]["filter"]
-    assert not valid("manifest", unfiltered)
-    unfiltered["chain"]["omitted"] = 0
-    assert valid("manifest", unfiltered)
 
 
 def test_filtered_export_holds_records_only():
@@ -194,253 +186,288 @@ def test_unfiltered_incremental_export_may_include_content():
     assert valid("manifest", incremental)
 
 
-def test_chain_entry_is_a_chain_hash_or_the_body_digest_of_an_omitted_record():
-    assert valid("chain", {"hash": DIGEST})
-    assert valid("chain", {"omitted": DIGEST})
+LINE = {"start": 4, "count": 2, "hash": DIGEST}
+
+
+def test_tree_line_has_a_start_a_count_and_a_hash():
+    assert valid("tree", LINE)
+    assert valid("tree", {**LINE, "start": 0})
+    for field in LINE:
+        assert not valid("tree", {k: v for k, v in LINE.items() if k != field})
 
 
 @pytest.mark.parametrize(
-    "entry",
+    "fields",
     [
-        {},
+        {"start": -1},
+        {"start": 1.5},
+        {"start": "4"},
+        {"count": 0},
+        {"count": None},
         {"hash": "abc"},
         {"hash": None},
-        {"hash": DIGEST, "note": "x"},
-        {"omitted": 3},
-        {"omitted": "abc"},
-        {"omitted": DIGEST, "hash": DIGEST},
-        {"omitted": DIGEST, "note": "x"},
-        {"omitted": DIGEST + "\n"},
+        {"hash": DIGEST + "\n"},
+        {"note": "x"},
     ],
 )
-def test_chain_entry_rejects_a_malformed_line(entry):
-    assert not valid("chain", entry)
+def test_tree_line_rejects_a_malformed_line(fields):
+    assert not valid("tree", {**LINE, **fields})
+
+
+CHECKPOINT = {
+    "spec_version": "0.1",
+    "cell_id": UUID_V7,
+    "created_at": "2026-12-15T10:00:00+09:00",
+    "size": 15,
+    "root": DIGEST,
+}
+
+
+def test_checkpoint_has_exactly_its_five_fields():
+    assert valid("checkpoint", CHECKPOINT)
+    assert valid("checkpoint", {**CHECKPOINT, "size": 0})
+    for field in CHECKPOINT:
+        partial = {key: value for key, value in CHECKPOINT.items() if key != field}
+        assert not valid("checkpoint", partial)
+    for wrong in (
+        {"spec_version": "0.2"},
+        {"cell_id": "cell-1"},
+        {"created_at": "2026-12-15"},
+        {"size": -1},
+        {"root": "abc"},
+        {"note": "x"},
+    ):
+        assert not valid("checkpoint", {**CHECKPOINT, **wrong})
 
 
 def test_example_export_describes_the_example_records():
     found = manifest()
-    chained = [example("event"), example("tombstone")]
+    records = [example(name) for name in RECORD_TYPES]
 
     assert found["cell_id"] == example("source")["cell_id"]
     assert found["record_counts"] == dict.fromkeys(RECORD_TYPES, 1)
-    assert all(valid("chain", line) for line in chain_lines())
-    assert chain_lines() == [{"hash": chain_hash(record)} for record in chained]
-    assert found["chain"]["head"] == chain_hash(example("tombstone"))
-    assert chain_problems(found, chain_lines(), chained) == []
+    assert all(valid("tree", line) for line in example_lines())
+    assert len(example_lines()) == 4
+    assert tree_problems(found, example_lines(), records) == []
 
 
-# The tests below build exports of a made-up chain and run the reader's check
-# of spec section 6.4 on them.
+def test_example_records_are_in_time_order():
+    records = sorted(map(example, RECORD_TYPES), key=lambda record: record["seq"])
+    # The example records all have the same offset and whole seconds.
+    for before, after in pairwise(records):
+        assert before["recorded_at"] <= after["recorded_at"]
 
 
-def events(count: int, previous: str | None = None) -> list[dict]:
-    """Return count Events that follow one another in the chain."""
+# The tests below build exports of a made-up cell and run the reader's check of
+# spec section 6.4 on them.
+
+
+def events(count: int) -> list[dict]:
+    """Return the records of a cell that has written count Events."""
     found = []
     for number in range(count):
         record = example("event")
-        record["id"] = str(uuid.uuid5(uuid.UUID(UUID_V5), f"event:{previous}:{number}"))
-        record["prev_hash"] = previous
+        record["id"] = str(uuid.uuid5(uuid.UUID(UUID_V5), f"event:{number}"))
+        record |= {"seq": number, "salt": f"{number:064x}"}
         found.append(record)
-        previous = chain_hash(record)
     return found
 
 
 def export_of(
-    records: list[dict], omit: tuple[int, ...] = (), base: str | None = None
+    records: list[dict], omit: tuple[int, ...] = (), base: int = 0
 ) -> tuple[dict, list[dict], list[dict]]:
-    """Return the manifest, chain lines and kept records of an honest export."""
-    kept = [record for number, record in enumerate(records) if number not in omit]
-    lines = [
-        {"omitted": body_digest(record)}
-        if number in omit
-        else {"hash": chain_hash(record)}
-        for number, record in enumerate(records)
-    ]
+    """Return the manifest, tree lines and kept records of an honest export.
+
+    records are all those that the cell has written.
+    """
+    kept = [r for r in records if r["seq"] >= base and r["seq"] not in omit]
+    leaves = [leaf_hash(record) for record in records]
     found = manifest()
-    found["record_counts"].update(event=len(kept), tombstone=0)
-    found["chain"] = {
-        "base": base,
-        "head": chain_hash(records[-1]) if records else base,
-        "length": len(records),
-        "omitted": len(omit),
-    }
+    found["record_counts"] = dict.fromkeys(RECORD_TYPES, 0) | {"event": len(kept)}
+    found["tree"] = {"base": base, "size": len(records), "root": tree_root(leaves)}
     if not omit:
         del found["scope"]["filter"]
-    if base is not None:
+    if base:
         found["scope"].update(range="incremental", previous_export_id=UUID_V7)
     assert valid("manifest", found)
-    return found, lines, kept
+    return found, tree_lines(leaves, base, {r["seq"] for r in kept}), kept
 
 
+def test_the_tree_of_five_records_is_the_one_that_the_spec_draws():
+    a, b, c, d, e = leaves = [leaf_hash(record) for record in events(5)]
+    left = parent_hash(parent_hash(a, b), parent_hash(c, d))
+
+    assert tree_root(leaves) == parent_hash(left, e)
+    assert tree_root(leaves[:1]) == a
+
+
+def test_the_lines_of_the_small_export_in_the_spec():
+    _, lines, _ = export_of(events(5), omit=(0, 1, 3, 4))
+
+    assert [(line["start"], line["count"]) for line in lines] == [
+        (0, 2),
+        (3, 1),
+        (4, 1),
+    ]
+
+
+def test_an_export_with_no_filter_needs_few_lines():
+    assert tree_nodes(0, 1000, set(range(1000))) == []
+    # One line for each power of two in the binary form of the base.
+    assert tree_nodes(13, 20, set(range(13, 20))) == [(0, 8), (8, 4), (12, 1)]
+    assert len(tree_nodes(2**12 - 1, 2**12, {2**12 - 1})) == 12
+
+
+def test_a_proof_of_one_record_has_the_number_of_lines_that_the_spec_gives():
+    assert len(tree_nodes(0, 1_000_000, {0})) == 25
+    assert len(tree_nodes(0, 1_000_000, {0, 400_000})) <= 17 * 2 + 8
+
+
+@pytest.mark.parametrize("base", [0, 1, 3, 4, 7])
 @pytest.mark.parametrize(
-    ("count", "omit"),
-    [(0, ()), (1, ()), (7, ()), (7, (0,)), (7, (6,)), (7, (1, 2, 3)), (7, (1, 3, 5))],
+    "omit", [(), (0,), (6,), (1, 2, 3), (1, 3, 5), tuple(range(7))]
 )
-def test_honest_export_passes_the_chain_check(count, omit):
-    assert chain_problems(*export_of(events(count), omit)) == []
+def test_honest_export_passes_the_check_of_the_tree(base, omit):
+    assert tree_problems(*export_of(events(7), omit, base)) == []
 
 
-def test_honest_incremental_export_passes_with_or_without_new_records():
-    first = events(3)
-    base = chain_hash(first[-1])
+def test_the_export_of_an_empty_cell_passes():
+    found, lines, kept = export_of([])
 
-    assert chain_problems(*export_of(events(4, previous=base), base=base)) == []
-    assert chain_problems(*export_of([], base=base)) == []
+    assert found["tree"] == {"base": 0, "size": 0, "root": tree_root([])}
+    assert tree_problems(found, lines, kept) == []
 
 
-def test_reordering_the_kept_records_around_omitted_ones_fails():
+def test_swapping_two_records_fails():
     found, lines, kept = export_of(events(7), omit=(1, 3, 5))
-    reordered = [lines[0], lines[3], lines[4], lines[1], lines[2], lines[5], lines[6]]
+    kept[0]["seq"], kept[1]["seq"] = kept[1]["seq"], kept[0]["seq"]
 
-    assert sorted(map(str, reordered)) == sorted(map(str, lines))
-    assert chain_problems(found, reordered, kept)
+    assert tree_problems(found, lines, kept) == ["the root is not tree.root"]
 
 
-def test_forged_records_before_an_omitted_record_fail():
+@pytest.mark.parametrize("field", ["action", "recorded_at", "salt", "labels"])
+def test_changing_a_record_fails(field):
     found, lines, kept = export_of(events(7), omit=(5,))
-    forged = events(5)
-    for record in forged:
-        record["action"] = "approved"
-    forged = events_relinked(forged)
-    forged_lines = [{"hash": chain_hash(record)} for record in forged] + lines[5:]
+    kept[2][field] = {"x-new": "1"} if field == "labels" else f"{kept[2][field]}0"
 
-    assert chain_problems(found, forged_lines, forged + kept[5:])
+    assert tree_problems(found, lines, kept) == ["the root is not tree.root"]
 
 
-def events_relinked(records: list[dict]) -> list[dict]:
-    """Return the records with each prev_hash set to the chain hash before it."""
-    previous = None
-    for record in records:
-        record["prev_hash"] = previous
-        previous = chain_hash(record)
-    return records
-
-
-def test_adding_removing_or_changing_an_omitted_line_fails():
+def test_adding_removing_or_changing_a_line_fails():
     found, lines, kept = export_of(events(7), omit=(1, 2, 3))
+    wrong_lines = ["the lines are not those of section 6.4"]
 
-    phantom = [*lines[:2], {"omitted": DIGEST}, *lines[2:]]
-    assert chain_problems(found, phantom, kept)
-    assert chain_problems(found, [*lines[:2], *lines[3:]], kept)
-    changed_line = [*lines[:2], {"omitted": DIGEST}, *lines[3:]]
-    assert chain_problems(found, changed_line, kept)
+    assert [(line["start"], line["count"]) for line in lines] == [(1, 1), (2, 2)]
+    assert tree_problems(found, lines[1:], kept) == wrong_lines
+    assert tree_problems(found, lines[::-1], kept) == wrong_lines
+    assert tree_problems(found, [*lines, lines[-1]], kept) == wrong_lines
+    split = [lines[0], {**lines[1], "count": 1}, {**lines[1], "start": 3, "count": 1}]
+    assert tree_problems(found, split, kept) == wrong_lines
+    changed = [lines[0], {**lines[1], "hash": OTHER_DIGEST}]
+    assert tree_problems(found, changed, kept) == ["the root is not tree.root"]
 
 
-def test_changing_the_counts_to_match_a_phantom_omitted_line_still_fails():
+def test_claiming_one_more_record_that_was_left_out_fails():
     found, lines, kept = export_of(events(7), omit=(1, 2, 3))
-    phantom = [*lines[:2], {"omitted": DIGEST}, *lines[2:]]
-    found["chain"].update(length=8, omitted=4)
+    found["tree"]["size"] = 8
+    lines.append({"start": 7, "count": 1, "hash": DIGEST})
 
-    assert chain_problems(found, phantom, kept)
+    assert tree_problems(found, lines, kept) == ["the root is not tree.root"]
 
 
-def test_omitted_line_in_an_export_with_no_filter_fails():
+def test_leaving_out_a_record_in_an_export_with_no_filter_fails():
     found, lines, kept = export_of(events(3), omit=(1,))
     del found["scope"]["filter"]
 
-    assert "an export with no filter has omitted lines" in chain_problems(
-        found, lines, kept
-    )
+    assert tree_problems(found, lines, kept) == [
+        "an export with no filter lacks a record"
+    ]
 
 
-def test_full_export_that_starts_after_the_beginning_of_the_chain_fails():
-    first = events(3)
-    base = chain_hash(first[-1])
-    found, lines, kept = export_of(events(2, previous=base), base=base)
+def test_full_export_that_starts_after_position_0_fails():
+    found, lines, kept = export_of(events(5), base=3)
     found["scope"] = {"range": "full", "content": "omitted"}
 
-    assert "a full export has a chain.base" in chain_problems(found, lines, kept)
+    assert tree_problems(found, lines, kept) == ["a full export has a tree.base"]
 
 
-def test_record_problems_fail_the_chain_check():
+def test_a_record_twice_fails():
     found, lines, kept = export_of(events(4))
 
-    assert chain_problems(found, lines, [*kept, kept[2]])  # a record twice
-    assert chain_problems(found, lines, kept[:3])  # a line with no record
-    assert chain_problems(found, lines[:3], kept)  # a record on no line
-    edited = copy.deepcopy(kept)
-    edited[1]["action"] = "approved"
-    assert chain_problems(found, lines, edited)  # a record changed afterwards
-    assert chain_problems(found, [lines[1], lines[0], *lines[2:]], kept)  # swapped
-
-
-def test_chained_record_on_no_line_fails_on_that_check_alone():
-    found, lines, kept = export_of(events(4))
-    stray = events(1, previous=OTHER_DIGEST)
-
-    assert chain_problems(found, lines, kept + stray) == [
-        "1 chained records are on no line"
+    assert tree_problems(found, lines, [*kept, kept[2]]) == [
+        "two records have the same seq"
     ]
 
 
-def test_wrong_length_fails_on_that_check_alone():
-    found, lines, kept = export_of(events(4))
-    found["chain"]["length"] += 1
-    found["record_counts"]["event"] += 1
+def test_a_record_at_a_position_that_the_export_does_not_cover_fails():
+    found, lines, kept = export_of(events(6), base=2)
+    uncovered = ["a seq is not one that the export covers"]
 
-    assert chain_problems(found, lines, kept) == [
-        "the number of lines is not chain.length"
+    late = [*kept, {**kept[-1], "seq": 6}]
+    assert tree_problems(found, lines, late) == uncovered
+    early = [*kept, {**kept[-1], "seq": 1}]
+    assert tree_problems(found, lines, early)[0] == uncovered[0]
+
+
+def test_incremental_export_must_start_where_the_export_before_ended():
+    records = events(7)
+    first, _, _ = export_of(records[:3])
+    honest = export_of(records, base=3)
+
+    assert tree_problems(*honest, previous_manifest=first) == []
+
+    # The same export without its first two records.
+    shortened = export_of(records, base=5)
+    assert tree_problems(*shortened) == []
+    assert tree_problems(*shortened, previous_manifest=first) == [
+        "tree.base is not the tree.size of the export before"
     ]
 
 
-def test_wrong_omitted_count_fails_on_that_check_alone():
+def test_incremental_export_of_a_rewritten_cell_fails():
+    records = events(7)
+    first, _, _ = export_of(records[:3])
+    records[1]["action"] = "approved"
+    rewritten = export_of(records, base=3)
+
+    assert tree_problems(*rewritten) == []
+    assert tree_problems(*rewritten, previous_manifest=first) == [
+        "the root before tree.base is not that of the export before"
+    ]
+
+
+@pytest.mark.parametrize("omit", [(), (2,), (0, 4), (4,), (0, 1, 2, 3, 4)])
+@pytest.mark.parametrize("base", [0, 2])
+def test_the_files_of_one_export_give_the_next_ones_lines(omit, base):
+    """Spec 6.4: no other record or hash is needed to go on with a series."""
+    records = events(8)
+    _, lines, kept = export_of(records[:5], omit, base)
+    known = {(line["start"], line["count"]): line["hash"] for line in lines}
+    known |= {(record["seq"], 1): leaf_hash(record) for record in kept}
+    for count in (1, 2):
+        for start in range(0, 8, 2 * count):
+            pair = known.get((start, count)), known.get((start + count, count))
+            if all(pair):
+                known[start, 2 * count] = parent_hash(*pair)
+
+    _, later, _ = export_of(records, omit, base=5)
+    for line in later:
+        if line["start"] < 5:
+            assert known[line["start"], line["count"]] == line["hash"]
+
+
+def test_taking_a_record_out_and_giving_its_hash_still_passes():
+    """Spec 6.4: the tree does not show which records the writer kept."""
     found, lines, kept = export_of(events(4), omit=(1,))
-    found["chain"]["omitted"] += 1
-    found["record_counts"]["event"] -= 1
+    [taken] = [record for record in kept if record["seq"] == 2]
+    kept.remove(taken)
+    lines.append({"start": 2, "count": 1, "hash": leaf_hash(taken)})
 
-    assert chain_problems(found, lines, kept) == [
-        "the number of omitted lines is not chain.omitted"
-    ]
+    assert tree_problems(found, lines, kept) == []
 
 
-def test_wrong_record_count_fails_on_that_check_alone():
+def test_wrong_root_fails():
     found, lines, kept = export_of(events(4))
-    found["record_counts"]["tombstone"] += 1
+    found["tree"]["root"] = OTHER_DIGEST
 
-    assert chain_problems(found, lines, kept) == [
-        "the record counts disagree with the chain summary"
-    ]
-
-
-def test_incremental_export_must_start_at_the_head_of_the_export_before():
-    first, _, _ = export_of(events(3))
-    base = first["chain"]["head"]
-    later = events(4, previous=base)
-    honest = export_of(later, base=base)
-
-    assert chain_problems(*honest, previous_manifest=first) == []
-
-    # The same export with its first two records dropped and base moved on.
-    moved_base = chain_hash(later[1])
-    shortened = export_of(later[2:], base=moved_base)
-    assert chain_problems(*shortened) == []
-    assert chain_problems(*shortened, previous_manifest=first) == [
-        "chain.base is not the chain.head of the export before"
-    ]
-
-    # An export that claims to start at the beginning of the chain.
-    restarted = export_of(events(2))
-    restarted[0]["scope"].update(range="incremental", previous_export_id=UUID_V7)
-    assert chain_problems(*restarted) == []
-    assert chain_problems(*restarted, previous_manifest=first) == [
-        "chain.base is not the chain.head of the export before"
-    ]
-
-
-def test_taking_a_record_out_and_giving_its_body_digest_still_passes():
-    """Spec 6.4: the chain does not show which records the writer kept."""
-    found, lines, kept = export_of(events(4), omit=(1,))
-    lines[2] = {"omitted": body_digest(kept[1])}
-    found["chain"]["omitted"] += 1
-    found["record_counts"]["event"] -= 1
-
-    assert chain_problems(found, lines, [kept[0], kept[2]]) == []
-
-
-def test_wrong_head_fails_the_chain_check():
-    found, lines, kept = export_of(events(4))
-    found["chain"]["head"] = OTHER_DIGEST
-
-    assert chain_problems(found, lines, kept) == [
-        "the last chain hash is not chain.head"
-    ]
+    assert tree_problems(found, lines, kept) == ["the root is not tree.root"]

@@ -5,6 +5,8 @@
   "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
   "occurred_at": "2026-11-06T17:00:00+09:00",
   "recorded_at": "2026-11-06T17:10:02+09:00",
+  "seq": 11,
+  "salt": "887a3b1a4da8da1c5b6e2b19a0724d23986ca78e2d623cbb6f121cbb54632eb7",
   "labels": { "confidentiality": "confidential" },
   "subject_id": "5b2ecb01-8ff9-5f31-bc35-ea1a65258d36",
   "statement": "見積書_v3 を先方に送付した。",

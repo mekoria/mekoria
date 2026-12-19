@@ -10,6 +10,8 @@ from typing import Any, TextIO
 from mekoria import __version__, schema
 from mekoria.errors import MekoriaError
 from mekoria.validate import Report, validate
+from mekoria.validate.checkpoint import read_checkpoint
+from mekoria.values import Limits, parse
 
 EXIT_CODES = {"valid": 0, "invalid": 1, "incomplete": 3}
 NO_RESULT = 2
@@ -95,13 +97,13 @@ def _add_validate(commands) -> None:
         "exports", nargs="+", metavar="EXPORT", help="the directory of an export"
     )
     command.add_argument(
-        "--head",
+        "--checkpoint",
         action="append",
         default=[],
-        metavar="EXPORT_ID=HASH",
+        metavar="FILE",
         help=(
-            "the cell's chain hash at the time of an export, if you have it from "
-            "somewhere else. Can be repeated."
+            "a JSON file with a checkpoint of the cell, if you have one from "
+            "somewhere else than the exports. Can be repeated."
         ),
     )
     command.add_argument(
@@ -116,18 +118,27 @@ def _add_validate(commands) -> None:
 
 
 def _validate(options: argparse.Namespace) -> int:
-    heads = {}
-    for text in options.head:
-        id, equals, digest = text.partition("=")
-        if not equals:
-            raise ValueError(f"--head {text} is not EXPORT_ID=HASH")
-        heads[id] = digest
-    report = validate(options.exports, heads=heads)
+    checkpoints = [_read_checkpoint(path) for path in options.checkpoint]
+    report = validate(options.exports, checkpoints=checkpoints)
     if options.json:
         _print_json(report.as_dict())
     else:
         _print_lines(_report_lines(report, None if options.all else SHOWN))
     return EXIT_CODES[report.result]
+
+
+def _read_checkpoint(path: str) -> dict[str, Any]:
+    """Return the JSON object of a file, with the path in the message of an error."""
+    limits = Limits()
+    with open(path, "rb") as file:
+        # One byte more than parse takes, so that it refuses a larger file.
+        data = file.read(limits.json_bytes + 1)
+    try:
+        value = parse(data, limits)
+        read_checkpoint(value)
+    except (MekoriaError, TypeError, ValueError) as error:
+        raise ValueError(f"{path}: {error}") from None
+    return value
 
 
 def _add_inspect(commands) -> None:
@@ -225,7 +236,7 @@ def _summary_lines(summary: dict[str, Any]) -> Iterator[str]:
     """Yield the lines of what inspect found for a person to read."""
     for export in summary["exports"]:
         manifest = export["manifest"]
-        scope, chain = manifest["scope"], manifest["chain"]
+        scope, tree = manifest["scope"], manifest["tree"]
         covers = scope["range"]
         if covers == "incremental":
             covers += f", after export {scope['previous_export_id']}"
@@ -242,11 +253,12 @@ def _summary_lines(summary: dict[str, Any]) -> Iterator[str]:
         is_included = scope["content"] == "included"
         yield f"  content     {'included' if is_included else 'omitted, records only'}"
         if "filter" in scope:
-            yield f"  left out    {_quoted(scope['filter']['description'])}"
+            held = sum(manifest["record_counts"].values())
+            number = _count(tree["size"] - tree["base"] - held, "record")
+            yield f"  left out    {number}: {_quoted(scope['filter']['description'])}"
         yield f"  records     {records or 'none'}"
-        if omitted := chain["omitted"]:
-            yield f"  chain       {chain['length']} records, {omitted} of them left out"
-        yield f"  chain head  {chain['head'] or 'none'}"
+        yield f"  tree size   {tree['size']}"
+        yield f"  tree root   {tree['root']}"
         yield ""
     sources, orphans = summary["sources"], summary["versions_without_document"]
     yield "Sources:" if sources or orphans else "Sources: none"

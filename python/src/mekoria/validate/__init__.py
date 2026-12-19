@@ -10,12 +10,13 @@ no network connection.
 """
 
 import os
-import re
 from collections.abc import Iterable, Mapping
+from typing import Any
 
 from mekoria.bag import MANIFEST
 from mekoria.errors import UnsupportedVersion
 from mekoria.validate.cell import by_cell, check_cell
+from mekoria.validate.checkpoint import read_checkpoint
 from mekoria.validate.content import check_content
 from mekoria.validate.export import Export, read_export
 from mekoria.validate.report import (
@@ -46,44 +47,44 @@ __all__ = [
 def validate(
     paths: Iterable[str | os.PathLike],
     *,
-    heads: Mapping[str, str] | None = None,
+    checkpoints: Iterable[Mapping[str, Any]] = (),
     limits: Limits | None = None,
 ) -> Report:
     """Validate one or more exports, each the directory of a bag.
 
-    heads gives the cell's chain hash at the time of an export, by `export_id`,
-    for a caller who has it from somewhere else. The check `chain-known-head`
-    compares it.
+    checkpoints are the JSON objects of section 3.6 of the spec, for a caller who
+    has them from somewhere else than the exports. The check `tree-checkpoint`
+    compares each one with the exports of its cell.
 
     Raises UnsupportedVersion if an export follows another version of the spec,
-    TypeError if paths is one path, and OSError if a file cannot be read. Raises
-    ValueError if there is no path, if a hash in heads is malformed, or if heads
-    names an export that was not given. When the manifest of an export cannot be
-    used, that export can be the one that heads names, and the report says that
-    `chain-known-head` was not made on it.
+    TypeError if paths is one path or checkpoints is one checkpoint, and OSError
+    if a file cannot be read. Raises ValueError if there is no path, if a
+    checkpoint does not follow the spec, or if no export is of its cell. When the
+    manifest of an export cannot be used, that export can be of the cell, and the
+    report says that `tree-checkpoint` was not made on it.
     """
     if isinstance(paths, str | os.PathLike):
         raise TypeError("paths is one path, not a list of paths")
+    if isinstance(checkpoints, Mapping):
+        raise TypeError("checkpoints is one checkpoint, not a list of them")
+    given = [read_checkpoint(value) for value in checkpoints]
     report = Recorder()
     limits = Limits() if limits is None else limits
     exports = [read_export(path, limits, report) for path in paths]
     if not exports:
         raise ValueError("no export was given")
-    heads = dict(heads or {})
     usable = [export for export in exports if export.manifest is not None]
-    for digest in heads.values():
-        if not re.fullmatch("sha512:[0-9a-f]{128}", digest):
-            raise ValueError(f"{digest} is not a chain hash: sha512: and 128 digits")
-    unknown = heads.keys() - {export.id for export in usable}
+    cells = {export.run_manifest["cell_id"] for export in usable}
+    unknown = {checkpoint.cell_id for checkpoint in given} - cells
     # An export with no usable manifest can be the one that was meant. The
-    # report says that chain-known-head was not made on it.
+    # report says that tree-checkpoint was not made on it.
     if unknown and len(usable) == len(exports):
-        raise ValueError(f"no export has the export_id {min(unknown)}")
+        raise ValueError(f"a checkpoint is of cell {min(unknown)}, and no export is")
 
     distinct = _distinct(usable, report)
     runs = []
     for chosen in _runs(distinct, report):
-        run = check_run(chosen, heads, report)
+        run = check_run(chosen, given, report)
         check_content(run, report)
         runs.append(run)
     for cell in by_cell(runs):
@@ -97,9 +98,9 @@ def validate(
 
 
 _RUN_CHECKS = (
-    *("reference-", "filter-", "chain-time", "relabel-target", "tombstone-"),
+    *("reference-", "filter-", "tree-time", "relabel-target", "tombstone-"),
     *("series-", "ocfl-", "content-", "cell-", "record-id-unique"),
-    *("version-numbers", "chain-known-head"),
+    *("version-numbers", "tree-checkpoint"),
 )
 
 

@@ -340,18 +340,13 @@ FILTERED = {"content": "omitted", "filter": {"description": "restricted records"
 
 def follows_the_rules(manifest: dict) -> bool:
     """Tell whether a manifest that its schema accepts follows the other rules."""
-    chain, counts = manifest["chain"], manifest["record_counts"]
-    held = counts["event"] + counts["tombstone"]
+    tree, counts = manifest["tree"], manifest["record_counts"]
+    covered, held = tree["size"] - tree["base"], sum(counts.values())
     return (
         manifest["cell_id"][14] == manifest["export_id"][14] == "7"
-        and chain["length"] - chain["omitted"] == held
-        and (
-            chain["head"] is not None
-            if chain["length"]
-            else chain["head"] == chain["base"]
-        )
+        and (held <= covered if "filter" in manifest["scope"] else held == covered)
         and manifest["scope"].get("previous_export_id") != manifest["export_id"]
-        and all(count < 2**53 for count in [*counts.values(), chain["length"]])
+        and all(count < 2**53 for count in [*counts.values(), tree["size"]])
     )
 
 
@@ -367,51 +362,45 @@ def check_agreement(manifest: dict) -> bool:
     return expected
 
 
-LENGTH = MANIFEST["chain"]["length"]
+COUNTS = MANIFEST["record_counts"]
+SIZE = MANIFEST["tree"]["size"]
+LATER = {"base": 5, "size": SIZE + 5}
 
 
 @pytest.mark.parametrize(
     ("manifest", "accepted"),
     [
         (manifest_with(), True),
-        (manifest_with(scope=INCREMENTAL, chain={"base": DIGEST}), True),
+        (manifest_with(scope=INCREMENTAL, tree=LATER), True),
         (manifest_with(scope=INCREMENTAL), True),
         (manifest_with(scope={"range": "incremental"}), False),
         (manifest_with(scope={"previous_export_id": UUID_V7}), False),
         (manifest_with(scope=FILTERED), True),
         (manifest_with(scope={**FILTERED, "content": "included"}), False),
-        (manifest_with(chain={"base": DIGEST}), False),
-        (manifest_with(chain={"head": None}), False),
+        (manifest_with(tree=LATER), False),
+        (manifest_with(tree={"root": None}), False),
         (
             manifest_with(
                 scope={**INCREMENTAL, "previous_export_id": MANIFEST["export_id"]}
             ),
             False,
         ),
-        (manifest_with(chain={"length": LENGTH + 1, "omitted": 1}), False),
-        (
-            manifest_with(scope=FILTERED, chain={"length": LENGTH + 1, "omitted": 1}),
-            True,
-        ),
-        (manifest_with(chain={"length": LENGTH + 1}), False),
-        (manifest_with(chain={"length": float(LENGTH)}), True),
+        (manifest_with(tree={"size": SIZE + 1}), False),
+        (manifest_with(scope=FILTERED, tree={"size": SIZE + 1}), True),
+        (manifest_with(tree={"size": SIZE - 1}), False),
+        (manifest_with(scope=FILTERED, tree={"size": SIZE - 1}), False),
+        (manifest_with(scope=INCREMENTAL, tree={"base": 5}), False),
+        (manifest_with(scope=INCREMENTAL, tree={"base": SIZE + 1}), False),
+        (manifest_with(tree={"size": float(SIZE)}), True),
         (manifest_with(record_counts={"source": 1.5}), False),
         (manifest_with(record_counts={"source": True}), False),
         (manifest_with(record_counts={"source": -1}), False),
         (manifest_with(export_id=UUID_V5), False),
         (manifest_with(cell_id=UUID_V5), False),
         (manifest_with(actor_id=None), False),
+        (manifest_with(tree={"size": 0}), False),
         (
-            manifest_with(
-                chain={"length": 0}, record_counts={"event": 0, "tombstone": 0}
-            ),
-            False,
-        ),
-        (
-            manifest_with(
-                chain={"length": 0, "head": None},
-                record_counts={"event": 0, "tombstone": 0},
-            ),
+            manifest_with(tree={"size": 0}, record_counts=dict.fromkeys(COUNTS, 0)),
             True,
         ),
     ],
@@ -424,8 +413,8 @@ def test_manifest_agrees_with_the_schema_on_changed_ones():
     rng = random.Random(5)
     starts = [
         manifest_with(),
-        manifest_with(scope=INCREMENTAL, chain={"base": DIGEST}),
-        manifest_with(scope=FILTERED, chain={"length": LENGTH + 1, "omitted": 1}),
+        manifest_with(scope=INCREMENTAL, tree=LATER),
+        manifest_with(scope=FILTERED, tree={"size": SIZE + 1}),
     ]
     pool = [container[key] for start in starts for container, key in places(start)]
     changed = (mutate(rng.choice(starts), pool, rng) for _ in range(3000))
@@ -690,7 +679,7 @@ def test_reader_agrees_with_the_validator_on_faults(function, checks, tmp_path):
     """What the reader reads has none of the faults that it looks for."""
     for path in function(scene(tmp_path)):
         try:
-            assert list(Export(path).records())
+            list(Export(path).records())
         except (ExportError, LimitReached, UnsupportedVersion):
             assert validate([path]).result != "valid"
             continue

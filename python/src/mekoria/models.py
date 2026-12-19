@@ -35,14 +35,14 @@ from pydantic_core import core_schema
 
 from mekoria.errors import LimitReached
 from mekoria.rules import broken_rules
+from mekoria.tree import leaf_hash, to_text
 from mekoria.values import (
+    MAX_INTEGER,
     Limits,
-    body_digest,
     canonical,
     check_i_json,
     instant,
     is_real_date,
-    next_chain_hash,
     parse,
 )
 
@@ -151,6 +151,13 @@ def _distinct(values: tuple) -> tuple:
     return values
 
 
+def _whole(value: Any) -> Any:
+    # JSON has one kind of number, and the schemas take 1.0 for an integer.
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
 # A type has one pattern. Pydantic keeps only the last one if there are two.
 Uuid = Annotated[str, Field(pattern=f"^{_UUID}$")]
 CellId = Annotated[str, Field(pattern=f"^{_UUID_V7}$")]
@@ -166,6 +173,7 @@ Timestamp = Annotated[
     AfterValidator(_timestamp),
 ]
 Digest = Annotated[str, Field(pattern="^sha512:[0-9a-f]{128}$")]
+Count = Annotated[int, BeforeValidator(_whole), Field(ge=0, le=MAX_INTEGER)]
 Salt = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 Name = Annotated[str, Field(pattern="^[a-z][a-z0-9_]*$")]
 Text = Annotated[str, Field(min_length=1), AfterValidator(_text)]
@@ -422,6 +430,9 @@ class Record(_Object):
     cell_id: CellId
     occurred_at: Timestamp
     recorded_at: Timestamp
+    seq: Count
+    """The record's position in the cell's record tree (section 3.5)."""
+    salt: Salt
     labels: Labels
 
     @classmethod
@@ -457,20 +468,9 @@ class Record(_Object):
         """Return the record as one line of a records file, with no line feed."""
         return json.dumps(self.to_dict(), ensure_ascii=False, separators=(",", ":"))
 
-
-class _Chained(Record):
-    """A record of the cell's hash chain (section 3.5)."""
-
-    prev_hash: Digest | None
-    salt: Salt
-
-    def body_digest(self) -> str:
-        """Return the digest of the record without its `prev_hash`."""
-        return body_digest(self.to_dict())
-
-    def chain_hash(self) -> str:
-        """Return the hash that the next record of the chain has as `prev_hash`."""
-        return next_chain_hash(self.prev_hash, self.body_digest())
+    def leaf_hash(self) -> str:
+        """Return the hash that the record has in the record tree (section 3.5)."""
+        return to_text(leaf_hash(self.to_dict()))
 
 
 class Connector(_Object):
@@ -608,7 +608,7 @@ class LabelChanges(_Object):
         return self
 
 
-class Event(_Chained):
+class Event(Record):
     """Something a person did, or a change to a record's labels (section 4.5)."""
 
     type: Literal["event"] = "event"
@@ -693,7 +693,7 @@ class Policy(_Object):
         return self
 
 
-class Tombstone(_Chained):
+class Tombstone(Record):
     """The deliberate destruction of a Version's content (section 4.8)."""
 
     type: Literal["tombstone"] = "tombstone"

@@ -7,18 +7,17 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, TypeVar, overload
 
-from mekoria.bag import CHAIN, MANIFEST, Bag, content_name
+from mekoria.bag import MANIFEST, TREE, Bag, content_name
 from mekoria.errors import (
     ContentUnavailable,
     ExportError,
     LimitReached,
     UnsupportedVersion,
 )
-from mekoria.export.manifest import ChainLine, Manifest
+from mekoria.export.manifest import Manifest, TreeLine
 from mekoria.models import (
     MODELS,
     Embedded,
-    Event,
     Fingerprint,
     Record,
     Referenced,
@@ -29,7 +28,8 @@ from mekoria.models import (
     short_message,
 )
 from mekoria.schema import SPEC_VERSION
-from mekoria.values import Limits, canonical, instant, next_chain_hash, sha512
+from mekoria.tree import Piece, Stack, from_text, leaf_hash, to_text
+from mekoria.values import Limits, canonical, instant, sha512
 
 R = TypeVar("R", bound=Record)
 T = TypeVar("T")
@@ -85,9 +85,9 @@ class Export:
     one line at a time, when they are asked for.
 
     Reading checks each record alone and against the manifest, and that each file
-    has as many records as the manifest gives. `chained` also checks the hash
-    chain. Nothing here checks the checksums of the bag, or compares one record
-    with another in any other way. `mekoria.validate` does.
+    has as many records as the manifest gives. Nothing here checks the checksums
+    of the bag or the record tree, or compares one record with another.
+    `mekoria.validate` does.
 
     Raises ExportError if the manifest does not follow the spec,
     UnsupportedVersion if the export follows another version of it, LimitReached
@@ -144,7 +144,8 @@ class Export:
     def records(self, kind: type[Record] = Record) -> Iterator[Record]:
         """Yield the records of one type, such as `Version`, or all of them.
 
-        The order of the records has no meaning. Raises ExportError at the first
+        The order in which they come has no meaning: the `seq` of each record gives
+        the order in which the cell wrote them. Raises ExportError at the first
         line that does not follow the spec, and LimitReached at one over a limit.
         A file with too few or too many records raises ExportError at its end.
         """
@@ -154,12 +155,16 @@ class Export:
         return (record for name in names for record in self._read_records(name))
 
     def _read_records(self, record_type: str) -> Iterator[Record]:
+        tree = self.manifest.tree
+
         def read(line: bytes) -> Record:
             record = read_record(line, self._bag.limits)
             if record.type != record_type:
                 raise ValueError(f"it is a record of type {record.type}")
             if record.cell_id != self.manifest.cell_id:
                 raise ValueError("its cell_id is not that of the export")
+            if not tree.base <= record.seq < tree.size:
+                raise ValueError("its seq is not one that the export covers")
             recorded = instant(record.recorded_at)
             if recorded > self._created:
                 raise ValueError(
@@ -217,85 +222,32 @@ class Export:
             lambda: frozenset(found.target_id for found in self.records(Tombstone)),
         )
 
-    def chained(
-        self, only: Callable[[Event | Tombstone], bool] | None = None
-    ) -> Iterator[Event | Tombstone]:
-        """Yield the Events and the Tombstones in the order of the hash chain.
+    def _stack(self) -> Stack:
+        """Return the nodes of the record tree that cover what the cell had written.
 
-        This first checks `chain.jsonl` as section 6.4 says: each line is the
-        record after the one before, no record is earlier than one before it, and
-        the lines agree with the manifest. It yields nothing if a check fails. A
-        filtered export has lines without a record, and this yields nothing for
-        them.
-
-        It reads every record before it yields the first one, and keeps them in
-        memory until the last one is yielded: about 3 kB for a small record, and
-        more for a larger one. With only, it yields and keeps those for which only
-        returns True, and each other record takes about 0.7 kB. The check is
-        still of them all.
-
-        Raises ExportError where the chain does not follow the spec, TypeError if
-        only returns something other than True or False, and what `records`
-        raises.
+        The writer makes the next export from them. This reads every record and
+        `tree.jsonl`. Raises ExportError if they do not give the root of the
+        manifest, and what `records` raises.
         """
 
-        def keep(record: Event | Tombstone) -> Event | Tombstone | None:
-            if only is None:
-                return record
-            answer = only(record)
-            if not isinstance(answer, bool):
-                raise TypeError(f"only returned {answer!r}, which is not a bool")
-            return record if answer else None
+        def read(text: bytes) -> Piece:
+            line = read_object(TreeLine, text, self.limits)
+            return Piece(line.start, line.count, from_text(line.hash))
 
-        yield from self._chain(keep)
-
-    def _chain(self, keep: Callable[[Event | Tombstone], T | None]) -> list[T]:
-        """Check the chain, and return what keep returns for each Event and
-        Tombstone, without the None values, in the order of the chain.
-
-        Only what keep returns stays in memory, with two hashes for each record.
-        """
-        waiting: dict[str, tuple[str | None, int, T | None]] = {}
-        for kind in (Event, Tombstone):
-            for record in self.records(kind):
-                times = instant(record.recorded_at)
-                waiting[record.chain_hash()] = (record.prev_hash, times, keep(record))
-        chain = self.manifest.chain
-        previous, latest, length, omitted = chain.base, None, 0, 0
-        found: list[T] = []
-
-        def read(text: bytes) -> None:
-            nonlocal previous, latest, length, omitted
-            line = read_object(ChainLine, text, self.limits)
-            length += 1
-            if line.omitted is not None:
-                omitted += 1
-                previous = next_chain_hash(previous, line.omitted)
-                return
-            if line.hash not in waiting:
-                raise ValueError("no record left has this chain hash")
-            before, recorded, kept = waiting.pop(line.hash)
-            if before != previous:
-                message = "the prev_hash of its record is not the hash before it"
-                raise ValueError(message)
-            if latest is not None and recorded < latest:
-                raise ValueError("its record is earlier than one before it")
-            previous, latest = line.hash, recorded
-            if kept is not None:
-                found.append(kept)
-
-        for _ in self._read_lines(CHAIN, read):
-            pass
-        # The manifest's numbers agree with the number of Events and Tombstones, so
-        # no record is left if the lines agree with them.
-        if (length, omitted) != (chain.length, chain.omitted):
-            message = f"it has {length} lines, {omitted} of them omitted, and the "
-            message += f"manifest gives {chain.length} and {chain.omitted}"
-            raise ExportError(f"{self._place(CHAIN)}: {message}")
-        if previous != chain.head:
-            message = "its last chain hash is not the chain.head of the manifest"
-            raise ExportError(f"{self._place(CHAIN)}: {message}")
-        return found
+        pieces = list(self._read_lines(TREE, read))
+        for record in self.records():
+            pieces.append(Piece(record.seq, 1, leaf_hash(record.to_dict())))
+        stack, end = Stack(), 0
+        for piece in sorted(pieces):
+            if piece.start != end:
+                break
+            stack.add(piece)
+            end = piece.end
+        tree = self.manifest.tree
+        if end != tree.size or to_text(stack.root()) != tree.root:
+            message = "it and the records do not give the tree.root of the manifest"
+            raise ExportError(f"{self._place(TREE)}: {message}")
+        return stack
 
     # The three methods below read the export's Versions on the first call, and two
     # of them its Tombstones.

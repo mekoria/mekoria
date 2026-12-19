@@ -24,15 +24,8 @@
       "pattern": "^sha512:[0-9a-f]{128}$",
       "maxLength": 135
     },
-    "prev_hash": {
-      "description": "The chain hash of the record just before this one in the cell's hash chain, or null for the first record of the chain.",
-      "oneOf": [
-        { "$ref": "#/$defs/digest" },
-        { "type": "null" }
-      ]
-    },
     "salt": {
-      "description": "32 random bytes as 64 lowercase hexadecimal digits, drawn anew for each chained record. It keeps the record's body digest from confirming a guess at the record.",
+      "description": "32 random bytes as 64 lowercase hexadecimal digits, drawn anew for each record. It keeps the record's leaf hash from confirming a guess at the record.",
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
       "maxLength": 64
@@ -137,6 +130,12 @@
           "description": "When the cell wrote the record.",
           "$ref": "#/$defs/timestamp"
         },
+        "seq": {
+          "description": "The record's position in the cell's record tree, counted from 0.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "salt": { "$ref": "#/$defs/salt" },
         "labels": { "$ref": "#/$defs/labels" }
       },
       "required": [
@@ -146,6 +145,8 @@
         "cell_id",
         "occurred_at",
         "recorded_at",
+        "seq",
+        "salt",
         "labels"
       ]
     }

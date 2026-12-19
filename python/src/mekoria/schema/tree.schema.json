@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekoria.dev/spec/v0.1/schema/tree.schema.json",
+  "title": "Tree line",
+  "description": "One line of data/tree.jsonl in an export: the hash of a node of the cell's record tree that covers no record in the export.",
+  "type": "object",
+  "properties": {
+    "start": {
+      "description": "The first position that the node covers.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "count": {
+      "description": "The number of positions that the node covers. A power of two.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "hash": {
+      "description": "The node's hash. For a node that covers one position, the leaf hash of its record.",
+      "$ref": "common.schema.json#/$defs/digest"
+    }
+  },
+  "required": ["start", "count", "hash"],
+  "additionalProperties": false
+}

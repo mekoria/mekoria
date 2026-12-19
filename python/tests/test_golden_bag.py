@@ -14,9 +14,7 @@ from golden_bag import GOLDEN_BAG, build
 from spec_support import (
     RECORD_TYPES,
     SPEC,
-    body_digest,
-    chain_problems,
-    next_chain_hash,
+    tree_problems,
     validator,
 )
 from spec_tables import table_references, values
@@ -158,7 +156,7 @@ def test_the_bag_holds_only_the_files_of_the_layout():
     }
     assert {name for name in files(DATA) if not name.startswith("ocfl/")} == {
         "manifest.json",
-        "chain.jsonl",
+        "tree.jsonl",
         "context.jsonld",
         *(f"records/{name}.jsonl" for name in RECORD_TYPES),
     }
@@ -270,10 +268,10 @@ def test_a_duplicate_has_the_bytes_of_the_version_it_duplicates():
     assert stored(subject) == stored(duplicated) is not None
 
 
-def test_the_hash_chain_is_whole_and_in_time_order():
-    chained = RECORDS["event"] + RECORDS["tombstone"]
-    chain = lines("chain.jsonl")
-    assert chain_problems(MANIFEST, chain, chained) == []
+def test_the_record_tree_is_whole_and_in_time_order():
+    # A full export with no filter holds every record and needs no tree line.
+    assert lines("tree.jsonl") == []
+    assert tree_problems(MANIFEST, [], list(BY_ID.values())) == []
     # Every timestamp of the bag has the same offset and whole seconds, so the
     # order of the strings is the order of the times.
     times = [r[f] for r in BY_ID.values() for f in ("occurred_at", "recorded_at")]
@@ -281,12 +279,9 @@ def test_the_hash_chain_is_whole_and_in_time_order():
     assert all(len(t) == 25 and t.endswith("+09:00") for t in times)
     assert max(times) == MANIFEST["created_at"]
     assert all(r["occurred_at"] <= r["recorded_at"] for r in BY_ID.values())
-    recorded = {
-        next_chain_hash(r["prev_hash"], body_digest(r)): r["recorded_at"]
-        for r in chained
-    }
-    in_chain_order = [recorded[line["hash"]] for line in chain]
-    assert in_chain_order == sorted(in_chain_order)
+    in_order = sorted(BY_ID.values(), key=lambda record: record["seq"])
+    recorded = [record["recorded_at"] for record in in_order]
+    assert recorded == sorted(recorded)
 
 
 def test_the_tombstone_follows_the_retention_label():

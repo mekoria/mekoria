@@ -1,21 +1,12 @@
-"""The manifest.json of an export as a Pydantic model: spec sections 6.2 to 6.4."""
+"""The manifest of an export and what else is not a record, as Pydantic models: spec
+sections 3.6 and 6.2 to 6.4."""
 
-from typing import Annotated, Any, ClassVar, Literal, Self
+from typing import Annotated, ClassVar, Literal, Self
 
-from pydantic import BeforeValidator, Field, model_validator
+from pydantic import Field, model_validator
 
-from mekoria.models import CellId, Digest, Text, Timestamp, Uuid, _Object
-from mekoria.values import MAX_INTEGER, instant
-
-
-def _whole(value: Any) -> Any:
-    # JSON has one kind of number, and the schema takes 1.0 for an integer.
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return value
-
-
-Count = Annotated[int, BeforeValidator(_whole), Field(ge=0, le=MAX_INTEGER)]
+from mekoria.models import CellId, Count, Digest, Text, Timestamp, Uuid, _Object
+from mekoria.values import instant
 
 
 class Filter(_Object):
@@ -54,28 +45,48 @@ class RecordCounts(_Object):
     tombstone: Count
 
 
-class Chain(_Object):
-    """The part of the hash chain that an export covers (section 6.4)."""
+class Tree(_Object):
+    """The cell's record tree at the time of an export (section 6.2)."""
 
-    base: Digest | None
-    head: Digest | None
-    length: Count
-    omitted: Count
+    base: Count
+    """The first position that the export covers."""
+    size: Count
+    """The number of records that the cell had written. The export covers the
+    positions from base to size - 1."""
+    root: Digest
+    """The root of the tree over those records."""
 
 
-class ChainLine(_Object):
-    """One line of chain.jsonl: an Event or a Tombstone that the export covers."""
+class TreeLine(_Object):
+    """One line of tree.jsonl: a node of the tree that covers no record of the
+    export (section 6.4)."""
 
-    hash: Digest | None = None
-    """Its chain hash, if the export has it."""
-    omitted: Digest | None = None
-    """Its body digest, if a filter left it out."""
+    start: Count
+    count: Annotated[Count, Field(ge=1)]
+    hash: Digest
 
     @model_validator(mode="after")
-    def _check_one(self) -> Self:
-        if (self.hash is None) == (self.omitted is None):
-            raise ValueError("it needs either hash or omitted")
+    def _check_node(self) -> Self:
+        if self.count & (self.count - 1):
+            raise ValueError("its count is not a power of two")
+        if self.start % self.count:
+            raise ValueError("its start is not a multiple of its count")
         return self
+
+
+class Checkpoint(_Object):
+    """What a cell's record tree was at one time (section 3.6).
+
+    Keep one apart from the exports. `mekoria.validate` checks exports against it.
+    """
+
+    _is_one_line: ClassVar[bool] = False
+
+    spec_version: Literal["0.1"] = "0.1"
+    cell_id: CellId
+    created_at: Timestamp
+    size: Count
+    root: Digest
 
 
 class Manifest(_Object):
@@ -90,24 +101,31 @@ class Manifest(_Object):
     actor_id: Uuid | None = None
     scope: Scope
     record_counts: RecordCounts
-    chain: Chain
+    tree: Tree
 
     @model_validator(mode="after")
     def _check_parts(self) -> Self:
-        chain, counts = self.chain, self.record_counts
+        tree, held = self.tree, sum(dict(self.record_counts).values())
         if self.scope.previous_export_id == self.export_id:
             raise ValueError("scope.previous_export_id is the export itself")
-        if self.scope.range == "full" and chain.base is not None:
-            raise ValueError("chain.base is not null in a full export")
-        if chain.omitted and not self.scope.filter:
-            raise ValueError("chain.omitted is not 0 in an export without a filter")
-        if chain.length - chain.omitted != counts.event + counts.tombstone:
-            raise ValueError("record_counts disagree with chain.length and omitted")
-        if not chain.length and chain.head != chain.base:
-            raise ValueError("chain.head is not chain.base, and the chain is empty")
-        if chain.length and chain.head is None:
-            raise ValueError("chain.head is null, and the chain is not empty")
+        if self.scope.range == "full" and tree.base:
+            raise ValueError("tree.base is not 0 in a full export")
+        covered = tree.size - tree.base
+        if covered < 0:
+            raise ValueError("tree.base is higher than tree.size")
+        if held > covered or (held < covered and not self.scope.filter):
+            message = f"record_counts give {held} records, and tree covers {covered}"
+            raise ValueError(message)
         return self
+
+    def checkpoint(self) -> Checkpoint:
+        """Return the checkpoint that the export gives (section 3.6)."""
+        return Checkpoint(
+            cell_id=self.cell_id,
+            created_at=self.created_at,
+            size=self.tree.size,
+            root=self.tree.root,
+        )
 
     def cannot_follow(self, before: "Manifest") -> str | None:
         """Return why this export cannot be the next one after another in a
@@ -122,8 +140,11 @@ class Manifest(_Object):
             return "one of it and the export before has a filter"
         if self.scope.content != before.scope.content:
             return "its scope.content is not that of the export before"
-        if instant(self.created_at) < instant(before.created_at):
+        created, earlier = instant(self.created_at), instant(before.created_at)
+        if created < earlier:
             return "its created_at is earlier than that of the export before"
-        if self.chain.base != before.chain.head:
-            return "its chain.base is not the chain.head of the export before"
+        if self.tree.base != before.tree.size:
+            return "its tree.base is not the tree.size of the export before"
+        if created == earlier and self.tree.size != before.tree.size:
+            return "its created_at is that of the export before, and not its tree.size"
         return None

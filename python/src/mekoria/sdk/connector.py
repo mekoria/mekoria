@@ -4,6 +4,7 @@ import errno
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import stat
 import sys
@@ -256,8 +257,11 @@ class _Writing:
         """The number of embedded Versions of each Document that has one."""
         self.contents: dict[str, bytes | os.PathLike] = {}
         self.skipped: list[Skipped] = []
+        self.seq = 0
+        """The position of the next record in the cell's record tree."""
         now = time.time_ns()
         if series is not None:
+            self.seq = series.next_seq
             # Later than the last export, also if the clock went back
             # (section 3.5).
             now = max(now, instant(series.cut) - _UNIX_EPOCH + 1)
@@ -279,9 +283,17 @@ class _Writing:
     def _record(self, model: type[Record], id: str, **fields: Any) -> Record:
         fields.setdefault("occurred_at", self.now)
         fields.setdefault("labels", Labels())
-        record = model(id=id, cell_id=self.cell_id, recorded_at=self.now, **fields)
+        record = model(
+            id=id,
+            cell_id=self.cell_id,
+            recorded_at=self.now,
+            seq=self.seq,
+            salt=secrets.token_hex(32),
+            **fields,
+        )
         # The series is read with these limits in the next run.
         read_record(record.to_json().encode("utf-8"), self.limits)
+        self.seq += 1
         self._add(record)
         return record
 

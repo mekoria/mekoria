@@ -10,14 +10,13 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 from bag_writer import sha512, write_bag
-from spec_support import RECORD_TYPES, body_digest, chain_hash
+from spec_support import RECORD_TYPES, leaf_hash, tree_lines, tree_root
 
 SECOND = 10**9
 HOUR = 3600 * SECOND
 DAY = 24 * HOUR
 EPOCH = datetime(2026, 11, 1, tzinfo=UTC)
 TOKYO = timezone(timedelta(hours=9))
-CHAINED = ("event", "tombstone")
 
 
 def timestamp(time: int) -> str:
@@ -58,13 +57,11 @@ class HonestCell:
         self.cut = -1
         """The created_at of the last export."""
         self.records: dict[str, dict] = {}
-        self.times: dict[str, int] = {}
-        """The recorded_at of each record."""
+        """Every record in the order of its seq."""
         self.labels: dict[str, dict] = {}
         """The effective labels of each record."""
         self.until: dict[str, int] = {}
         """The delete_after of each retention policy that has one."""
-        self.chain: list[dict] = []
         self.content: dict[str, bytes] = {}
 
     def uuid7(self) -> str:
@@ -96,17 +93,15 @@ class HonestCell:
             "cell_id": self.id,
             "occurred_at": timestamp(self.clock if occurred is None else occurred),
             "recorded_at": timestamp(time),
+            "seq": len(self.records),
+            "salt": f"{self.random.getrandbits(256):064x}",
             "labels": labels or {},
             **fields,
         }
-        if record_type in CHAINED:
-            record["prev_hash"] = chain_hash(self.chain[-1]) if self.chain else None
-            record["salt"] = f"{self.random.getrandbits(256):064x}"
-            self.chain.append(record)
         assert record_id not in self.records
         self.records[record_id] = record
         self.labels[record_id] = record["labels"]
-        self.times[record_id] = self.latest = time
+        self.latest = time
         return record
 
     def source(self, account: str = "share") -> dict:
@@ -271,6 +266,17 @@ class HonestCell:
             policy=policy,
         )
 
+    def is_orphan(self, record: dict, held: set[str]) -> bool:
+        """Tell whether a filter that kept the record would leave out its parent."""
+        parent = {"version": "document_id", "document": "source_id"}
+        name = parent.get(record["type"])
+        return name is not None and record[name] not in held
+
+    def renumber(self) -> None:
+        """Give each record the seq of its place, after a test changed the order."""
+        for position, record in enumerate(self.records.values()):
+            record["seq"] = position
+
     def export(
         self,
         before: Export | None = None,
@@ -291,29 +297,21 @@ class HonestCell:
         created = self.cut = self.latest = max(self.clock, self.latest)
         series = before.series if before else []
         held = {record["id"] for export in series for record in export.records}
-        start = before.manifest["chain"]["length_so_far"] if before else 0
+        leaves = [leaf_hash(record) for record in self.records.values()]
+        base = before.manifest["tree"]["size"] if before else 0
         records = []
-        for record in self.records.values():
-            if record["type"] in CHAINED or record["id"] in held:
-                continue
-            if keep:
-                parent = {"version": "document_id", "document": "source_id"}
-                name = parent.get(record["type"])
-                is_old = before and self.times[record["id"]] <= before.created
-                is_orphan = name and record[name] not in held
-                if is_old or not is_kept(record) or is_orphan:
-                    continue
-            records.append(record)
-            held.add(record["id"])
-        lines = []
-        for record in self.chain[start:]:
-            needed = record["type"] == "tombstone" or record["action"] == "relabeled"
-            if not keep or is_kept(record) or (needed and record["target_id"] in held):
+        for record in list(self.records.values())[base:]:
+            changes = (
+                record["type"] == "tombstone" or record.get("action") == "relabeled"
+            )
+            if (
+                not keep
+                or (is_kept(record) and not self.is_orphan(record, held))
+                or (changes and record["target_id"] in held)
+            ):
                 records.append(record)
                 held.add(record["id"])
-                lines.append({"hash": chain_hash(record)})
-            else:
-                lines.append({"omitted": body_digest(record)})
+        lines = tree_lines(leaves, base, {record["seq"] for record in records})
 
         scope = {"range": "full"}
         if before:
@@ -331,12 +329,7 @@ class HonestCell:
                 name: sum(record["type"] == name for record in records)
                 for name in RECORD_TYPES
             },
-            "chain": {
-                "base": before.manifest["chain"]["head"] if before else None,
-                "head": chain_hash(self.chain[-1]) if self.chain else None,
-                "length": len(lines),
-                "omitted": sum("omitted" in line for line in lines),
-            },
+            "tree": {"base": base, "size": len(leaves), "root": tree_root(leaves)},
         }
         if actor:
             manifest["actor_id"] = actor["id"]
@@ -356,5 +349,4 @@ class HonestCell:
             earlier=[record for one in series for record in one.records],
             empty={record_id for one in series for record_id in one.empty},
         )
-        manifest["chain"]["length_so_far"] = len(self.chain)
         return export

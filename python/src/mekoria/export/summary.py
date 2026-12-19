@@ -17,8 +17,8 @@ def summarize(paths: Sequence[str | os.PathLike]) -> dict[str, Any]:
     Version and Tombstone, and no content. It raises what `Export`, `Series` and
     their `records` raise.
 
-    - `exports` has the path and the manifest of each export, in the order of the
-      series.
+    - `exports` has the path, the manifest and the checkpoint of each export, in the
+      order of the series.
     - `sources` has the number of Documents and Versions of each Source. If a
       Document is of a Source that is not in the exports, `kind` and `account` of
       that Source are null.
@@ -65,7 +65,11 @@ def summarize(paths: Sequence[str | os.PathLike]) -> dict[str, Any]:
 
     return {
         "exports": [
-            {"path": str(one.path), "manifest": one.manifest.to_dict()}
+            {
+                "path": str(one.path),
+                "manifest": one.manifest.to_dict(),
+                "checkpoint": one.manifest.checkpoint().to_dict(),
+            }
             for one in exports
         ],
         "sources": sorted(sources.values(), key=order),

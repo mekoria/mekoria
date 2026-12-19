@@ -9,10 +9,10 @@ import pytest
 from bag_writer import json_file, json_line, sha512
 from golden_bag import GOLDEN_BAG
 from honest_cell import DAY, HonestCell
-from spec_support import DIGEST, UUID_V7, body_digest
+from spec_support import UUID_V7
 from test_export import NOTES
 from test_validate import history, is_public
-from test_validate_faults import FAULTS, scene, series
+from test_validate_faults import FAULTS, later, scene, series
 
 from mekoria.export import (
     ContentState,
@@ -27,11 +27,9 @@ from mekoria.export import (
 from mekoria.models import Document, Event, Person, Tombstone, Version
 from mekoria.validate import validate
 
-CHAIN = "data/chain.jsonl"
-
 
 def labels_of(records: list[dict]) -> dict[str, dict]:
-    """Return the effective labels of records whose Events are in chain order."""
+    """Return the effective labels of records that are in the order of seq."""
     found = {record["id"]: dict(record["labels"]) for record in records}
     for record in records:
         if record.get("action") == "relabeled":
@@ -104,23 +102,13 @@ def test_every_series_that_follows_the_rules(seed, tmp_path):
         # What the cell needs to write the next export.
         assert read.cell_id == last.manifest["cell_id"]
         assert read.cut == last.manifest["created_at"]
-        assert read.chain_head == last.manifest["chain"]["head"]
+        assert read.next_seq == len(last.cell_records)
         gone = [
             {r["target_id"] for r in export.records if r["type"] == "tombstone"}
             for export in last.series
         ]
         assert read.destroyed() == set().union(*gone)
-        for export, written, targets in zip(
-            read.exports, last.series, gone, strict=True
-        ):
-            assert export.destroyed() == targets
-            # The test cell gives its Events and Tombstones in chain order.
-            chained = [record for record in written.records if "prev_hash" in record]
-            assert [record.to_dict() for record in export.chained()] == chained
-            some = export.chained(lambda record: isinstance(record, Tombstone))
-            assert [record.to_dict() for record in some] == [
-                record for record in chained if record["type"] == "tombstone"
-            ]
+        assert [export.destroyed() for export in read.exports] == gone
         found = {record.id: record for record in read.records()}
         assert {id: record.to_dict() for id, record in found.items()} == {
             record["id"]: record for record in records
@@ -169,10 +157,10 @@ def test_one_export_is_a_series():
     limits = Limits(json_depth=20)
     assert Series([GOLDEN_BAG], limits).limits is limits
     assert Series([GOLDEN_BAG], limits).exports[0].limits is limits
-    assert (read.cell_id, read.cut, read.chain_head) == (
+    assert (read.cell_id, read.cut, read.next_seq) == (
         export.manifest.cell_id,
         export.manifest.created_at,
-        export.manifest.chain.head,
+        export.manifest.tree.size,
     )
     assert read.destroyed() == export.destroyed()
     assert len(read.destroyed()) == len(list(export.records(Tombstone))) > 0
@@ -332,7 +320,7 @@ def test_exports_that_build_on_each_other(tmp_path):
         ),
         ("scope", {"content": "omitted"}, "its scope.content is not that"),
         (None, {"created_at": "2026-11-01T00:00:00Z"}, "its created_at is earlier"),
-        ("chain", {"base": DIGEST}, "its chain.base is not the chain.head"),
+        ("tree", {"base": 9, "size": 13}, "its tree.base is not the tree.size"),
     ],
 )
 def test_an_export_that_does_not_follow_the_one_before(
@@ -348,22 +336,33 @@ def test_an_export_that_does_not_follow_the_one_before(
 
 
 @pytest.mark.parametrize(
-    ("created_at", "is_earlier"),
+    ("created_at", "message", "message_without_records"),
     [
         # Each of the first three is earlier as text, and not as an instant.
-        ("2026-11-06T08:30:00Z", False),
-        ("2026-11-06T08:00:00.000000001Z", False),
-        ("2026-11-06T08:00:00Z", False),
-        ("2026-11-06T16:59:59.999999999+09:00", True),
+        ("2026-11-06T08:30:00Z", None, None),
+        ("2026-11-06T08:00:00.000000001Z", None, None),
+        ("2026-11-06T08:00:00Z", "its created_at is that of", None),
+        (
+            "2026-11-06T16:59:59.999999999+09:00",
+            "its created_at is earlier",
+            "its created_at is earlier",
+        ),
     ],
 )
-def test_an_export_follows_another_by_the_instant(created_at, is_earlier, tmp_path):
-    first, second = (Export(path).manifest for path in series(scene(tmp_path)))
+def test_an_export_follows_another_by_the_instant(
+    created_at, message, message_without_records, tmp_path
+):
+    s = scene(tmp_path)
+    before = s.cell.export()
+    first = Export(before.path).manifest
     first = first.model_copy(update={"created_at": "2026-11-06T17:00:00+09:00"})
-    second = second.model_copy(update={"created_at": created_at})
-    message = second.cannot_follow(first)
-    assert (message is not None) == is_earlier
-    assert not is_earlier or "its created_at is earlier" in message
+    paths = [s.cell.export(before).path]
+    later(s)
+    paths.append(s.cell.export(before).path)
+    for path, expected in zip(paths, (message_without_records, message), strict=True):
+        second = Export(path).manifest.model_copy(update={"created_at": created_at})
+        found = second.cannot_follow(first)
+        assert found is None if expected is None else expected in found
 
 
 def test_a_record_that_is_not_later_than_the_export_before(tmp_path):
@@ -377,60 +376,67 @@ def test_a_record_that_is_not_later_than_the_export_before(tmp_path):
         list(read.records(Version))
 
 
-# The chain
+# The order of the records
 
 
-@pytest.mark.parametrize(
-    ("edit", "message"),
-    [
-        (lambda lines: lines.pop(), r"chain\.jsonl: it has 2 lines, 0 of them omitted"),
-        (lambda lines: lines.append(lines[0]), r":4: no record left has this chain"),
-        (lambda lines: lines.reverse(), r":1: the prev_hash of its record is not"),
-        (lambda lines: lines[1].update(hash=DIGEST), r":2: no record left has this"),
-        (lambda lines: lines[1].update(omitted=DIGEST), ":2: .*either hash or omitted"),
-        (lambda lines: lines[1].update(a=1), ":2: .*Extra inputs"),
-        (lambda lines: lines[1].clear(), ":2: .*either hash or omitted"),
-        (lambda lines: lines[1].update(hash=None), ":2: .*hash is null"),
-        (
-            lambda lines: lines.append({"omitted": DIGEST}),
-            "it has 4 lines, 1 of them omitted, and the manifest gives 3 and 0",
-        ),
-    ],
-)
-def test_a_chain_that_does_not_follow_the_spec(edit, message, tmp_path):
-    cell = HonestCell(tmp_path)
-    source = cell.source()
-    person = cell.person(source, "a@example.com")
-    quote = cell.document(source, "quote")
+def test_labels_follow_the_order_of_seq_and_not_of_the_times(tmp_path):
+    s = scene(tmp_path)
     for number in range(3):
-        cell.relabel(person, quote, {"x-a": number})
-    path = cell.export().path
+        s.cell.relabel(s.sato, s.quote, {"x-a": number})
+    # The same instant three times, which as text has another order than seq.
+    events = [r for r in s.cell.records.values() if r.get("action") == "relabeled"]
+    for event, time in zip(events, ("17:00:00+09:00", "08:00:00Z"), strict=False):
+        event["recorded_at"] = f"2026-11-02T{time}"
+    events[2]["recorded_at"] = "2026-11-02T08:00:00.000Z"
+    s.cell.clock += DAY
+    path = s.cell.export().path
+    change(path / "data/records/event.jsonl", lambda lines: lines.reverse())
     read = Series([path])
-    [known] = read.records(Person)
-    assert read.labels(known).to_dict() == {}
+    [quote] = [r for r in read.records(Document) if r.id == s.quote["id"]]
+    assert read.labels(quote).to_dict() == {"x-a": 2}
 
-    change(path / CHAIN, edit)
+
+def test_a_seq_that_the_export_does_not_cover(tmp_path):
+    paths = series(scene(tmp_path))
+    for seq in (7, 12):
+        path = paths[1] / "data/records/edge.jsonl"
+        change(path, lambda edges, seq=seq: edges[0].update(seq=seq))
+        with pytest.raises(ExportError, match=r"edge\.jsonl:1: its seq is not one"):
+            list(Export(paths[1]).records())
+
+
+def test_two_relabeled_events_with_one_seq_are_read_once(tmp_path, monkeypatch):
+    s = scene(tmp_path)
+    for number in range(2):
+        s.cell.relabel(s.sato, s.quote, {"x-a": number})["seq"] = 9
+    read = Series([s.cell.export().path])
+    [export] = read.exports
+    records, asked = export.records, []
+    monkeypatch.setattr(
+        export, "records", lambda kind: asked.append(kind) or records(kind)
+    )
+    errors = []
+    for person in read.records(Person):
+        with pytest.raises(
+            ExportError, match="two relabeled Events have the seq 9"
+        ) as e:
+            read.labels(person)
+        errors.append(e.value)
+    assert len(errors) == len(set(map(id, errors))) == 2
+    assert [error.__context__ for error in errors] == [None] * 2
+    assert asked.count(Event) == 1
+
+
+def test_reading_does_not_need_the_tree(tmp_path):
+    """The validator checks it, and the writer does for the next export."""
+    s = scene(tmp_path)
+    s.cell.relabel(s.sato, s.quote_1, {"x-a": 1})
+    path = s.cell.export().path
+    (path / "data/tree.jsonl").unlink()
     read = Series([path])
-    for _ in range(2):
-        with pytest.raises(ExportError, match=message):
-            read.labels(known)
-    # The rest of the series does not need the chain.
-    assert list(read.records())
-    # An export gives no record of a chain with an error, not those before it.
-    found = []
-    with pytest.raises(ExportError, match=message):
-        for event in Export(path).chained():
-            found.append(event)
-    assert found == []
-
-
-def test_the_function_that_chooses_chained_records_returns_a_bool():
-    export = Export(GOLDEN_BAG)
-    assert list(export.chained(lambda record: True)) == list(export.chained())
-    assert list(export.chained(lambda record: False)) == []
-    for answer in (1, 0, None, "yes"):
-        with pytest.raises(TypeError, match="which is not a bool"):
-            list(export.chained(lambda record, answer=answer: answer))
+    use(read)
+    found = {v.id: read.labels(v).to_dict() for v in read.records(Version)}
+    assert found[s.quote_1["id"]] == {"x-a": 1}
 
 
 def test_the_limits_cannot_be_set_after_opening():
@@ -438,71 +444,6 @@ def test_the_limits_cannot_be_set_after_opening():
     for opened in (read, read.exports[0]):
         with pytest.raises(AttributeError):
             opened.limits = Limits(model_items=0)
-
-
-def test_a_wrong_head_and_a_wrong_order_of_times(tmp_path):
-    s = scene(tmp_path)
-    s.cell.clock += DAY
-    s.cell.event(s.sato, s.quote_1)
-    path = s.cell.export().path
-    [person, _] = Series([path]).records(Person)
-
-    copied = shutil.copytree(path, tmp_path / "head")
-    change_manifest(copied, "chain", head=DIGEST)
-    with pytest.raises(ExportError, match=r"chain\.jsonl: its last chain hash is not"):
-        Series([copied]).labels(person)
-
-    # A cell that wrote an Event with an earlier time, and the right hashes.
-    s.cell.latest, s.cell.cut = 0, -1
-    s.cell.clock -= DAY
-    s.cell.event(s.sato, s.quote_1)
-    s.cell.clock += 2 * DAY
-    with pytest.raises(ExportError, match="its record is earlier than one before it"):
-        Series([s.cell.export().path]).labels(person)
-
-
-def test_a_chain_with_an_error_is_read_once(tmp_path, monkeypatch):
-    paths = series(scene(tmp_path))
-    change(paths[1] / CHAIN, lambda lines: lines.reverse())
-    change(paths[1] / CHAIN, lambda lines: lines.append(lines[0]))
-    read = Series(paths)
-    asked = []
-    for export in read.exports:
-        records = export.records
-        monkeypatch.setattr(
-            export,
-            "records",
-            lambda kind, records=records: asked.append(kind) or records(kind),
-        )
-    errors = []
-    for person in read.records(Person):
-        with pytest.raises(ExportError, match="chain") as raised:
-            read.labels(person)
-        errors.append(raised.value)
-    assert len(errors) == len(set(map(id, errors))) == 2
-    assert [error.__context__ for error in errors] == [None] * 2
-    # Once for each export, and the Persons once more for what records() gives.
-    assert asked.count(Event) == asked.count(Tombstone) == 2
-
-
-def test_a_record_that_the_chain_calls_left_out(tmp_path):
-    """The chain hashes are still right, but the Event that is there has no line."""
-    s = scene(tmp_path)
-    event = s.cell.relabel(s.sato, s.quote_1, {"hold": ["LH-1"]})
-    path = s.cell.export().path
-    line = {"omitted": body_digest(event)}
-    change(path / CHAIN, lambda lines: lines.__setitem__(-1, line))
-    read = Series([path])
-    with pytest.raises(ExportError, match="2 lines, 1 of them omitted"):
-        read.labels(next(read.records(Version)))
-
-
-def test_limits_of_the_chain(tmp_path):
-    path = scene(tmp_path).cell.export().path
-    [person, _] = Series([path]).records(Person)
-    (path / CHAIN).write_bytes(b'{"hash": "' + b"a" * 10_000 + b'"}\n')
-    with pytest.raises(LimitReached, match=r"chain\.jsonl:1: "):
-        Series([path], Limits(json_bytes=5_000)).labels(person)
 
 
 def test_a_filter_leaves_out_events(tmp_path):
@@ -517,13 +458,11 @@ def test_a_filter_leaves_out_events(tmp_path):
     s.cell.relabel(s.sato, s.quote_1, {"x-b": 2}, remove=["x-a"])
     paths = [first.path, s.cell.export(first, keep=is_public).path]
     read = Series(paths)
-    assert [export.manifest.chain.omitted for export in read.exports] == [2, 1]
+    covered = [one.manifest.tree.size - one.manifest.tree.base for one in read.exports]
+    assert covered == [11, 2]
+    assert [len(list(export.records())) for export in read.exports] == [9, 1]
     found = {v.id: read.labels(v).to_dict() for v in read.records(Version)}
     assert found[s.quote_1["id"]] == {"x-b": 2}
-
-    change(paths[1] / CHAIN, lambda lines: lines[0].update(omitted=DIGEST))
-    with pytest.raises(ExportError, match=r"chain\.jsonl:2: the prev_hash"):
-        Series(paths).labels(next(read.records(Version)))
 
 
 # Against the validator
@@ -556,8 +495,6 @@ def test_series_agrees_with_the_validator_on_faults(function, checks, tmp_path):
     assert not failed & {
         *("manifest-schema", "record-json", "record-schema", "record-count"),
         *("record-cell", "record-time", "id-version", "id-name", "version-pointer"),
-        *("chain-schema", "chain-base", "chain-match", "chain-link", "chain-head"),
-        *("chain-count", "chain-omitted", "chain-time"),
         *("series-links", "series-cell", "series-scope", "series-time"),
     }
     assert states_of(read) == states_of_the_validator(paths)

@@ -608,26 +608,25 @@ def test_json_has_the_text_itself():
 
 
 @pytest.mark.parametrize("labels", [{}, {"x-a": None, "x-b": {"c": None}}])
-@pytest.mark.parametrize("make", [lambda: example("event"), event_relabeled])
-def test_event_has_its_chain_hash(make, labels):
-    record = {**make(), "labels": labels, "recipients": [UUID_V5, UUID_V7]}
-    event = record_from_dict(record)
-
-    assert event.body_digest() == spec_support.body_digest(record)
-    assert event.chain_hash() == spec_support.chain_hash(record)
-    later = record_from_dict({**record, "prev_hash": event.chain_hash()})
-    assert later.chain_hash() != event.chain_hash()
-    assert later.body_digest() == event.body_digest()
+def test_record_has_its_leaf_hash(labels):
+    for form in record_forms():
+        record = {**form, "labels": labels}
+        assert record_from_dict(record).leaf_hash() == spec_support.leaf_hash(record)
 
 
-def test_tombstone_of_the_examples_follows_the_event():
-    event = record_from_dict(example("event"))
-    assert record_from_dict(example("tombstone")).prev_hash == event.chain_hash()
+def test_leaf_hash_covers_the_position_and_the_salt():
+    record = example("version")
+    others = [{"seq": record["seq"] + 1}, {"salt": "0" * 64}]
+    made = [record_from_dict(record | other) for other in [{}, *others]]
+    assert len({one.leaf_hash() for one in made}) == 3
 
 
 def document(**fields) -> Document:
     record = example("document")
-    names = ("id", "cell_id", "occurred_at", "recorded_at", "source_id", "native_id")
+    names = (
+        *("id", "cell_id", "occurred_at", "recorded_at", "seq", "salt"),
+        *("source_id", "native_id"),
+    )
     return Document(**{name: record[name] for name in names}, labels=Labels(), **fields)
 
 

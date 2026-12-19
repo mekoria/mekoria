@@ -89,28 +89,24 @@
       ],
       "additionalProperties": false
     },
-    "chain": {
-      "description": "The part of the cell's hash chain the export covers.",
+    "tree": {
+      "description": "The cell's record tree when the cell wrote the export, and the part of it that the export covers.",
       "type": "object",
       "properties": {
         "base": {
-          "description": "The chain hash of the chained record just before the first one the export covers. Null for a full export.",
-          "$ref": "common.schema.json#/$defs/prev_hash"
-        },
-        "head": {
-          "description": "The chain hash of the last chained record the export covers. Equal to base when it covers none.",
-          "$ref": "common.schema.json#/$defs/prev_hash"
-        },
-        "length": {
-          "description": "The number of chained records the export covers, omitted ones included.",
+          "description": "The first position the export covers. 0 for a full export. For an incremental export, the size of the export it builds on.",
           "$ref": "#/$defs/count"
         },
-        "omitted": {
-          "description": "How many of those records the export leaves out.",
+        "size": {
+          "description": "The number of records the cell had written. The export covers the positions from base to size minus 1.",
           "$ref": "#/$defs/count"
+        },
+        "root": {
+          "description": "The root of the record tree over those records.",
+          "$ref": "common.schema.json#/$defs/digest"
         }
       },
-      "required": ["base", "head", "length", "omitted"],
+      "required": ["base", "size", "root"],
       "additionalProperties": false
     }
   },
@@ -121,7 +117,7 @@
     "created_at",
     "scope",
     "record_counts",
-    "chain"
+    "tree"
   ],
   "additionalProperties": false,
   "allOf": [
@@ -142,7 +138,7 @@
       }
     },
     {
-      "description": "A full export starts at the beginning of the chain.",
+      "description": "A full export covers the cell from its first record.",
       "if": {
         "properties": {
           "scope": {
@@ -154,26 +150,8 @@
       },
       "then": {
         "properties": {
-          "chain": {
-            "properties": { "base": { "type": "null" } }
-          }
-        }
-      }
-    },
-    {
-      "description": "Only a filtered export leaves chained records out.",
-      "if": {
-        "properties": {
-          "scope": {
-            "not": { "required": ["filter"] }
-          }
-        },
-        "required": ["scope"]
-      },
-      "then": {
-        "properties": {
-          "chain": {
-            "properties": { "omitted": { "const": 0 } }
+          "tree": {
+            "properties": { "base": { "const": 0 } }
           }
         }
       }

@@ -5,6 +5,8 @@
   "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
   "occurred_at": "2026-11-02T09:00:00+09:00",
   "recorded_at": "2026-11-02T09:00:01+09:00",
+  "seq": 1,
+  "salt": "dd7ea4d8b36804f938a0c8cf3174de818e0eaff2634fc9a4166465643609b806",
   "labels": {},
   "display_name": "田中 太郎",
   "identifiers": [{ "scheme": "email", "value": "tanaka@example.co.jp" }],

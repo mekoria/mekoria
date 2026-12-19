@@ -7,6 +7,10 @@ export reading and writing, a connector SDK and a command-line tool.
 0.1 of the [spec](https://github.com/mekoria/mekoria/tree/main/spec), which is a
 draft, so the format and the API can still change.
 
+The format changed after `0.1.0a1`. This version reports an export that `0.1.0a1`
+wrote as `invalid`, and a connector cannot continue a directory of such exports:
+run it on a new directory.
+
 ## Install
 
 ```sh
@@ -24,7 +28,9 @@ mekoria validate path/to/export
 This makes the checks that section 8 of the
 [spec](https://github.com/mekoria/mekoria/blob/main/spec/spec.md) names. If you
 have several exports of one cell, give them all in one command, so that each is
-checked against the others.
+checked against the others. With a filter, an export can have one hash for
+several records, and it then cannot always be compared with another one: the
+note `cell-not-compared` says where.
 
 | Result | Exit status | Meaning |
 |---|---|---|
@@ -34,11 +40,52 @@ checked against the others.
 | `incomplete` | 3 | No check failed, and some were not made, for example because an earlier export is missing. |
 
 - `--json` prints the report as JSON, and `--all` prints every finding.
-- `--head EXPORT_ID=HASH` gives the cell's chain hash at the time of an export,
-  if you have it from somewhere else. The validator compares it with the export.
+- `--checkpoint FILE` gives a checkpoint of the cell, if you have one from
+  somewhere else than the exports. Repeat it for each file.
 
-The validator reads only files inside the directories you give it, does not
-follow symbolic links, and opens no network connection.
+The validator reads only files inside the directories you give it and the
+checkpoint files, does not follow symbolic links in an export, and opens no
+network connection.
+
+### Check an export against a checkpoint
+
+`valid` means that an export follows the spec and agrees with itself. It does not
+mean that the records are those that the cell wrote: whoever changes a record can
+also write every checksum and hash of the export again.
+
+A checkpoint shows such a change. It is a JSON object of about 300 bytes (section
+3.6 of the spec) with the number of records that the cell had written at one time
+and the root hash of the tree over them. If someone changes, removes or adds one
+of those records, the root of the export is another one, and `validate` reports
+the failed check `tree-checkpoint`.
+
+```sh
+mekoria validate --checkpoint checkpoint.json path/to/export
+```
+
+- If you made the export, write its checkpoint to a file and send it to the reader
+  in another way than the export:
+
+  ```python
+  import json
+
+  from mekoria.export import Export
+
+  checkpoint = Export("path/to/export").manifest.checkpoint()
+  print(json.dumps(checkpoint.to_dict()))
+  ```
+
+- If you received the export, do not take the checkpoint from the export itself:
+  the two always agree.
+- A checkpoint can be older than the export. It then shows nothing about the
+  records that the cell wrote after it, and the note `checkpoint-reach` says how
+  many of the records it covers.
+- If the checkpoint covers more records than every export you give, the roots
+  cannot be compared, and a changed record is not found. The result is
+  `incomplete`. The same happens if one hash of a filtered export is for records
+  on both sides of the checkpoint's `size`.
+- In an export with a filter, a record can be taken out and its hash put in its
+  place, and a checkpoint does not show it.
 
 From Python:
 
@@ -50,6 +97,9 @@ print(report.result)
 for finding in report.failed:
     print(finding.name, finding.where, finding.message)
 ```
+
+`validate(paths, checkpoints=[...])` takes checkpoints as dicts, such as those
+that `json.load` returns.
 
 ## Look at an export
 
@@ -68,7 +118,8 @@ of each source, and the number of versions with each kind of content pointer:
   range       full
   content     included
   records     3 source, 6 document, 8 version, 2 edge, 6 event, 4 person, 2 decision, 1 tombstone
-  chain head  sha512:8b70d1a4…
+  tree size   32
+  tree root   sha512:9a22d5d6…
 
 Sources:
   git "https://git.example.co.jp/sales/quote-tools.git": 1 document, 1 version
@@ -87,11 +138,12 @@ Content pointers of the versions: 6 embedded, 1 referenced, 1 fingerprint
   `inspect` reads only the files of the sources, documents, versions and
   tombstones.
 - A name longer than 100 characters is cut, with `...` after it.
-- `--json` prints the whole manifests, the whole names and the counts as JSON.
-- `chain head` is the cell's chain hash at the time of the export, as the export
-  gives it. If you made the export, you can send the hash to its reader in
-  another way, for `mekoria validate --head`. If you received the export, do not
-  take the hash for `--head` from the export itself: the two always agree.
+- `--json` prints the whole manifests, the checkpoint that each export gives, the
+  whole names and the counts as JSON.
+- `tree size` is the number of records that the cell had written at the time of
+  the export, and `tree root` is the root hash of the tree over them, both as the
+  export gives them. For a filtered export, `left out` has the number of records
+  that the filter left out, and its description.
 - The exit status is 0, or 2 if the exports cannot be read or the output cannot
   be written.
 
@@ -128,12 +180,12 @@ for version in export.records(Version):
 ```
 
 - `records()` gives every record, and `records(Version)` those of one type, as
-  the models below. The files are read one line at a time.
+  the models below. The files are read one line at a time. The order in which the
+  records come has no meaning: `seq` gives the order in which the cell wrote them.
 - The reader checks each record alone and against the manifest, and raises an
-  `ExportError` at the first line that breaks a rule. Only `chained()` checks the
-  hash chain. Nothing in the reader checks the checksums of the bag, or compares
-  one record with another in any other way: validate an export before you rely
-  on it.
+  `ExportError` at the first line that breaks a rule. It does not check the
+  checksums of the bag or the record tree, or compare one record with another:
+  validate an export before you rely on it.
 - It raises `LimitReached` at a line or a manifest that is over a limit, and
   `UnsupportedVersion` for an export of another version of the spec. Neither is
   an `ExportError`. `Export(path, Limits(...))` sets other limits.
@@ -145,13 +197,7 @@ for version in export.records(Version):
   Tombstone for a Version of this one. Asking an export for the content of a
   Version that it does not hold raises a `ValueError`. So does a Version with the
   `id` of one that it holds and any other difference.
-- `chained()` gives the Events and the Tombstones in the order of the hash chain,
-  after it has checked `chain.jsonl`. If the chain breaks a rule, it raises an
-  `ExportError` and gives no record. It keeps them all in memory: about 3 kB for
-  a small record, and more for a larger one. `chained(only)` keeps and gives
-  those for which the function `only` returns `True`, and each other record
-  takes about 0.7 kB. `only` must return `True` or `False`. `destroyed()` gives
-  the ids of the Versions that the export's Tombstones target.
+- `destroyed()` gives the ids of the Versions that the export's Tombstones target.
 - The labels of a record are those it was written with. A later `relabeled`
   Event can change them, and only a `Series` applies it.
 
@@ -176,7 +222,7 @@ for version in series.records(Version):
   you left out at the end.
 - `labels` gives the effective labels of section 3.4 of the spec, as they are at
   the end of the last export you gave. The record itself does not change, so it
-  keeps its hash. The first call checks the hash chain, which gives the order of
+  keeps its hash. The first call reads the Events, whose `seq` gives the order of
   the changes.
 - `content_state` and `read_content` take a Tombstone in a later export into
   account. `content_path` does not.
@@ -185,9 +231,9 @@ for version in series.records(Version):
   later than the export before.
 - Three properties say where the next export starts. `cell_id` is the cell.
   `cut` is the `created_at` of the last export: the next one covers the records
-  with a later `recorded_at`. `chain_head` is the `prev_hash` of the first Event
-  or Tombstone after the series. `destroyed()` gives the ids of the Versions that
-  a Tombstone of the series targets.
+  with a later `recorded_at`. `next_seq` is the `seq` of the first record after
+  the series. `destroyed()` gives the ids of the Versions that a Tombstone of the
+  series targets.
 - As with one export, validate the series before you rely on it: `validate` takes
   all of the exports in one call.
 
@@ -228,20 +274,24 @@ write_export(
   `previous`, give those that it wrote after the last export of that series. The
   next record that the cell writes needs a `recorded_at` later than `created_at`
   (section 3.5 of the spec).
+- The `seq` of the records are 0, 1, 2 and so on, in the order in which the cell
+  wrote them, with no gap. With `previous`, they start at `previous.next_seq`.
 - A full export needs `cell_id`. With `previous`, the cell is that of the series.
 - `content` gives the bytes of a Version's content, or a `Path` (not a string)
   of a file that has them. It is not called for a Version whose content one of the records, a
   Tombstone, says was destroyed. The writer checks the digest. `content=None`
   writes an export of the records only.
-- The writer makes `chain.jsonl`, the manifest, the OCFL objects and the
-  checksums. It does not change a record: the `prev_hash` and the `salt` of an
-  Event or a Tombstone are those it was made with.
+- The writer makes the manifest with the root of the record tree, `tree.jsonl`,
+  the OCFL objects and the checksums. It does not change a record: its `seq` and
+  its `salt` are those it was made with. It keeps about 400 bytes in memory for
+  each record, and with `previous` about 220 for each record of the last export.
 - The writer validates the export, together with those of `previous`, before the
   export gets its name. It raises an `ExportError` and writes nothing if the
   export is not valid. `check=False` leaves this out, for example because the
   earlier exports are large: run `validate` later then. The writer still reads
-  the Versions and Tombstones of the earlier exports if a Document gets a new
-  embedded Version, but not their content.
+  every record of the last export of `previous`, because their hashes are a part
+  of the tree. It also reads the Versions and Tombstones of every earlier export
+  if a Document gets a new embedded Version. It does not read their content.
 - It never replaces anything: if there is something at the path, it raises a
   `FileExistsError`. The path cannot be inside an export of `previous`. While it
   works, the files are in a directory beside the path whose name starts with
@@ -281,9 +331,8 @@ write_export(
   Event that made a record restricted names that record and the new labels, so
   leave the Event out too if its reader must not learn of the record.
 - Give the same records as for an export without a filter, those that the filter
-  leaves out included. `chain.jsonl` gets an `omitted` line with the body digest
-  of each Event and Tombstone that is left out, so a reader can still check the
-  hash chain.
+  leaves out included. `tree.jsonl` gets the hashes of those, alone or with their
+  neighbours, so a reader can still compute the root of the record tree.
 - Two rules of the spec come before the function's answer. A Version is left out
   if its Document is not in the series, and a Document if its Source is not. A
   `relabeled` Event or a Tombstone is held if its target is in the series, so the
@@ -325,8 +374,12 @@ with open(records / "version.jsonl", "rb") as lines:
   takes records, not dicts: make them with `record_from_dict`.
 - Timestamps, identifiers and digests are strings. A record that is read and
   written again with `to_json()` has the same hash.
-- `chain_hash()` of an Event or a Tombstone gives the `prev_hash` of the next
-  one.
+- Every record needs a `seq`, its place in the order in which the cell wrote its
+  records, and a `salt`. Draw a new one for each record with
+  `secrets.token_hex(32)`: it keeps the hash of a record that is left out of an
+  export from confirming a guess at the record.
+- `leaf_hash()` gives the hash of a record in the cell's record tree (section 3.5
+  of the spec).
 - Records cannot be changed. `model_copy(update={...})` makes a changed copy and
   checks it. Pydantic's `model_construct` makes a record without any check.
 - A field that a record does not have is `None`.
@@ -388,8 +441,8 @@ print(result.export, result.skipped)
   `.mekoria-` directories that a killed run left.
 - `run` makes the records: a Source for the account, a Document for each
   document and a Version for each version, with the identifiers of section 3.1
-  of the spec. A connector makes no identifier, so reading the same thing twice
-  cannot make two records.
+  of the spec, the next `seq` of the cell and a new `salt`. A connector makes no
+  identifier, so reading the same thing twice cannot make two records.
 - A version that the cell has is left out, whatever `sync` says of it. A change
   in the source is a new version, with a `version` that the document did not
   have.

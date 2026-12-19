@@ -12,7 +12,7 @@ no_payload_manifest
     bag-files 0 manifest-sha512.txt
     bag-valid 0 manifest-sha512.txt
 payload_file_in_no_manifest
-    bag-valid 0 data/chain.jsonl
+    bag-valid 0 data/tree.jsonl
 changed_tag_file
     bag-checksum 0 bag-info.txt
 changed_content
@@ -66,10 +66,13 @@ count_is_wrong
 record_of_another_cell
     record-cell 1 decision
 record_later_than_its_export
-    record-time 1 decision
-record_twice_in_a_file
+    record-time 1 sent
+record_twice_in_an_export
+    record-id-unique 1 decision
+record_line_twice_in_a_file
     record-count 1 data/records/decision.jsonl
     record-id-unique 1 decision
+    tree-seq 1 decision
 record_again_in_a_later_export
     record-id-unique 1 tanaka
 cell_id_of_version_5
@@ -86,7 +89,7 @@ first_version_is_v2
     version-numbers 0 quote_1
 two_versions_are_v1
     version-numbers 0 quote_2
-version_times_go_back
+version_numbers_go_back
     version-numbers 0 quote_1
 edge_to_itself
     edge-ends 0 edge
@@ -111,35 +114,61 @@ filter_leaves_out_a_document
     filter-parent 0 prices_1
 document_in_a_later_export_than_its_version
     filter-parent 0 prices_1
-chain_line_with_two_members
-    chain-schema 0 data/chain.jsonl:1
+tree_line_with_another_member
+    tree-schema 0 data/tree.jsonl:2
+two_records_with_one_seq
+    tree-seq 0 decision
+seq_after_the_last_position
+    tree-omitted 0 data/manifest.json
+    tree-seq 0 sent
+seq_before_the_base
+    tree-omitted 1 data/manifest.json
+    tree-seq 1 quote_2
+    version-numbers 1 quote_2
+record_is_missing
+    tree-omitted 0 data/manifest.json
+record_left_out_with_no_filter
+    tree-omitted 0 data/manifest.json
+tree_line_is_missing
+    tree-lines 0 data/tree.jsonl
+tree_line_for_a_record_in_the_export
+    tree-lines 0 data/tree.jsonl:1
+two_tree_lines_in_place_of_their_parent
+    tree-lines 0 data/tree.jsonl:2
+tree_lines_in_another_order
+    tree-lines 0 data/tree.jsonl:1
+record_changed
+    tree-root 0 data/manifest.json
+tree_line_with_another_hash
+    tree-root 0 data/manifest.json
+root_is_another
+    tree-root 0 data/manifest.json
 full_export_with_a_base
-    chain-base 0 data/manifest.json
-    chain-link 0 event
     manifest-schema 0 data/manifest.json
-base_is_not_the_head_before
-    chain-base 1 data/manifest.json
-    chain-link 1 sent
-chained_record_changed
-    chain-match 0 data/chain.jsonl:2
-    chain-match 0 sent
-prev_hash_changed
-    chain-link 0 sent
-head_is_another
-    chain-head 0 data/manifest.json
-chain_length_is_wrong
-    chain-count 0 data/manifest.json
-omitted_line_with_no_filter
-    chain-omitted 0 data/chain.jsonl:2
-    manifest-schema 0 data/manifest.json
-chain_times_go_back
-    chain-time 0 event
-two_chain_times_before_a_later_one
-    chain-time 0 early
-    chain-time 0 middle
-chain_line_with_no_record
-    chain-count 0 data/manifest.json
-    chain-match 0 data/chain.jsonl:2
+    tree-base 0 data/manifest.json
+    tree-seq 0 source
+base_is_higher_than_the_size
+    tree-base 1 data/manifest.json
+    tree-seq 1 decision
+    tree-seq 1 edge
+    tree-seq 1 quote_2
+    tree-seq 1 sent
+base_is_higher_than_the_size_of_an_export_alone
+    tree-base 0 data/manifest.json
+later_export_starts_too_late
+    tree-base 1 data/manifest.json
+later_export_starts_too_early
+    record-id-unique 1 event
+    series-time 1 event
+    tree-base 1 data/manifest.json
+    tree-seq 1 event
+cell_changed_a_record_after_the_first_export
+    tree-base 1 data/manifest.json
+times_go_back
+    tree-time 0 event
+two_times_before_a_later_one
+    tree-time 0 early
+    tree-time 0 middle
 label_set_and_unset
     relabel-names 0 event
 relabel_gives_a_person_a_hold
@@ -148,6 +177,8 @@ relabel_targets_a_later_record
     relabel-target 0 event
 tombstone_occurred_after_it_was_recorded
     tombstone-time 0 tombstone
+tombstone_before_its_target
+    tombstone-target 0 tombstone
 content_destroyed_under_a_hold
     tombstone-hold 0 tombstone
 content_destroyed_under_a_hold_and_another_label
@@ -161,12 +192,14 @@ content_destroyed_too_early
 two_exports_with_one_id
     series-links 1 data/manifest.json
 export_of_another_cell
-    chain-base 1 data/manifest.json
     series-cell 1 data/manifest.json
+    tree-base 1 data/manifest.json
 content_left_out_later
     series-scope 1 data/manifest.json
 record_not_later_than_the_export_before
     series-time 1 decision
+more_records_at_the_time_of_the_export_before
+    series-time 1 data/manifest.json
 content_file_is_gone
     content-missing 0 prices_1
     ocfl-valid 0 data/ocfl/prices/v1/content/見積書.txt
@@ -379,33 +412,49 @@ earlier_inventory_with_another_message
 content_directory_for_destroyed_content
     ocfl-state 0 quote_1
 record_differs_between_runs
+    cell-checkpoint 0 data/manifest.json
+    cell-checkpoint 1 data/manifest.json
     cell-record 1 quote
-record_is_gone_from_a_later_run
-    cell-record-kept 0 decision
-chain_forks
-    cell-chain 1 data/chain.jsonl:2
-    cell-chain-kept 0 data/manifest.json
-    cell-chain-kept 0 event
-    cell-chain-kept 1 data/manifest.json
-    cell-chain-kept 1 other
-    cell-record-kept 0 event
-    cell-record-kept 1 other
-last_event_is_gone_from_a_later_run
-    cell-chain-kept 0 data/manifest.json
-    cell-chain-kept 0 sent
-    cell-record-kept 0 decision
-    cell-record-kept 0 edge
-    cell-record-kept 0 quote_2
-    cell-record-kept 0 sent
-run_lacks_the_head_of_an_export_at_the_same_time
-    cell-chain-kept 0 data/manifest.json
+    cell-tree 1 quote
+filtered_run_has_another_hash_for_a_record
+    cell-checkpoint 0 data/manifest.json
+    cell-checkpoint 1 data/manifest.json
+    cell-tree 1 data/tree.jsonl:1
+filtered_run_has_another_hash_for_two_records
+    cell-checkpoint 0 data/manifest.json
+    cell-checkpoint 1 data/manifest.json
+    cell-tree 1 data/tree.jsonl:1
+filtered_run_given_first_has_another_hash
+    cell-tree 0 data/tree.jsonl:1
+last_record_is_gone_from_a_later_run
+    cell-checkpoint 0 data/manifest.json
+    cell-checkpoint 0 decision
+    cell-checkpoint 1 data/manifest.json
+record_before_the_last_is_gone_from_a_later_run
+    cell-checkpoint 0 data/manifest.json
+    cell-checkpoint 0 sent
+    cell-checkpoint 1 data/manifest.json
+    cell-record 1 sent
+    cell-tree 1 sent
+tree_forks
+    cell-checkpoint 0 data/manifest.json
+    cell-checkpoint 1 data/manifest.json
+    cell-tree 1 other
+last_records_are_gone_from_a_later_run
+    cell-checkpoint 0 data/manifest.json
+    cell-checkpoint 0 quote_2
+    cell-checkpoint 1 data/manifest.json
+run_lacks_a_record_that_another_left_out_at_the_same_time
+    cell-checkpoint 0 data/manifest.json
+    cell-checkpoint 1 data/manifest.json
 filter_hides_a_relabel
-    cell-filter-kept 1 data/chain.jsonl:2
-filter_hides_a_relabel_of_a_run_with_a_broken_chain
-    cell-filter-kept 1 data/chain.jsonl:2
-    chain-head 0 data/manifest.json
+    cell-filter-kept 1 data/tree.jsonl:1
+filter_hides_a_tombstone
+    cell-filter-kept 1 data/tree.jsonl:1
 record_that_only_a_run_that_is_not_whole_has
-    cell-record-kept 0 decision
+    cell-checkpoint 0 data/manifest.json
+    cell-checkpoint 0 decision
+    cell-checkpoint 1 data/manifest.json
 later_event_with_the_id_of_an_earlier_one
     record-id-unique 1 event
 content_destroyed_before_an_export_that_lacks_the_tombstone

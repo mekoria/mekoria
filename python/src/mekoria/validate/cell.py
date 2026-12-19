@@ -3,10 +3,12 @@
 from collections import defaultdict
 
 from mekoria.bag import MANIFEST
-from mekoria.validate.export import Export
+from mekoria.tree import Piece, Stack, roots
+from mekoria.validate.checkpoint import checkpoint_of, disagreements
+from mekoria.validate.export import UNREADABLE, Export
 from mekoria.validate.report import Recorder
-from mekoria.validate.run import UNREADABLE, Run
-from mekoria.values import body_digest, canonical, instant
+from mekoria.validate.run import Run
+from mekoria.values import canonical, instant
 
 
 def _exports(runs: list[Run]) -> list[Export]:
@@ -21,15 +23,16 @@ def check_cell(runs: list[Run], report: Recorder) -> None:
     if len(runs) < 2:
         return
     _check_records(runs, report)
-    _check_kept(runs, report)
-    good = [run for run in runs if run.chain_ok]
+    good = [run for run in runs if run.has_right_tree]
     for run in runs:
-        if not run.chain_ok:
-            checks = ("cell-chain", "cell-chain-kept", "cell-filter-kept")
-            reason = "a chain check failed or was not made"
+        if not run.has_right_tree:
+            checks = ("cell-tree", "cell-checkpoint", "cell-filter-kept")
+            reason = "a check of the record tree failed or was not made"
             report.skip(checks, run.exports[-1].path, reason)
-    _check_chain(good, report)
-    _check_filter(good, runs, report)
+    _check_tree(good, report)
+    _check_checkpoints(good, report)
+    _note_not_compared(good, report)
+    _check_filter(good, report)
 
 
 def _check_destroyed(exports: list[Export], report: Recorder) -> None:
@@ -64,86 +67,106 @@ def _check_records(runs: list[Run], report: Recorder) -> None:
             report.skip("cell-record", run.exports[-1].path, UNREADABLE)
 
 
-def _check_kept(runs: list[Run], report: Recorder) -> None:
+def _check_tree(runs: list[Run], report: Recorder) -> None:
+    """Compare the hash that each export has or gives for each node.
+
+    Where two exports differ in a node, they also differ in one below it that is a
+    record or a line in one of them. So this reports records and lines only, and
+    it needs to compute no node but those that some export has a line for.
+    """
     exports = _exports(runs)
-    for run in runs:
-        if not run.is_whole or run.is_filtered:
-            continue
-        last = run.exports[-1]
-        if not all(other.is_complete for other in runs):
-            report.skip("cell-record-kept", last.path, UNREADABLE)
-        if not run.is_complete:
-            continue
-        message = (
-            f"the run that ends with export {last.id} does not have this record, "
-            "and it must"
-        )
-        for export in exports:
-            for record in export.records:
-                id = record["id"]
-                if id not in run.held and instant(record["recorded_at"]) <= (
-                    last.created
-                ):
-                    report.fail("cell-record-kept", export.path, id, message)
+    lines = {
+        (piece.start, piece.count)
+        for export in exports
+        for piece in export.pieces or ()
+        if piece.count > 1
+    }
+    known: dict[tuple[int, int], tuple[bytes, Export | None]] = {}
+    """The first hash found for a node, and the export if it has the node as a
+    record or a line."""
+
+    def compare(node: Piece, holder: Export | None) -> None:
+        found, other = known.setdefault((node.start, node.count), (node.hash, holder))
+        export = holder or other
+        if found != node.hash and export:
+            message = "another run has something else at this position of the tree"
+            place = export.place_of(node.start)
+            report.fail("cell-tree", export.path, place, message)
+
+    for export in exports:
+        stack = Stack()
+        for piece in export.pieces or ():
+            compare(piece, export)
+            for node in stack.add(piece):
+                if (node.start, node.count) in lines:
+                    compare(node, None)
 
 
-def _check_chain(runs: list[Run], report: Recorder) -> None:
-    following: dict[str | None, str] = {}
-    hashes: list[set[str | None]] = []
-    for run in runs:
-        previous = run.exports[0].run_manifest["chain"]["base"]
-        own = {previous}
+def _check_checkpoints(runs: list[Run], report: Recorder) -> None:
+    """Compare each export with the checkpoint of each one in another run."""
+    exports = _exports(runs)
+    runs_of = defaultdict(set)
+    for number, run in enumerate(runs):
         for export in run.exports:
-            for number, digest in enumerate(export.hashes, start=1):
-                if following.setdefault(previous, digest) != digest:
-                    message = "another run has a different record at this place"
-                    where = f"data/chain.jsonl:{number}"
-                    report.fail("cell-chain", export.path, where, message)
-                previous = digest
-                own.add(digest)
-        hashes.append(own)
+            runs_of[id(export)].add(number)
+    for export in exports:
+        others = [
+            (other, checkpoint_of(other))
+            for other in exports
+            if not runs_of[id(export)] & runs_of[id(other)]
+        ]
+        known = roots(export.pieces or (), {one.size for _, one in others})
+        for other, checkpoint in others:
+            for where, message in disagreements(export, checkpoint, known):
+                message = f"{message}, which export {other.id} gives"
+                report.fail("cell-checkpoint", export.path, where, message)
 
-    # Each chain hash that a whole run needs if it ends at the time or later.
-    needed: list[tuple[int, str | None, str, str, str]] = []
-    for export in _exports(runs):
-        head = export.run_manifest["chain"]["head"]
-        needed.append((export.created, head, export.path, MANIFEST, "in chain.head"))
-        for record, digest in zip(export.chained, export.chained_hashes, strict=True):
-            time, id = instant(record["recorded_at"]), record["id"]
-            needed.append((time, digest, export.path, id, "of this record"))
-    for run, own in zip(runs, hashes, strict=True):
-        if not run.is_whole:
-            continue
+
+def _note_not_compared(runs: list[Run], report: Recorder) -> None:
+    """Note each run that gives no root for the size at which a smaller one ends.
+
+    If it gives the root, cell-checkpoint compared it. Without it, the records
+    that one of the two runs has only a hash for can differ between them.
+    """
+    smaller: dict[int, list[Export]] = defaultdict(list)
+    """The last export of each run, by its size."""
+    for run in runs:
+        smaller[run.exports[-1].size].append(run.exports[-1])
+    for run in runs:
         last = run.exports[-1]
-        for time, digest, path, where, what in needed:
-            if time <= last.created and digest not in own:
-                message = (
-                    f"the run that ends with export {last.id} does not have the "
-                    f"chain hash {what}, and it must"
-                )
-                report.fail("cell-chain-kept", path, where, message)
+        given = {piece.end for export in run.exports for piece in export.pieces or ()}
+        missing = [size for size in smaller.keys() - given if 0 < size < last.size]
+        if not missing:
+            continue
+        size, number = max(missing), sum(len(smaller[one]) for one in missing)
+        message = f"it does not give the root of the first {size} records, to compare"
+        message = f"{message} it with export {smaller[size][0].id}"
+        if number > 1:
+            message += f" and {number - 1} other{'s' if number > 2 else ''}"
+        report.note("cell-not-compared", last.path, MANIFEST, message)
 
 
-def _check_filter(good: list[Run], runs: list[Run], report: Recorder) -> None:
-    filtered = [run for run in good if run.is_filtered]
-    if not filtered:
-        return
-    targeting: dict[str, dict] = {}
-    for export in _exports(runs):
-        for record in export.records:
-            if record["type"] == "tombstone" or record.get("action") == "relabeled":
-                targeting[body_digest(record)] = record
-    for run in filtered:
-        for export in run.exports:
-            assert export.lines is not None  # The chain of a good run was read.
-            for number, line in enumerate(export.lines, start=1):
-                record = targeting.get(line.get("omitted", ""))
-                if record and record["target_id"] in run.held:
+def _check_filter(runs: list[Run], report: Recorder) -> None:
+    targeting = [
+        record
+        for export in _exports(runs)
+        for record in export.records
+        if record["type"] == "tombstone" or record.get("action") == "relabeled"
+    ]
+    for run in runs:
+        if not run.is_filtered:
+            continue
+        held = {record["seq"] for record in run.held.values()}
+        for record in targeting:
+            if record["seq"] in held or record["target_id"] not in run.held:
+                continue
+            for export in run.exports:
+                if export.base <= record["seq"] < export.size:
                     message = (
                         f"the filter left out {record['id']}, and the run has "
                         "the record it targets"
                     )
-                    where = f"data/chain.jsonl:{number}"
+                    where = export.place_of(record["seq"])
                     report.fail("cell-filter-kept", export.path, where, message)
 
 

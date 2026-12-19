@@ -204,6 +204,36 @@ def test_a_later_run_writes_what_is_new(tmp_path):
     assert len(exports_in(tmp_path)) == 2
 
 
+def test_the_place_and_the_salt_of_each_record(tmp_path):
+    for number, account in enumerate(("sales", "sales", "hr"), 1):
+        connector = Fixed(account)
+        connector.found = [found(version=str(number)), found("d2", str(number))]
+        run(connector, tmp_path)
+    series = read(tmp_path)
+    records = list(series.records())
+    assert series.next_seq == len(records) == 5 + 2 + 5
+    assert sorted(record.seq for record in records) == list(range(len(records)))
+    # A salt that a later run draws again would not hide the record.
+    assert len({record.salt for record in records}) == len(records)
+    assert all(len(record.salt) == 64 for record in records)
+
+
+def test_each_salt_is_drawn_from_the_secure_generator(tmp_path, monkeypatch):
+    """A salt made from the record could be guessed with it."""
+    drawn = []
+
+    def token_hex(count: int) -> str:
+        assert count == 32
+        drawn.append(f"{len(drawn):064x}")
+        return drawn[-1]
+
+    monkeypatch.setattr("secrets.token_hex", token_hex)
+    connector = Fixed()
+    connector.found = [found(), found("d2")]
+    records = sorted(run(connector, tmp_path).records(), key=lambda one: one.seq)
+    assert [record.salt for record in records] == drawn and len(drawn) == 5
+
+
 def test_two_accounts_share_a_cell(tmp_path):
     first = run(Fixed("sales"), tmp_path, cell_id=CELL)
     other = Fixed("legal")

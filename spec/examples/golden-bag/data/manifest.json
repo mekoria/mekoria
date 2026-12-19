@@ -18,10 +18,9 @@
     "decision": 2,
     "tombstone": 1
   },
-  "chain": {
-    "base": null,
-    "head": "sha512:8b70d1a4495f461a687c712d918391e0624080dbcdcb95b8082ed264e39ad73f0d89d65eff0e3ad6fd4fd835f51c16c5b58c6c1b8895fefcfd494299d9bf93c2",
-    "length": 7,
-    "omitted": 0
+  "tree": {
+    "base": 0,
+    "size": 32,
+    "root": "sha512:9a22d5d6169bb2f72daa9488a1d377de8c9fea5194d2a8bd0d55c0149361bcfe0b158c4a00e7f9383c9210326798b3037e4cd2dcba35e0b219c93476e94715c5"
   }
 }

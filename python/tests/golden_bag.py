@@ -22,10 +22,9 @@ from datetime import datetime
 from pathlib import Path
 
 from bag_writer import sha512, write_bag
-from spec_support import RECORD_TYPES, SPEC, body_digest, chain_hash, next_chain_hash
+from spec_support import RECORD_TYPES, SPEC, leaf_hash, tree_root
 
 GOLDEN_BAG = SPEC / "examples" / "golden-bag"
-CHAINED = ("event", "tombstone")
 
 ONEDRIVE = "sales@example.co.jp"
 MAILBOX = "tanaka@example.co.jp"
@@ -186,7 +185,6 @@ class Cell:
         self.id = uuid7("2026-10-01T09:00:00+09:00", "golden cell")
         self.records: list[dict] = []
         self.content: dict[str, bytes] = {}
-        self.head: str | None = None
 
     def write(
         self, record_type: str, record_id: str, times: tuple[str, str], /, **fields
@@ -199,13 +197,11 @@ class Cell:
             "cell_id": self.id,
             "occurred_at": times[0],
             "recorded_at": times[1],
+            "seq": len(self.records),
+            "salt": sha512(f"golden salt {record_id}".encode())[:64],
             "labels": fields.pop("labels", {}),
             **fields,
         }
-        if record_type in CHAINED:
-            record["prev_hash"] = self.head
-            record["salt"] = sha512(f"golden salt {record_id}".encode())[:64]
-            self.head = next_chain_hash(self.head, body_digest(record))
         self.records.append(record)
         return record
 
@@ -553,7 +549,6 @@ def build(bag: Path) -> None:
     cell, runner = write_records()
     created = "2026-12-01T09:00:00+09:00"
     counts = Counter(record["type"] for record in cell.records)
-    chained = [record for record in cell.records if record["type"] in CHAINED]
     manifest = {
         "spec_version": "0.1",
         "export_id": uuid7(created, "golden export"),
@@ -562,16 +557,14 @@ def build(bag: Path) -> None:
         "actor_id": runner["id"],
         "scope": {"range": "full", "content": "included"},
         "record_counts": {name: counts[name] for name in RECORD_TYPES},
-        "chain": {
-            "base": None,
-            "head": cell.head,
-            "length": len(chained),
-            "omitted": 0,
+        "tree": {
+            "base": 0,
+            "size": len(cell.records),
+            "root": tree_root([leaf_hash(record) for record in cell.records]),
         },
     }
-
-    lines = [{"hash": chain_hash(record)} for record in chained]
-    write_bag(bag, manifest, lines, cell.records, cell.content)
+    # The export holds every record, so tree.jsonl is empty.
+    write_bag(bag, manifest, [], cell.records, cell.content)
 
 
 if __name__ == "__main__":

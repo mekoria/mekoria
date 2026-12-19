@@ -15,7 +15,7 @@ import pytest
 from bag_writer import json_file, json_line, seal, sha512, write, write_inventory
 from fault_places import PLACES
 from honest_cell import DAY, HOUR, HonestCell, timestamp
-from spec_support import body_digest, chain_hash
+from spec_support import DIGEST, RECORD_TYPES, leaf_hash, tree_lines, tree_root
 
 from mekoria.validate import CHECKS, validate
 
@@ -56,9 +56,11 @@ def later(s: SimpleNamespace) -> None:
     s.sent = s.cell.event(s.sato, s.quote_2)
 
 
-def series(s: SimpleNamespace) -> list[Path]:
+def series(s: SimpleNamespace, change=lambda: None) -> list[Path]:
+    """Write two exports. change runs before the second one."""
     first = s.cell.export(actor=s.tanaka)
     later(s)
+    change()
     return [first.path, s.cell.export(first).path]
 
 
@@ -87,6 +89,40 @@ def change_file(export: Path, name: str, change) -> None:
     path = export / name
     write(path, change(path.read_bytes()))
     seal(export)
+
+
+def records_of(export: Path) -> list[dict]:
+    """Return the records in the files of an export, in the order of seq."""
+    files = (export / f"data/records/{name}.jsonl" for name in RECORD_TYPES)
+    found = [json.loads(line) for file in files for line in file.open("rb")]
+    return sorted(found, key=lambda record: record["seq"])
+
+
+def drop(export: Path, *records: dict) -> None:
+    """Remove records from the files of an export, and from its counts."""
+    for record in records:
+
+        def change(lines, id=record["id"]):
+            lines[:] = [line for line in lines if line["id"] != id]
+
+        def count(manifest, name=record["type"]):
+            manifest["record_counts"][name] -= 1
+
+        change_lines(export, f"records/{record['type']}.jsonl", change)
+        change_manifest(export, count)
+
+
+def leave_out(s: SimpleNamespace, export: Path, *records: dict) -> None:
+    """Make an export the one whose filter leaves out these records too."""
+    drop(export, *records)
+    tree = json.loads((export / "data/manifest.json").read_bytes())["tree"]
+    leaves = [leaf_hash(one) for one in s.cell.records.values()][: tree["size"]]
+    held = {record["seq"] for record in records_of(export)}
+
+    def change(lines):
+        lines[:] = tree_lines(leaves, tree["base"], held)
+
+    change_lines(export, "tree.jsonl", change)
 
 
 def object_of(export: Path, document: dict) -> Path:
@@ -133,7 +169,7 @@ def payload_file_in_no_manifest(s):
     paths = series(s)
     path = paths[0] / "manifest-sha512.txt"
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    kept = [line for line in lines if not line.endswith("  data/chain.jsonl\n")]
+    kept = [line for line in lines if not line.endswith("  data/tree.jsonl\n")]
     assert len(kept) == len(lines) - 1
     write(path, "".join(kept))
     names = ("bag-info.txt", "bagit.txt", "manifest-sha512.txt")
@@ -368,26 +404,30 @@ def count_is_wrong(s):
 
 @fault("record-cell")
 def record_of_another_cell(s):
-    paths = series(s)
     other = s.cell.uuid7()
-    change_lines(
-        paths[1], "records/decision.jsonl", lambda r: r[0].update(cell_id=other)
-    )
-    return paths
+    return series(s, lambda: s.decision.update(cell_id=other))
 
 
 @fault("record-time")
 def record_later_than_its_export(s):
-    paths = series(s)
     time = timestamp(30 * DAY)
-    change_lines(
-        paths[1], "records/decision.jsonl", lambda r: r[0].update(recorded_at=time)
-    )
-    return paths
+    return series(s, lambda: s.sent.update(recorded_at=time))
 
 
-@fault("record-id-unique", "record-count")
-def record_twice_in_a_file(s):
+def write_again(s, record: dict) -> None:
+    """Write a record at the next position, with the time of the last one."""
+    time = s.sent["recorded_at"]
+    again = record | {"seq": len(s.cell.records), "recorded_at": time}
+    s.cell.records["again"] = again
+
+
+@fault("record-id-unique")
+def record_twice_in_an_export(s):
+    return series(s, lambda: write_again(s, s.decision))
+
+
+@fault("record-id-unique", "tree-seq", "record-count")
+def record_line_twice_in_a_file(s):
     paths = series(s)
     change_lines(paths[1], "records/decision.jsonl", lambda r: r.append(r[0]))
     return paths
@@ -395,13 +435,7 @@ def record_twice_in_a_file(s):
 
 @fault("record-id-unique")
 def record_again_in_a_later_export(s):
-    first = s.cell.export()
-    later(s)
-    second = s.cell.export(first)
-    again = s.tanaka | {"recorded_at": s.quote_2["recorded_at"]}
-    change_lines(second.path, "records/person.jsonl", lambda r: r.append(again))
-    change_manifest(second.path, lambda m: m["record_counts"].update(person=1))
-    return [first.path, second.path]
+    return series(s, lambda: write_again(s, s.tanaka))
 
 
 @fault("id-version")
@@ -452,46 +486,29 @@ def document_with_the_name_of_another(s):
 
 @fault("version-pointer")
 def pointer_to_another_object(s):
-    path = s.cell.export(content=False).path
-    other = f"urn:uuid:{s.prices['id']}"
-
-    def change(records):
-        records[0]["content"]["ocfl_object"] = other
-
-    change_lines(path, "records/version.jsonl", change)
-    return [path]
+    s.quote_1["content"]["ocfl_object"] = f"urn:uuid:{s.prices['id']}"
+    return [s.cell.export(content=False).path]
 
 
 @fault("version-numbers")
 def first_version_is_v2(s):
-    path = s.cell.export(content=False).path
-    change_lines(
-        path, "records/version.jsonl", lambda r: r[0]["content"].update(version="v2")
-    )
-    return [path]
+    s.quote_1["content"]["version"] = "v2"
+    return [s.cell.export(content=False).path]
 
 
 @fault("version-numbers")
 def two_versions_are_v1(s):
     later(s)
-    path = s.cell.export(content=False).path
-    change_lines(
-        path, "records/version.jsonl", lambda r: r[2]["content"].update(version="v1")
-    )
-    return [path]
+    s.quote_2["content"]["version"] = "v1"
+    return [s.cell.export(content=False).path]
 
 
 @fault("version-numbers")
-def version_times_go_back(s):
+def version_numbers_go_back(s):
     later(s)
-    path = s.cell.export(content=False).path
-
-    def change(records):
-        first, second = records[0]["content"], records[2]["content"]
-        first["version"], second["version"] = second["version"], first["version"]
-
-    change_lines(path, "records/version.jsonl", change)
-    return [path]
+    s.quote_1["content"]["version"] = "v2"
+    s.quote_2["content"]["version"] = "v1"
+    return [s.cell.export(content=False).path]
 
 
 @fault("edge-ends")
@@ -502,12 +519,7 @@ def edge_to_itself(s):
 
 @fault("record-cell", "id-version")
 def record_with_a_cell_id_of_version_5(s):
-    paths = series(s)
-    other = s.quote["id"]
-    change_lines(
-        paths[1], "records/decision.jsonl", lambda r: r[0].update(cell_id=other)
-    )
-    return paths
+    return series(s, lambda: s.decision.update(cell_id=s.quote["id"]))
 
 
 @fault("id-name")
@@ -570,98 +582,78 @@ def event_approves_a_person(s):
 @fault("filter-parent")
 def filter_leaves_out_a_document(s):
     path = s.cell.export(keep=lambda record: True).path
-
-    def change(records):
-        records[:] = [r for r in records if r["id"] != s.prices["id"]]
-
-    change_lines(path, "records/document.jsonl", change)
-    change_manifest(path, lambda m: m["record_counts"].update(document=1))
+    leave_out(s, path, s.prices)
     return [path]
 
 
 @fault("filter-parent")
 def document_in_a_later_export_than_its_version(s):
+    s.cell.is_orphan = lambda record, held: False
+    document = s.cell.records.pop(s.prices["id"])
+    s.cell.renumber()
     first = s.cell.export(keep=lambda record: True)
     s.cell.clock += DAY
-    second = s.cell.export(first, keep=lambda record: True)
-    moved = s.prices | {"recorded_at": timestamp(s.cell.clock)}
-
-    def drop(records):
-        records[:] = [r for r in records if r["id"] != s.prices["id"]]
-
-    change_lines(first.path, "records/document.jsonl", drop)
-    change_manifest(first.path, lambda m: m["record_counts"].update(document=1))
-    change_lines(second.path, "records/document.jsonl", lambda r: r.append(moved))
-    change_manifest(second.path, lambda m: m["record_counts"].update(document=1))
-    return [first.path, second.path]
+    document["recorded_at"] = timestamp(s.cell.clock)
+    s.cell.records[document["id"]] = document
+    s.cell.renumber()
+    return [first.path, s.cell.export(first, keep=lambda record: True).path]
 
 
-# The hash chain
+# The record tree
 
 
-@fault("chain-schema")
-def chain_line_with_two_members(s):
-    path = s.cell.export().path
-    change_lines(path, "chain.jsonl", lambda lines: lines[0].update(note="x"))
+def filtered(s, *positions: int) -> Path:
+    """Export the cell with a filter that leaves out these positions."""
+    return s.cell.export(keep=lambda record: record["seq"] not in positions).path
+
+
+def export_from(s, first, base: int) -> Path:
+    """Write the next export of a series as if the first one had another size."""
+    other = copy.copy(first)
+    other.manifest = copy.deepcopy(first.manifest)
+    other.manifest["tree"]["size"] = base
+    return s.cell.export(other).path
+
+
+@fault("tree-schema")
+def tree_line_with_another_member(s):
+    path = filtered(s, 2, 7)
+    change_lines(path, "tree.jsonl", lambda lines: lines[1].update(note="x"))
     return [path]
 
 
-@fault("chain-base", "chain-link", "manifest-schema")
-def full_export_with_a_base(s):
-    path = s.cell.export().path
-    digest = "sha512:" + "0" * 128
-    change_manifest(path, lambda manifest: manifest["chain"].update(base=digest))
-    return [path]
-
-
-@fault("chain-base", "chain-link")
-def base_is_not_the_head_before(s):
-    paths = series(s)
-    digest = "sha512:" + "0" * 128
-    change_manifest(paths[1], lambda manifest: manifest["chain"].update(base=digest))
-    return paths
-
-
-@fault("chain-match")
-def chained_record_changed(s):
+@fault("tree-seq")
+def two_records_with_one_seq(s):
     later(s)
-    path = s.cell.export().path
-    change_lines(
-        path, "records/event.jsonl", lambda r: r[1].update(actor_id=s.tanaka["id"])
-    )
-    return [path]
+    s.sent["seq"] = s.decision["seq"]
+    return [s.cell.export(keep=lambda record: True).path]
 
 
-@fault("chain-link")
-def prev_hash_changed(s):
+@fault("tree-seq", "tree-omitted")
+def seq_after_the_last_position(s):
     later(s)
-    s.cell.chain[-1]["prev_hash"] = "sha512:" + "0" * 128
+    s.sent["seq"] += 1
     return [s.cell.export().path]
 
 
-@fault("chain-head")
-def head_is_another(s):
-    path = s.cell.export().path
-    digest = "sha512:" + "0" * 128
-    change_manifest(path, lambda manifest: manifest["chain"].update(head=digest))
-    return [path]
+@fault("tree-seq", "tree-omitted", "version-numbers")
+def seq_before_the_base(s):
+    """It is the place of a Version in the cell, and no time is compared with it."""
+    return series(s, lambda: s.quote_2.update(seq=0))
 
 
-@fault("chain-count")
-def chain_length_is_wrong(s):
-    path = s.cell.export(keep=lambda record: True).path
-
-    def change(manifest):
-        manifest["chain"].update(length=2, omitted=1)
-
-    change_manifest(path, change)
-    return [path]
-
-
-@fault("chain-omitted", "manifest-schema")
-def omitted_line_with_no_filter(s):
+@fault("tree-omitted")
+def record_is_missing(s):
     later(s)
-    path = s.cell.export(keep=lambda record: record["id"] != s.sent["id"]).path
+    path = s.cell.export().path
+    drop(path, s.decision)
+    return [path]
+
+
+@fault("tree-omitted")
+def record_left_out_with_no_filter(s):
+    later(s)
+    path = filtered(s, s.sent["seq"])
     change_manifest(path, lambda manifest: manifest["scope"].pop("filter"))
     change_file(
         path,
@@ -671,8 +663,113 @@ def omitted_line_with_no_filter(s):
     return [path]
 
 
-@fault("chain-time")
-def chain_times_go_back(s):
+@fault("tree-lines")
+def tree_line_is_missing(s):
+    path = filtered(s, 2, 7)
+    change_lines(path, "tree.jsonl", lambda lines: lines.pop())
+    return [path]
+
+
+@fault("tree-lines")
+def tree_line_for_a_record_in_the_export(s):
+    path = s.cell.export().path
+    line = {"start": 7, "count": 1, "hash": leaf_hash(records_of(path)[7])}
+    change_lines(path, "tree.jsonl", lambda lines: lines.append(line))
+    return [path]
+
+
+@fault("tree-lines")
+def two_tree_lines_in_place_of_their_parent(s):
+    later(s)
+    path = filtered(s, 2, 10, 11)
+
+    def change(lines):
+        lines[1:] = [
+            {"start": record["seq"], "count": 1, "hash": leaf_hash(record)}
+            for record in (s.decision, s.sent)
+        ]
+
+    change_lines(path, "tree.jsonl", change)
+    return [path]
+
+
+@fault("tree-lines")
+def tree_lines_in_another_order(s):
+    path = filtered(s, 2, 7)
+    change_lines(path, "tree.jsonl", lambda lines: lines.reverse())
+    return [path]
+
+
+@fault("tree-root")
+def record_changed(s):
+    path = s.cell.export().path
+    change_lines(
+        path, "records/person.jsonl", lambda r: r[0].update(display_name="田中")
+    )
+    return [path]
+
+
+@fault("tree-root")
+def tree_line_with_another_hash(s):
+    path = filtered(s, 2, 7)
+    change_lines(path, "tree.jsonl", lambda lines: lines[0].update(hash=DIGEST))
+    return [path]
+
+
+@fault("tree-root")
+def root_is_another(s):
+    path = s.cell.export().path
+    change_manifest(path, lambda manifest: manifest["tree"].update(root=DIGEST))
+    return [path]
+
+
+@fault("tree-base", "tree-seq", "manifest-schema")
+def full_export_with_a_base(s):
+    path = s.cell.export().path
+    change_manifest(path, lambda manifest: manifest["tree"].update(base=1))
+    return [path]
+
+
+@fault("tree-base", "tree-seq")
+def base_is_higher_than_the_size(s):
+    paths = series(s)
+    change_manifest(paths[1], lambda manifest: manifest["tree"].update(base=99))
+    return paths
+
+
+@fault("tree-base")
+def base_is_higher_than_the_size_of_an_export_alone(s):
+    """It holds no record and is given without the one before it."""
+    path = s.cell.export(s.cell.export()).path
+    change_manifest(path, lambda manifest: manifest["tree"].update(base=99))
+    return [path]
+
+
+@fault("tree-base")
+def later_export_starts_too_late(s):
+    first = s.cell.export()
+    s.cell.clock += DAY
+    for _ in range(2):
+        s.cell.event(s.sato, s.quote_1)
+    return [first.path, export_from(s, first, 9)]
+
+
+@fault("tree-base", "tree-seq", "record-id-unique", "series-time")
+def later_export_starts_too_early(s):
+    first = s.cell.export()
+    s.cell.clock += DAY
+    s.cell.event(s.sato, s.quote_1)
+    return [first.path, export_from(s, first, 7)]
+
+
+@fault("tree-base")
+def cell_changed_a_record_after_the_first_export(s):
+    """Neither export is wrong alone."""
+    return series(s, lambda: s.tanaka.update(display_name="田中"))
+
+
+@fault("tree-time")
+def times_go_back(s):
     later(s)
     s.cell.latest -= HOUR
     s.cell.clock -= HOUR
@@ -681,22 +778,13 @@ def chain_times_go_back(s):
     return [s.cell.export().path]
 
 
-@fault("chain-time")
-def two_chain_times_before_a_later_one(s):
+@fault("tree-time")
+def two_times_before_a_later_one(s):
     for name, hours in (("late", 10), ("early", 5), ("middle", 7)):
         s.cell.latest = s.cell.clock = DAY + hours * HOUR
         setattr(s, name, s.cell.event(s.tanaka, s.quote_1))
     s.cell.clock += DAY
     return [s.cell.export().path]
-
-
-@fault("chain-match", "chain-count")
-def chain_line_with_no_record(s):
-    later(s)
-    path = s.cell.export().path
-    change_lines(path, "records/event.jsonl", lambda records: records.pop())
-    change_manifest(path, lambda m: m["record_counts"].update(event=1))
-    return [path]
 
 
 # Labels and Tombstones
@@ -733,6 +821,14 @@ def tombstone_occurred_after_it_was_recorded(s):
     tombstone = s.cell.destroy(s.sato, s.quote_1)
     tombstone["occurred_at"] = timestamp(s.cell.clock + HOUR)
     s.cell.clock += 2 * HOUR
+    return [s.cell.export().path]
+
+
+@fault("tombstone-target")
+def tombstone_before_its_target(s):
+    s.cell.destroy(s.sato, s.quote_1)
+    s.cell.records[s.quote_1["id"]] = s.cell.records.pop(s.quote_1["id"])
+    s.cell.renumber()
     return [s.cell.export().path]
 
 
@@ -790,23 +886,14 @@ def two_exports_with_one_id(s):
     return [first.path, copied]
 
 
-@fault("series-cell", "chain-base")
+@fault("series-cell", "tree-base")
 def export_of_another_cell(s):
     first = s.cell.export(content=False)
     other = HonestCell(s.cell.directory, seed=1)
     other.clock = 2 * DAY
-    other.source("other")
-    second = other.export(content=False)
-
-    def change(manifest):
-        scope = {"range": "incremental", "previous_export_id": first.id}
-        manifest["scope"] |= scope
-
-    change_manifest(second.path, change)
-    change_file(
-        second.path, "bag-info.txt", lambda d: d.replace(b": full,", b": incremental,")
-    )
-    return [first.path, second.path]
+    for number in range(len(s.cell.records) + 1):
+        other.source(f"other {number}")
+    return [first.path, other.export(first, content=False).path]
 
 
 @fault("series-scope")
@@ -823,6 +910,15 @@ def record_not_later_than_the_export_before(s):
     s.cell.decision(s.quote_1, s.sato)
     s.cell.clock += DAY
     return [first.path, s.cell.export(first).path]
+
+
+@fault("series-time")
+def more_records_at_the_time_of_the_export_before(s):
+    """The filter left the new records out, so only tree.size shows them."""
+    first = s.cell.export(keep=lambda record: True)
+    later(s)
+    s.cell.clock = s.cell.latest = first.created
+    return [first.path, s.cell.export(first, keep=lambda record: False).path]
 
 
 # The content
@@ -1049,18 +1145,31 @@ def version_before_the_last_is_empty_with_no_tombstone(s):
     return with_the_quote_of(s, with_a_tombstone)
 
 
-def without_records_of(path: Path, *versions: dict) -> None:
-    """Remove Version records from an export, and leave their content."""
-    ids = {version["id"] for version in versions}
+def without_records_of(s, path: Path, *versions: dict) -> None:
+    """Put a Source in the place of each Version record, and leave their content.
 
-    def drop(records):
-        records[:] = [record for record in records if record["id"] not in ids]
+    path is a full export. The tree is that of the records it then has.
+    """
+    drop(path, *versions)
+    sources = [
+        {name: value for name, value in version.items() if name in s.source}
+        | {
+            "id": s.cell.uuid5(s.cell.id, f"source:fs:{version['id']}"),
+            "type": "source",
+            "kind": "fs",
+            "account": version["id"],
+            "connector": s.source["connector"],
+        }
+        for version in versions
+    ]
+    change_lines(path, "records/source.jsonl", lambda r: r.extend(sources))
+    root = tree_root([leaf_hash(record) for record in records_of(path)])
 
-    def count(manifest):
-        manifest["record_counts"]["version"] -= len(ids)
+    def change(manifest):
+        manifest["record_counts"]["source"] += len(sources)
+        manifest["tree"]["root"] = root
 
-    change_lines(path, "records/version.jsonl", drop)
-    change_manifest(path, count)
+    change_manifest(path, change)
 
 
 @fault("ocfl-versions", "ocfl-layout")
@@ -1069,7 +1178,7 @@ def last_version_without_its_record(s):
     later(s)
     last = s.cell.version(s.quote, "3", b"quote 3")
     path = s.cell.export().path
-    without_records_of(path, last)
+    without_records_of(s, path, last)
     return [path]
 
 
@@ -1084,7 +1193,7 @@ def wrong_inventories_before_versions_without_their_records(s):
     with_inventory_of(s, path, "v1")
     without_inventory_of(s, [path], 0, "v4")
     (object_of(path, s.quote) / "v4").rmdir()
-    without_records_of(path, versions[0], versions[3])
+    without_records_of(s, path, versions[0], versions[3])
     return [path]
 
 
@@ -1512,21 +1621,45 @@ def content_directory_for_destroyed_content(s):
 # Other runs of the cell
 
 
-@fault("cell-record")
+@fault("cell-record", "cell-tree", "cell-checkpoint")
 def record_differs_between_runs(s):
     first = s.cell.export()
     s.cell.clock += DAY
-    second = s.cell.export()
-    change_lines(
-        second.path,
-        "records/document.jsonl",
-        lambda records: records[0].update(occurred_at=timestamp(0)),
-    )
-    return [first.path, second.path]
+    s.quote["occurred_at"] = timestamp(0)
+    return [first.path, s.cell.export().path]
 
 
-@fault("cell-record-kept")
-def record_is_gone_from_a_later_run(s):
+@fault("cell-tree", "cell-checkpoint")
+def filtered_run_has_another_hash_for_a_record(s):
+    first = s.cell.export()
+    s.cell.clock += DAY
+    s.sato["display_name"] = "佐藤"
+    return [first.path, filtered(s, 2)]
+
+
+@fault("cell-tree", "cell-checkpoint")
+def filtered_run_has_another_hash_for_two_records(s):
+    """The other run has a record at each position that the line covers."""
+    later(s)
+    first = s.cell.export()
+    s.cell.clock += DAY
+    s.sent["action"] = "received"
+    return [first.path, filtered(s, 10, 11)]
+
+
+@fault("cell-tree")
+def filtered_run_given_first_has_another_hash(s):
+    """Its line for records 8 to 11 covers both sides of the other run's size, so
+    the two roots cannot be compared."""
+    s.cell.event(s.sato, s.quote_1)
+    whole = s.cell.export()
+    later(s)
+    s.tanaka["display_name"] = "田中"
+    return [filtered(s, *range(12)), whole.path]
+
+
+@fault("cell-checkpoint")
+def last_record_is_gone_from_a_later_run(s):
     s.decision = s.cell.decision(s.quote_1, s.sato)
     first = s.cell.export()
     del s.cell.records[s.decision["id"]]
@@ -1534,8 +1667,20 @@ def record_is_gone_from_a_later_run(s):
     return [first.path, s.cell.export().path]
 
 
-@fault("cell-chain", "cell-record-kept", "cell-chain-kept")
-def chain_forks(s):
+@fault("cell-record", "cell-tree", "cell-checkpoint")
+def record_before_the_last_is_gone_from_a_later_run(s):
+    """The records after it have other positions."""
+    s.decision = s.cell.decision(s.quote_1, s.sato)
+    s.sent = s.cell.event(s.sato, s.quote_1)
+    first = s.cell.export()
+    del s.cell.records[s.decision["id"]]
+    s.cell.renumber()
+    s.cell.clock += DAY
+    return [first.path, s.cell.export().path]
+
+
+@fault("cell-tree", "cell-checkpoint")
+def tree_forks(s):
     other = copy.deepcopy(s.cell)
     other.random.seed(1)
     paths = []
@@ -1546,8 +1691,8 @@ def chain_forks(s):
     return paths
 
 
-@fault("cell-chain-kept", "cell-record-kept")
-def last_event_is_gone_from_a_later_run(s):
+@fault("cell-checkpoint")
+def last_records_are_gone_from_a_later_run(s):
     other = copy.deepcopy(s.cell)
     later(s)
     other.clock += 2 * DAY
@@ -1555,47 +1700,33 @@ def last_event_is_gone_from_a_later_run(s):
     return [s.cell.export().path, other.export().path]
 
 
-@fault("cell-chain-kept")
-def run_lacks_the_head_of_an_export_at_the_same_time(s):
+@fault("cell-checkpoint")
+def run_lacks_a_record_that_another_left_out_at_the_same_time(s):
     event = s.cell.event(s.sato, s.quote_1)
-    filtered = s.cell.export(keep=lambda record: record["id"] != event["id"])
-    assert s.cell.chain.pop() is event
+    path = filtered(s, event["seq"])
     del s.cell.records[event["id"]]
-    return [filtered.path, s.cell.export(content=False).path]
+    return [path, s.cell.export(content=False).path]
 
 
 @fault("cell-filter-kept")
 def filter_hides_a_relabel(s):
     event = s.cell.relabel(s.sato, s.quote, {"confidentiality": "restricted"})
     whole = s.cell.export()
-    filtered = s.cell.export(keep=lambda record: True).path
-
-    def drop(records):
-        records[:] = [r for r in records if r["id"] != event["id"]]
-
-    def omit(lines):
-        assert lines[-1] == {"hash": chain_hash(event)}
-        lines[-1] = {"omitted": body_digest(event)}
-
-    def count(manifest):
-        manifest["record_counts"]["event"] -= 1
-        manifest["chain"]["omitted"] = 1
-
-    change_lines(filtered, "records/event.jsonl", drop)
-    change_lines(filtered, "chain.jsonl", omit)
-    change_manifest(filtered, count)
-    return [whole.path, filtered]
+    path = s.cell.export(keep=lambda record: True).path
+    leave_out(s, path, event)
+    return [whole.path, path]
 
 
-@fault("cell-filter-kept", "chain-head")
-def filter_hides_a_relabel_of_a_run_with_a_broken_chain(s):
-    whole, filtered = filter_hides_a_relabel(s)
-    digest = "sha512:" + "0" * 128
-    change_manifest(whole, lambda manifest: manifest["chain"].update(head=digest))
-    return [whole, filtered]
+@fault("cell-filter-kept")
+def filter_hides_a_tombstone(s):
+    tombstone = s.cell.destroy(s.sato, s.quote_1)
+    whole = s.cell.export()
+    path = s.cell.export(keep=lambda record: True).path
+    leave_out(s, path, tombstone)
+    return [whole.path, path]
 
 
-@fault("cell-record-kept")
+@fault("cell-checkpoint")
 def record_that_only_a_run_that_is_not_whole_has(s):
     first = s.cell.export()
     s.cell.clock += DAY
@@ -1608,11 +1739,11 @@ def record_that_only_a_run_that_is_not_whole_has(s):
 
 @fault("record-id-unique")
 def later_event_with_the_id_of_an_earlier_one(s):
-    """The run with both has the chain hash of each, so cell-chain-kept is met."""
+    """The two runs agree on the tree."""
     first = s.cell.export()
     s.cell.clock += DAY
     event = s.cell.event(s.sato, s.quote_1)
-    event["id"] = s.cell.chain[0]["id"]
+    event["id"] = records_of(first.path)[7]["id"]
     return [first.path, s.cell.export().path]
 
 
@@ -1704,23 +1835,20 @@ def test_findings_of_a_record_are_in_the_order_of_the_checks(tmp_path):
     ]
 
 
-def test_known_head_that_differs(tmp_path):
-    export = scene(tmp_path).cell.export()
-    other = "sha512:" + "0" * 128
+def test_runs_are_not_compared_with_one_whose_tree_is_wrong(tmp_path):
+    whole, path = filter_hides_a_relabel(scene(tmp_path))
+    change_manifest(whole, lambda manifest: manifest["tree"].update(root=DIGEST))
 
-    report = validate([export.path], heads={export.id: other})
+    report = validate([whole, path])
 
-    assert [finding.name for finding in report.failed] == ["chain-known-head"]
-
-
-def test_known_head_that_matches(tmp_path):
-    export = scene(tmp_path).cell.export()
-    head = export.manifest["chain"]["head"]
-
-    assert validate([export.path], heads={export.id: head}).result == "valid"
+    assert [finding.name for finding in report.failed] == ["tree-root"]
+    assert {one.name for one in report.not_made if one.name.startswith("cell-")} == {
+        *("cell-tree", "cell-checkpoint", "cell-filter-kept"),
+    }
 
 
 def test_every_check_has_a_fault():
-    found = {"chain-known-head"}.union(*(param.values[1] for param in FAULTS))
+    # test_checkpoints.py has the faults of this one.
+    found = {"tree-checkpoint"}.union(*(param.values[1] for param in FAULTS))
 
     assert set(CHECKS) - found == set()

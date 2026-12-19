@@ -37,10 +37,10 @@ The files that define the format:
 
 | File | Contents |
 |---|---|
-| [`schema/`](schema/) | One JSON Schema (draft 2020-12) per record type, `common.schema.json` for shared definitions, `record.schema.json`, which accepts any record, and `manifest.schema.json` and `chain.schema.json` for the two export files of [section 6](#6-export) |
+| [`schema/`](schema/) | One JSON Schema (draft 2020-12) per record type, `common.schema.json` for shared definitions, `record.schema.json`, which accepts any record, `manifest.schema.json` and `tree.schema.json` for the two export files of [section 6](#6-export), and `checkpoint.schema.json` for a checkpoint ([3.6](#36-checkpoints)) |
 | [`context.jsonld`](context.jsonld) | A JSON-LD 1.1 context that maps record fields to PROV terms |
 | [`vocab.ttl`](vocab.ttl) | The Mekoria classes and how they relate to PROV classes |
-| [`examples/`](examples/) | One valid record of each type, in `export/` the manifest and chain file of an export that holds those records, and in `golden-bag/` a whole export with content |
+| [`examples/`](examples/) | One valid record of each type, in `export/` the manifest and tree file of an export that holds those records, and in `golden-bag/` a whole export with content |
 
 A record conforms to this specification when it satisfies both its schema and
 every rule in this document. The schemas cannot express every rule: they
@@ -60,8 +60,11 @@ rejects a record that this document allows, one of the two has a bug.
     its value as a double is between −(2⁵³−1) and 2⁵³−1, however it is
     written. A number outside that range can be given as a string.
 
-  Two JSON parsers can read anything else differently, which would break the
-  hash chain ([3.5](#35-hash-chain)).
+  Two JSON parsers can read anything else differently, and would then compute
+  different hashes for one record ([3.5](#35-the-record-tree)).
+- These two rules also hold for `manifest.json` ([6.2](#62-manifestjson)), for
+  each line of `tree.jsonl` ([6.4](#64-the-record-tree-in-an-export)) and for a
+  checkpoint ([3.6](#36-checkpoints)).
 - Records are stored as JSON Lines: one record per line.
 - A record MUST NOT contain a field that its schema does not define. The only
   place for custom data is a label whose name starts with `x-`.
@@ -97,9 +100,11 @@ rejects a record that this document allows, one of the two has a bug.
 | `cell_id` | UUID | The cell the record belongs to. A version 7 UUID chosen when the cell is created. |
 | `occurred_at` | timestamp | When the thing the record describes happened or came to exist, as the source reports it |
 | `recorded_at` | timestamp | When the cell wrote the record |
+| `seq` | integer | The record's position in the cell's record tree, counted from 0. See [3.5](#35-the-record-tree). |
+| `salt` | string | 64 lowercase hexadecimal characters of random data. See [3.5](#35-the-record-tree). |
 | `labels` | object | See [3.4](#34-labels). May be empty. |
 
-All seven are required.
+All nine are required.
 
 ### 3.1 Identifiers
 
@@ -164,8 +169,8 @@ another way.
 ### 3.3 Digests
 
 A digest is `sha512:` followed by 128 lowercase hexadecimal digits. SHA-512 is
-the only algorithm in v0.1 and is used everywhere: content digests, the hash
-chain, OCFL inventories and BagIt manifests.
+the only algorithm in v0.1 and is used everywhere: content digests, the record
+tree, OCFL inventories and BagIt manifests.
 
 ### 3.4 Labels
 
@@ -207,75 +212,91 @@ unsets the label.
 
 **Effective labels.** The `labels` field holds the labels a record had when
 it was written. A `relabeled` Event ([4.5](#45-event)) changes them later
-without rewriting the record. A record's effective labels at a point in the
-hash chain ([3.5](#35-hash-chain)) are its `labels` with the `changes` of
-every `relabeled` Event that targets it and comes before that point, applied
-in chain order:
+without rewriting the record. A record's effective labels at a position in the
+record tree ([3.5](#35-the-record-tree)) are its `labels` with the `changes`
+of every `relabeled` Event that targets it and has a `seq` lower than that
+position, applied in the order of `seq`:
 
 1. Remove each label named in `unset`.
 2. Add each label in `set`, replacing a label of the same name.
 
-A record's effective labels, with no point named, are those at the end of the
-chain. Wherever this specification makes a rule depend on a record's labels,
-it means the effective labels. A `relabeled` Event changes the one record it
-targets: relabelling a Document does not change the labels of its Versions.
+A record's effective labels, with no position named, are those after the
+cell's last record. Wherever this specification makes a rule depend on a
+record's labels, it means the effective labels. A `relabeled` Event changes
+the one record it targets: relabelling a Document does not change the labels
+of its Versions.
 
-### 3.5 Hash chain
+### 3.5 The record tree
 
-The Events and Tombstones of a cell form one hash chain. It fixes the order
-in which they were written, and it lets a reader who knows the last hash
-detect that an earlier one was changed or removed.
+All the records of a cell, of every type, are the leaves of one Merkle tree,
+the cell's **record tree**. It fixes the order in which the records were
+written. Its **root** is one digest that covers every record. A reader who has
+every record and knows the right root and number of records detects that a
+record was changed, added or removed.
 
-A chained record has two hashes. Both are written as digests
-([3.3](#33-digests)).
+**Position.** `seq` is the record's position in the tree. The cell gives each
+record it writes the next position, starting from 0. The records of a cell
+that has written *n* of them have the positions 0 to *n* − 1, each once.
 
-- Its **body digest** is the SHA-512 digest of the UTF-8 bytes of the record
-  with its `prev_hash` member removed, serialized with the JSON
-  Canonicalization Scheme
-  ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)).
-- Its **chain hash** is the SHA-512 digest of two byte strings joined: the 64
-  bytes of the previous record's chain hash, then the 64 bytes of this
-  record's body digest. The first record of the chain has no previous record,
-  and its chain hash is the SHA-512 digest of the 64 bytes of its body digest
-  alone.
+**Order.** One record comes before another if its `seq` is lower. A reader
+MUST use `seq`, and not `recorded_at`, `occurred_at` or the place of a record
+in a records file, wherever this specification says that one record comes
+before another.
 
-Every Event and Tombstone has a `prev_hash`: the chain hash of the Event or
-Tombstone the cell wrote just before it, or `null` for the first one in the
-cell. A reader computes a record's chain hash from the record alone, since
-the record carries `prev_hash`.
+**Hashes.** The tree is the one that
+[RFC 9162](https://www.rfc-editor.org/rfc/rfc9162#section-2.1.1),
+section 2.1.1, defines, with SHA-512 as its hash function. Its entries are the
+records in the order of `seq`. The entry of a record is the UTF-8 bytes of the
+whole record, serialized with the JSON Canonicalization Scheme
+([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)). That gives every node of
+the tree a hash:
 
-The two-step form lets a reader follow the chain past a record it does not
-have. It needs only that record's body digest
-([6.4](#64-the-hash-chain-in-an-export)).
+- A record's **leaf hash** is the SHA-512 digest of the byte `0x00` followed by
+  its entry. It is the hash of the node that covers this one position.
+- A node that covers *n* positions, with *n* more than 1, has two children.
+  The left one covers the first *k* of them, where *k* is the largest power of
+  two that is smaller than *n*. The right one covers the rest. The node's hash
+  is the SHA-512 digest of the byte `0x01`, the 64 bytes of the left child's
+  hash and the 64 bytes of the right child's hash, in this order.
+- The root is the hash of the node that covers every position. With one
+  record, it is that record's leaf hash. With no record, it is the SHA-512
+  digest of no bytes.
 
-Every Event and Tombstone also has a `salt`: 64 lowercase hexadecimal
-characters that encode 32 bytes from a cryptographically secure random
-generator, drawn anew for each record. The salt is part of the body, so the
-body digest of a record cannot be found by guessing the record's other
-fields. Without it, someone who holds a body digest could confirm a guess at
-a record whose identifier and timestamps are predictable.
+Wherever a hash is written down, it has the form of a digest
+([3.3](#33-digests)). This is the tree of a cell with five records:
 
-The chain of a cell is one line:
+```
+root             covers 0 to 4
+├── node         covers 0 to 3
+│   ├── node     covers 0 and 1
+│   │   ├── record 0
+│   │   └── record 1
+│   └── node     covers 2 and 3
+│       ├── record 2
+│       └── record 3
+└── record 4
+```
 
-- Every `prev_hash` is `null` or the chain hash of another Event or Tombstone
-  of the cell.
-- If the cell has any Event or Tombstone, exactly one has a `prev_hash` of
-  `null`.
-- No two records have the same `prev_hash`.
-- `recorded_at` never decreases along the chain: a record's `recorded_at`
-  MUST NOT be earlier than that of the record its `prev_hash` names.
+**Salt.** `salt` encodes 32 bytes from a cryptographically secure random
+generator, drawn anew for each record. The salt is part of the entry, so a
+record's leaf hash cannot be found by guessing the record's other fields.
+Without it, someone who holds a leaf hash could confirm a guess at a record
+whose identifier and timestamps are predictable.
 
-A cell's clock can step back. A cell therefore never writes a `recorded_at`,
-on any record, or a `created_at` on an export, that is earlier than the
-latest of those times it has already written. It writes that latest time
+**Time.** `recorded_at` never decreases as `seq` rises: a record's
+`recorded_at` MUST NOT be earlier than that of a record before it.
+
+A cell's clock can step back. A cell therefore never writes a `recorded_at` on
+a record, or a `created_at` on an export or a checkpoint, that is earlier than
+the latest of those times it has already written. It writes that latest time
 again instead. Three cases need a later time still:
 
-- After a cell writes an export, every `recorded_at` it writes is later than
-  that export's `created_at`. The `created_at` of an export is its cut
-  point: a record is at or before it, or after it ([6.3](#63-scope)). In
-  this document, a cell writes an export at its cut point. Copying the
-  export's files can take longer, and what the cell does while it copies
-  them is after the export.
+- After a cell writes an export or a checkpoint, every `recorded_at` it writes
+  is later than that `created_at`. The `created_at` is the **cut point**: a
+  record is at or before it, or after it ([6.3](#63-scope)). In this
+  document, a cell writes an export at its cut point. Copying the export's
+  files can take longer, and what the cell does while it copies them is after
+  the export.
 - When a cell destroys content after it writes an export, the Tombstone's
   `occurred_at` is later than that export's `created_at`, also when the
   cell's clock gave the same time or an earlier one.
@@ -285,12 +306,43 @@ again instead. Three cases need a later time still:
 
 This keeps every rule that compares two of these times.
 
-**Chain order** is the order the `prev_hash` links give: a record comes after
-the record its `prev_hash` names. A reader MUST use chain order, and not
-`recorded_at`, `occurred_at` or the position of a record in a records file,
-wherever this specification says one Event or Tombstone comes before another.
+### 3.6 Checkpoints
 
-The other record types are not in the chain.
+A **checkpoint** says what a cell's record tree was at one time. Someone who
+keeps it apart from the cell's exports can check an export against it
+([6.4](#64-the-record-tree-in-an-export)). It is one JSON object with five
+fields, and its schema is `checkpoint.schema.json`:
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `spec_version` | yes | string | `"0.1"` |
+| `cell_id` | yes | UUID | The cell whose record tree this is |
+| `created_at` | yes | timestamp | When the cell made the checkpoint |
+| `size` | yes | integer | The number of records the cell had written |
+| `root` | yes | digest | The root of the record tree over those records |
+
+```json
+{
+  "spec_version": "0.1",
+  "cell_id": "01a0f4c2-c400-75dc-8d3a-e7fc39d307e2",
+  "created_at": "2026-12-01T09:00:00+09:00",
+  "size": 32,
+  "root": "sha512:…"
+}
+```
+
+Every export gives a checkpoint: the `spec_version`, `cell_id` and
+`created_at` of its `manifest.json`, with the `size` and `root` of the
+manifest's `tree` ([6.2](#62-manifestjson)). A cell MAY also make a checkpoint
+without an export.
+
+A checkpoint needs both the root and the size. The root alone does not fix the
+number of records, because someone can present the hash of one record as the
+hash of a node that covers several.
+
+A checkpoint has about 300 bytes, however many records the cell has. It shows
+the number of records and nothing else about them. v0.1 does not define how a
+checkpoint is signed (open question 6).
 
 ## 4. Record types
 
@@ -379,8 +431,6 @@ that supports the claim), a `description` (text), or both.
 | `recipients` | no | array of UUID | The Persons a send or share went to, each listed once |
 | `source_id` | no | UUID | The Source the event was read from |
 | `changes` | see below | object | Required for `relabeled`, not allowed for the other actions |
-| `prev_hash` | yes | digest or null | The record's link in the hash chain ([3.5](#35-hash-chain)) |
-| `salt` | yes | string | 64 lowercase hexadecimal characters of random data ([3.5](#35-hash-chain)) |
 
 **Relabelling.** A `relabeled` Event changes the labels of its target
 ([3.4](#34-labels)). `changes` has `set`, `unset` or both:
@@ -391,12 +441,10 @@ that supports the claim), a `description` (text), or both.
 | `unset` | array of string | Names of labels to remove. At least one name, none repeated. |
 
 - A label name MUST NOT appear in both `set` and `unset`.
-- The target MUST already be written. A target that is an Event or a
-  Tombstone MUST come before the Event in chain order. For any other target,
-  its `recorded_at` MUST NOT be later than the Event's `recorded_at`.
+- The target MUST come before the Event ([3.5](#35-the-record-tree)). An Event
+  therefore cannot target itself.
 - `set` MUST NOT give a `hold` label to a record that is not a Version or a
   Document.
-- A `relabeled` Event MUST NOT target itself.
 
 This Event places a hold on a Version:
 
@@ -454,20 +502,17 @@ Version record and everything that points to it stay.
 | `method` | yes | string | `key_deleted`: the content's encryption key was deleted. `content_purged`: the stored bytes were removed. |
 | `actor_id` | yes | UUID | The Person who ordered the destruction. When a retention job destroyed the content: the Person responsible for the policy. |
 | `policy` | yes | object | `kind` is `retention` or `deletion_request`, with a `reference`, below |
-| `prev_hash` | yes | digest or null | The record's link in the hash chain ([3.5](#35-hash-chain)) |
-| `salt` | yes | string | 64 lowercase hexadecimal characters of random data ([3.5](#35-hash-chain)) |
 
 `occurred_at` is when the content was destroyed. It MUST NOT be later than
 the Tombstone's `recorded_at`, and it MUST be later than the `created_at` of
 every export the cell wrote before it destroyed the content
-([3.5](#35-hash-chain)).
+([3.5](#35-the-record-tree)).
 
-The target MUST already be written: its `recorded_at` MUST NOT be later than
-the Tombstone's `recorded_at`.
+The target MUST come before the Tombstone ([3.5](#35-the-record-tree)).
 
-The rules below use effective labels at the Tombstone's place in the hash
-chain ([3.4](#34-labels)): a record's `labels` with the `relabeled` Events
-that come before the Tombstone in chain order.
+The rules below use effective labels at the Tombstone's position
+([3.4](#34-labels)): a record's `labels` with the changes of the `relabeled`
+Events that come before the Tombstone.
 
 For every Tombstone:
 
@@ -481,8 +526,8 @@ When `policy.kind` is `retention`:
 - `reference` is required and MUST equal the `policy` of that label.
 - If that label has a `delete_after`, the Tombstone's `recorded_at` MUST NOT
   be earlier than it. `recorded_at` is the cell's own clock. It never
-  decreases along the chain ([3.5](#35-hash-chain)), and in an export it is
-  never later than the export's `created_at` ([6.2](#62-manifestjson)).
+  decreases as `seq` rises ([3.5](#35-the-record-tree)), and in an export it
+  is never later than the export's `created_at` ([6.2](#62-manifestjson)).
 
 When `policy.kind` is `deletion_request`, `reference` MAY give the request's
 identifier. A deletion request can destroy content before `delete_after`.
@@ -531,7 +576,7 @@ already use can verify that nothing in it changed.
   tagmanifest-sha512.txt
   data/
     manifest.json
-    chain.jsonl
+    tree.jsonl
     context.jsonld
     records/
       source.jsonl
@@ -552,7 +597,7 @@ already use can verify that nothing in it changed.
 | `manifest-sha512.txt` | The SHA-512 checksum of every file under `data/`. It is the only payload manifest. |
 | `tagmanifest-sha512.txt` | The SHA-512 checksum of `bagit.txt`, `bag-info.txt` and `manifest-sha512.txt`. Required, so that a change to those files is detected. |
 | `data/manifest.json` | What the export covers ([6.2](#62-manifestjson)) |
-| `data/chain.jsonl` | The hash chain the export covers, in order ([6.4](#64-the-hash-chain-in-an-export)) |
+| `data/tree.jsonl` | The hashes of the parts of the record tree that the export holds no record for ([6.4](#64-the-record-tree-in-an-export)) |
 | `data/context.jsonld` | A copy of this spec version's `context.jsonld` |
 | `data/records/<type>.jsonl` | The records of one type, one per line. All eight files are present; a file with no records is empty. |
 | `data/ocfl/` | The OCFL storage root with the embedded content ([7](#7-content)). Absent when `scope.content` is `omitted`. |
@@ -581,7 +626,15 @@ holds. Its schema is `manifest.schema.json`.
 | `actor_id` | no | UUID | The Person who ran the export |
 | `scope` | yes | object | Which records and content the export holds ([6.3](#63-scope)) |
 | `record_counts` | yes | object | For each of the eight record types, the number of records in its file |
-| `chain` | yes | object | The part of the hash chain the export covers ([6.4](#64-the-hash-chain-in-an-export)) |
+| `tree` | yes | object | The cell's record tree at `created_at`, below |
+
+`tree` has three fields, and all are required:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `base` | integer | The first position the export covers: 0 for a full export, and the `tree.size` of the export before for an incremental one |
+| `size` | integer | The number of records the cell had written at `created_at`. The export covers the positions from `base` to `size` − 1, and none if the two are equal. |
+| `root` | digest | The root of the record tree over those records ([3.5](#35-the-record-tree)) |
 
 ### 6.3 Scope
 
@@ -613,27 +666,22 @@ belong to two series that share the exports up to that one.
   version directory from `v1`, so a series that included content in some
   exports only would hold objects with versions missing.
 
-**What an export covers.** An export covers part of the hash chain, and it
-holds records:
+**What an export covers.** An export covers a range of positions in the
+cell's record tree ([3.5](#35-the-record-tree)), from `tree.base` to
+`tree.size` − 1:
 
-- A full export covers the chain from its first record. An incremental export
-  covers the chain after the `head` of the export before it. Both cover the
-  chain up to the last Event or Tombstone the cell wrote before the export,
-  so `chain.head` is the cell's chain hash at `created_at`. The chained
-  records an export holds are among those it covers, so an Event or Tombstone
-  that an earlier export of the series left out stays out of the series.
-- Of the records that are not chained, an unfiltered export holds every
-  record the cell has that is not in an earlier export of the series.
-- A filtered full export holds the records that are not chained and that its
-  filter keeps. A filtered incremental export holds, of those its filter
-  keeps, only records whose `recorded_at` is later than the `created_at` of
-  the export before it. A record that an export of a filtered series left
-  out therefore stays out of the series, whatever happens to its labels
-  later. To export it, start a new series with a full export.
+- A full export covers every record the cell wrote before the export. An
+  incremental export covers those that the cell wrote after the export before
+  it.
+- An export holds only records that it covers. With no filter, it holds all
+  of them. With a filter, it holds those that the filter keeps.
+- A record that an export of a filtered series left out stays out of the
+  series, whatever happens to its labels later, because no later export of
+  the series covers it. To export it, start a new series with a full export.
 
 The `created_at` of an export is its cut point. A cell writes every later
-record with a later `recorded_at` ([3.5](#35-hash-chain)), so each record is
-on one side of it. A reader that holds the export before an incremental
+record with a later `recorded_at` ([3.5](#35-the-record-tree)), so each record
+is on one side of it. A reader that holds the export before an incremental
 export checks that every record in the incremental export has a
 `recorded_at` later than the earlier export's `created_at`.
 
@@ -647,15 +695,14 @@ the export or in an earlier export of its series:
 - If a Version is in the export, its Document is in the series so far. If a
   Document is in the export, its Source is in the series so far.
 - If a record is in the series so far, the export holds every `relabeled`
-  Event and every Tombstone that targets it, among the chained records the
-  export covers.
+  Event and every Tombstone that targets it, among the records the export
+  covers.
 
 The second rule takes precedence over what the filter is meant to hide. A
-record enters a filtered series in the first export written after the record
-itself, so every `relabeled` Event and Tombstone that targets it is among
-the chained records that this export and the later ones cover. A reader of
-the series therefore computes the right effective labels for every record it
-has, and does not take destroyed content for lost content.
+`relabeled` Event or a Tombstone comes after its target, so the export that
+holds the target, or a later one, covers it. A reader of the series therefore
+computes the right effective labels for every record it has, and does not
+take destroyed content for lost content.
 
 **References.** In an unfiltered export, every identifier that a record or
 `manifest.json` uses to refer to a record MUST name a record in the series so
@@ -663,86 +710,140 @@ far. In a filtered export it MAY name a record that was left out; a reader
 reports such a reference as *not in this export*, and it is not an error.
 [8.3](#83-checks-on-one-run) lists the fields.
 
-### 6.4 The hash chain in an export
+### 6.4 The record tree in an export
 
-`data/chain.jsonl` has one line, in chain order ([3.5](#35-hash-chain)), for
-every Event and Tombstone the export covers. Its lines are written as those of
-a records file are ([6.1](#61-layout)). Each line is one JSON object, and its
-schema is `chain.schema.json`:
+`data/tree.jsonl` gives the hashes that a reader needs to compute the root of
+the record tree and cannot compute from the export's records. The export has
+no record at a position for one of two reasons. Either the position is lower
+than `tree.base`, and its record belongs to an earlier export, or a filter
+left the record out.
 
-| Line | Meaning |
-|---|---|
-| `{"hash": …}` | An Event or Tombstone that is in the export, by its chain hash |
-| `{"omitted": …}` | An Event or Tombstone that a filter left out, by its body digest |
+The file has one line for each node of the tree over the first `tree.size`
+records ([3.5](#35-the-record-tree)) that meets all four conditions:
 
-An `omitted` line appears only in a filtered export.
+- The number of positions that the node covers is a power of two: 1, 2, 4 and
+  so on. Such a node stays in the tree, with the same hash, when the cell
+  writes more records.
+- The export holds no record at any position that the node covers.
+- The positions that the node covers are all lower than `tree.base`, or none
+  of them is.
+- The node has no parent, or its parent does not meet the first three
+  conditions.
 
-The `chain` object in `manifest.json` summarizes the file:
+The lines of the next export of the series for positions below its `tree.base`
+therefore follow from the records and the lines of this one.
+
+Each line is one JSON object, and its schema is `tree.schema.json`. The lines
+are written as those of a records file are ([6.1](#61-layout)), in the order
+of `start`.
 
 | Field | Meaning |
 |---|---|
-| `base` | The chain hash of the chained record just before the first one the export covers. `null` for a full export. For an incremental export, the `head` of the export it builds on. |
-| `head` | The chain hash of the last chained record the export covers. Equal to `base` when it covers none. |
-| `length` | The number of chained records the export covers, which is the number of lines |
-| `omitted` | How many of those the export leaves out, which is the number of `omitted` lines |
+| `start` | The first position the node covers |
+| `count` | The number of positions the node covers |
+| `hash` | The node's hash ([3.5](#35-the-record-tree)) |
 
-A reader checks the chain like this:
+With no filter, the file is empty in a full export, and has at most 53 lines in
+an incremental one. This is the file of a filtered full export that holds only
+record 2 of a cell with five records, with the hashes shortened:
 
-1. Compute the chain hash of every Event and Tombstone in the export.
-2. Set *previous* to `chain.base`. For a full export, `chain.base` MUST be
-   `null`. For an incremental export, if the reader holds the export named
-   by `previous_export_id`, `chain.base` MUST equal that export's
-   `chain.head`.
-3. Take the lines of `chain.jsonl` in order.
-   - For a `hash` line: exactly one record in the export MUST have that chain
-     hash, and its `prev_hash` MUST equal *previous*. Set *previous* to the
-     hash.
-   - For an `omitted` line: the export MUST have a `filter`. Set *previous*
-     to the chain hash computed from *previous* and the line's body digest,
-     as [3.5](#35-hash-chain) defines it.
-4. At the end:
-   - *previous* MUST equal `chain.head`.
-   - Every Event and Tombstone in the export MUST have been matched by
-     exactly one line.
-   - The number of lines MUST equal `chain.length`, and the number of
-     `omitted` lines MUST equal `chain.omitted`.
-   - `chain.length` minus `chain.omitted` MUST equal the `event` and
-     `tombstone` record counts added together.
+```
+{"start":0,"count":2,"hash":"sha512:…"}
+{"start":3,"count":1,"hash":"sha512:…"}
+{"start":4,"count":1,"hash":"sha512:…"}
+```
 
-The order of the lines is the chain order a reader uses for the effective
-labels and the Tombstone rules. Step 3 recomputes every chain hash from
-`chain.base` to `chain.head`, across the records the export leaves out.
+A reader checks the tree like this:
 
-What the check proves depends on what the reader already holds:
+1. Check the positions. The `seq` of every record in the export MUST be at
+   least `tree.base` and lower than `tree.size`, and no two records have the
+   same `seq`. In an export with no filter, every position from `tree.base` to
+   `tree.size` − 1 MUST have a record.
+2. Check the lines of `tree.jsonl`. They MUST be for the nodes that the rule
+   above gives, each once and in order.
+3. Compute the root. The records, each with its leaf hash, and the lines are
+   the pieces of the tree. Together they cover every position below
+   `tree.size` once.
+   - Take the pieces in the order of their positions, and put each one on top
+     of a stack. While the top two pieces cover the same number of positions,
+     replace them with their parent. The upper piece is the right child.
+   - After the last piece, replace the top two pieces with their parent until
+     one piece is left. Its hash is the root. With no pieces, the root is that
+     of a tree with no record.
 
-- The check alone shows that the export is consistent with itself. It does
-  not show that the export is the cell's real history, because someone who
-  rewrites every record can also rewrite every hash.
-- A reader who holds the cell's chain hash at the time of the export from
-  somewhere else, such as a note the cell's operator keeps or the `base` of a
-  later export, can compare it with `chain.head`. If they match and
-  `chain.base` is known to be right, the lines are the cell's chain from
-  `base` to `head`, one line for each chained record and in chain order.
-  `chain.base` is known to be right when the export is full, or when the
-  reader holds the export before it or its `chain.head`. Each Event and
-  Tombstone the export holds is then one of the cell's, unchanged and in its
-  place, and no chained record was added. The chain says nothing about the
-  other record types (open question 6).
-- A match does not show that the export holds every record its writer chose
-  to keep. Anyone who has the export can take a chained record out and
-  replace its `hash` line with an `omitted` line that gives the record's body
-  digest, and the chain hashes stay the same. Whether an export has a
-  `filter` is not covered by the chain either. A reader who needs to know
-  that nothing was taken out afterwards relies on how it received the bag,
-  such as a digest of `tagmanifest-sha512.txt` that it got separately. The
-  bag's manifests alone do not show it, because whoever changes the bag can
-  write them again.
-- An incremental export whose `chain.base` the reader cannot check may start
-  later in the chain than it says.
-- For an omitted record the reader learns its place in the chain and its body
-  digest, and nothing else. The `salt` keeps the body digest from confirming
-  a guess at the record ([3.5](#35-hash-chain)). The reader cannot check the
-  rules of this specification against a record it does not have.
+   The root MUST equal `tree.root`.
+4. Check the base. In a full export, `tree.base` MUST be 0. For an incremental
+   export, if the reader holds the export named by `previous_export_id`,
+   `tree.base` MUST equal that export's `tree.size`, and the root of the first
+   `tree.base` records MUST equal that export's `tree.root`. Step 3 computes
+   that root from the pieces below `tree.base` alone.
+
+**Checking against a checkpoint.** A reader can have a checkpoint of the cell
+([3.6](#36-checkpoints)) from somewhere else, such as one that the cell's
+operator or a customer kept, or one that another export gives. An export and a
+checkpoint of one cell MUST agree on three things:
+
+- **Size.** If the export's `created_at` is earlier than the checkpoint's, its
+  `tree.size` is not larger than the checkpoint's `size`. If it is later,
+  `tree.size` is not smaller. If the two times are the same, so are the sizes.
+- **Records.** A record in the export has a `seq` lower than the checkpoint's
+  `size` if its `recorded_at` is not later than the checkpoint's `created_at`,
+  and only then.
+- **Root.** The root of the tree over the cell's first `size` records is the
+  checkpoint's `root`. Step 3 computes it from the pieces below `size` alone.
+  This needs an export whose `tree.size` is not lower than `size`, and in which
+  no line of `tree.jsonl` covers positions on both sides of `size`.
+
+What the checks prove depends on what the reader already holds:
+
+- The four steps alone show that the export is consistent with itself. They
+  do not show that the export is the cell's real history, because someone who
+  rewrites the records can also compute a new root.
+- If an export agrees on the root with a checkpoint that the reader knows to
+  be right, then every record it holds at a position below the checkpoint's
+  `size` is one of the cell's, unchanged and in its place. If the export also
+  has no filter, it holds every record that it covers below that `size`. The
+  checkpoint says nothing about the records after it.
+- Agreement does not show that a filtered export holds every record its
+  writer chose to keep. Anyone who has the export can take a record out and
+  give its hash in `tree.jsonl` instead, and the root stays the same.
+- The tree covers the records only. It does not cover the rest of
+  `manifest.json`, such as `created_at`, `actor_id` and `scope`, which says
+  whether the export has a `filter` and whether it has content. Anyone who has
+  the export can also change these.
+- A reader who needs to know that nothing was taken out or changed in these two
+  ways relies on how it received the bag, such as a digest of
+  `tagmanifest-sha512.txt` that it got separately. The bag's manifests alone do
+  not show it, because whoever changes the bag can write them again.
+- An incremental export whose `tree.base` the reader cannot check may lack the
+  first records that its writer put in it.
+- For a record that a filter left out, the reader learns the position, and the
+  hash of a node that covers it alone or with its neighbours. The `salt` keeps
+  that hash from confirming a guess at the record
+  ([3.5](#35-the-record-tree)). The reader cannot check the rules of this
+  specification against a record it does not have.
+- The `salt` hides nothing that the records in the export say. The
+  `recorded_at` of the records before and after a left-out one show between
+  which times the cell wrote it. If a record in the export refers to it, the
+  reader has its identifier. A version 5 identifier is made from a name with no
+  salt, so it confirms a guess at that name ([3.1](#31-identifiers)): the
+  `actor_id` of an Event can confirm the email address of a Person that the
+  filter left out.
+
+**A small export as a proof.** A filtered export can prove to someone who has
+only a checkpoint that a few records are in the cell. It holds those records
+and the ones that [6.3](#63-scope) requires with them. If a cell has 1,000,000
+records and a full export of it holds *n* of them, `tree.jsonl` has at most
+17 × *n* + 8 lines, so at most 25 for one record. An incremental export whose
+filter keeps no record proves that the cell's later tree begins with the same
+records as the earlier one.
+
+The reader needs a checkpoint that the proof can be compared with, as the rule
+for the root above says. One whose `size` is the export's `tree.size` always
+can be, so the cell can send the checkpoint that the export gives in another
+way than the export. An older one often cannot: if an export holds only record
+5 of 1,000,000, it gives the root for 27 of the 1,000,001 sizes from 0 to
+1,000,000 (open question 11).
 
 ### 6.5 bag-info.txt
 
@@ -852,8 +953,8 @@ of every embedded Version of the Document ([4.3](#43-version)).
 
 The embedded Versions of a Document name the OCFL versions `v1`, `v2` and so
 on, with no gaps and no leading zeros, in the order the cell wrote the
-Versions. Each names a different OCFL version, and `recorded_at` never
-decreases as the number rises. The order is the cell's, not the source's: if
+Versions. Each names a different OCFL version, and the Version with the higher
+number has the higher `seq`. The order is the cell's, not the source's: if
 a connector reads an older version of a file later, that version gets the
 higher number, and an OCFL tool shows it as the object's current state.
 
@@ -924,7 +1025,7 @@ Three rules make the records and the bytes agree in every export:
 - Between destroying a Version's content and writing the Tombstone that
   records it, a cell writes no export, and no `relabeled` Event that targets
   the Version or its Document. The labels that allowed the destruction are
-  then the effective labels at the Tombstone's place in the chain
+  then the effective labels at the Tombstone's position
   ([4.8](#48-tombstone)).
 - Until a cell has copied the files of an export, it destroys no content that
   the export holds in a filled version.
@@ -939,9 +1040,9 @@ its Document, or writes an export, it repairs the gap:
 - If it destroyed a Version's content and did not write the Tombstone, it
   writes the Tombstone.
 
-With these rules and the clock rules of [3.5](#35-hash-chain), a Tombstone's
-`occurred_at` and `recorded_at` are on the same side of every export's
-`created_at`. A reader that holds an export and a Tombstone of the same cell,
+With these rules and the clock rules of [3.5](#35-the-record-tree), a
+Tombstone's `occurred_at` and `recorded_at` are on the same side of every
+export's `created_at`. A reader that holds an export and a Tombstone of the same cell,
 in the same series or not, checks this: if the Tombstone's `recorded_at` is
 later than the export's `created_at`, its `occurred_at` MUST be later too.
 
@@ -1093,8 +1194,10 @@ The validator gives one of three results:
 - For each check it did not make, it MUST report the name and the reason. The
   reasons are that the run is not whole ([8.4](#84-a-run-that-is-not-whole)),
   that the check needs something that failed another check, that the check
-  reached a limit ([8.2](#82-validating-an-export-from-someone-else)), and
-  that the validator does not have the check or was told to leave it out.
+  reached a limit ([8.2](#82-validating-an-export-from-someone-else)), that no
+  export of the run gives the root to compare with a checkpoint
+  (`tree-checkpoint`), and that the validator does not have the check or was
+  told to leave it out.
 - A check with nothing to apply to counts as made. So does a check that needs
   a record that a filter left out of a whole run, such as `tombstone-hold`
   for a Tombstone whose target is not in the run. The note
@@ -1112,6 +1215,12 @@ report is not specified.
 If `data/manifest.json` has a `spec_version` other than `0.1`, the export
 follows another version of this specification. A validator that does not
 support that version says so and gives no result.
+
+The person who runs the validator can also give it checkpoints
+([3.6](#36-checkpoints)). If one of them does not follow section 3.6, or if it
+is of a cell that none of the exports is of, the validator says so and gives
+no result. It would otherwise call exports *valid* that it compared with
+nothing.
 
 ### 8.2 Validating an export from someone else
 
@@ -1145,7 +1254,7 @@ in the run.
 
 | Check | Fails when | Section |
 |---|---|---|
-| `manifest-schema` | `manifest.json` is not an I-JSON message, its schema rejects it, or a timestamp in it names a date that does not exist. | [3.2](#32-timestamps), [6.2](#62-manifestjson) |
+| `manifest-schema` | `manifest.json` breaks a JSON rule of section 2, its schema rejects it, or a timestamp in it names a date that does not exist. | [2](#2-serialization), [3.2](#32-timestamps), [6.2](#62-manifestjson) |
 | `record-json` | A line of a records file is not one I-JSON object, has white space before or after it, or is blank, the file has a byte order mark, or the file is not empty and does not end with a line feed. An empty file has no lines and passes. | [2](#2-serialization), [6.1](#61-layout) |
 | `record-schema` | The schema of the file's record type rejects a record, or a timestamp in it names a date that does not exist. | [3.2](#32-timestamps), [4](#4-record-types) |
 | `record-count` | A records file does not have the number of records in `record_counts`. | [6.2](#62-manifestjson) |
@@ -1155,7 +1264,7 @@ in the run.
 | `id-version` | An identifier has the wrong UUID version. Version 5: a Source, a Document, a Version, an Event or Person with a `source_id`, and an Edge decided by a rule. Version 7: `cell_id`, `export_id` and a Tombstone with a `policy.kind` of `deletion_request`. For any other record the validator cannot tell which version is right. | [3](#3-fields-every-record-carries), [3.1](#31-identifiers), [6.2](#62-manifestjson) |
 | `id-name` | The `id` of a Source, a Document, a Version, a Person with a `source_id`, an Edge decided by a rule, or a Tombstone with a version 5 `id` and a `policy.kind` of `retention` is not the one that the table in section 3.1 gives. An Event's name has a key that only the connector knows, so its `id` is not checked. | [3.1](#31-identifiers) |
 | `version-pointer` | An `embedded` pointer's `ocfl_object` is not `urn:uuid:` + the `document_id`, or its `path` is longer than 255 bytes in UTF-8. | [4.3](#43-version), [7.3](#73-filled-and-empty-versions) |
-| `version-numbers` | Two embedded Versions of a Document name the same OCFL version, `recorded_at` decreases as the number rises, or, in an unfiltered run, the numbers do not start at `v1` or have a gap. This applies also when `scope.content` is `omitted`. | [7.2](#72-objects-and-their-inventories) |
+| `version-numbers` | Two embedded Versions of a Document name the same OCFL version, the one with the higher number has the lower `seq`, or, in an unfiltered run, the numbers do not start at `v1` or have a gap. This applies also when `scope.content` is `omitted`. | [7.2](#72-objects-and-their-inventories) |
 | `edge-ends` | An Edge's `subject_id` and `object_id` are the same. | [4.4](#44-edge) |
 
 **References.** The table gives every field that names a record, and the types
@@ -1184,32 +1293,36 @@ the record can have.
 | `reference-type` | The record a field names has a type the table does not give. | [4](#4-record-types) |
 | `filter-parent` | In a filtered export, a Version's Document or a Document's Source is not in the series so far. | [6.3](#63-scope) |
 
-**The hash chain.** These checks are the reader's check of
-[6.4](#64-the-hash-chain-in-an-export) and the rules of
-[3.5](#35-hash-chain).
+**The record tree.** These checks are the reader's check of
+[6.4](#64-the-record-tree-in-an-export) and the rules of
+[3.5](#35-the-record-tree).
 
 | Check | Fails when | Section |
 |---|---|---|
-| `chain-schema` | A line of `chain.jsonl` is not one I-JSON object that its schema accepts, or the file breaks a rule that `record-json` checks for a records file. | [6.4](#64-the-hash-chain-in-an-export) |
-| `chain-base` | `chain.base` is not `null` in a full export, or is not the `chain.head` of the export before in an incremental one. | [6.4](#64-the-hash-chain-in-an-export) |
-| `chain-match` | A `hash` line does not match exactly one Event or Tombstone in the export, or one of those records is not matched by exactly one line. | [6.4](#64-the-hash-chain-in-an-export) |
-| `chain-link` | A record's `prev_hash` is not the chain hash before its line. | [6.4](#64-the-hash-chain-in-an-export) |
-| `chain-head` | The last chain hash is not `chain.head`. | [6.4](#64-the-hash-chain-in-an-export) |
-| `chain-count` | `chain.length`, `chain.omitted` or the record counts disagree with the lines. | [6.4](#64-the-hash-chain-in-an-export) |
-| `chain-omitted` | There is an `omitted` line in an export with no `filter`. | [6.4](#64-the-hash-chain-in-an-export) |
-| `chain-time` | A chained record's `recorded_at` is earlier than that of a chained record before it. | [3.5](#35-hash-chain) |
-| `chain-known-head` | The person who runs the validator gave it the cell's chain hash at the time of an export, and that export's `chain.head` is another. | [6.4](#64-the-hash-chain-in-an-export) |
+| `tree-schema` | A line of `tree.jsonl` is not one I-JSON object that its schema accepts, or the file breaks a rule that `record-json` checks for a records file. | [6.4](#64-the-record-tree-in-an-export) |
+| `tree-seq` | Two records have the same `seq`, or a record's `seq` is lower than its export's `tree.base` or not lower than its `tree.size`. | [3.5](#35-the-record-tree), [6.4](#64-the-record-tree-in-an-export) |
+| `tree-omitted` | An export with no `filter` has no record at a position that it covers. | [6.3](#63-scope), [6.4](#64-the-record-tree-in-an-export) |
+| `tree-lines` | The lines of `tree.jsonl` are not those that section 6.4 asks for. | [6.4](#64-the-record-tree-in-an-export) |
+| `tree-root` | The root that the records and the lines give is not `tree.root`. | [6.4](#64-the-record-tree-in-an-export) |
+| `tree-base` | `tree.base` is higher than `tree.size`, is not 0 in a full export, or is not the `tree.size` of the export before in an incremental one. Or the root of the first `tree.base` records is not the `tree.root` of the export before. | [6.4](#64-the-record-tree-in-an-export) |
+| `tree-time` | A record's `recorded_at` is earlier than that of a record before it. | [3.5](#35-the-record-tree) |
+| `tree-checkpoint` | The person who runs the validator gave it a checkpoint of the cell, and an export of the run does not agree with it. For a checkpoint whose root no export of the run lets the validator compare, the check is not made. | [6.4](#64-the-record-tree-in-an-export) |
 
-**Labels and Tombstones.** `relabel-target`, `tombstone-hold`,
-`tombstone-policy` and `tombstone-early` use chain order, so they are not
-made on a run in which a chain check failed.
+`tree-lines` is not made on an export in which `tree-seq` or `tree-omitted`
+failed, and `tree-root` is not made on one in which `tree-lines` failed.
+`tree-time` is not made on a run in which `tree-seq` failed.
+
+**Labels and Tombstones.** `relabel-target`, `tombstone-target`,
+`tombstone-hold`, `tombstone-policy` and `tombstone-early` use the order of the
+records, so they are not made on a run in which `tree-seq` failed.
 
 | Check | Fails when | Section |
 |---|---|---|
 | `relabel-names` | A label name is in both `set` and `unset`. | [4.5](#45-event) |
-| `relabel-target` | A `relabeled` Event targets itself or a record that was not written yet, or gives a `hold` label to a record that is not a Version or a Document. | [4.5](#45-event) |
-| `tombstone-time` | A Tombstone's `occurred_at`, or its target's `recorded_at`, is later than the Tombstone's `recorded_at`. | [4.8](#48-tombstone) |
-| `tombstone-hold` | The target Version or its Document has a `hold` label at the Tombstone's place in the chain. | [4.8](#48-tombstone) |
+| `relabel-target` | A `relabeled` Event does not come after its target, or gives a `hold` label to a record that is not a Version or a Document. | [4.5](#45-event) |
+| `tombstone-time` | A Tombstone's `occurred_at` is later than its `recorded_at`. | [4.8](#48-tombstone) |
+| `tombstone-target` | A Tombstone does not come after its target. | [4.8](#48-tombstone) |
+| `tombstone-hold` | The target Version or its Document has a `hold` label at the Tombstone's position. | [4.8](#48-tombstone) |
 | `tombstone-policy` | `policy.kind` is `retention`, and the target has no `retention` label there or the label's `policy` is not the `reference`. | [4.8](#48-tombstone) |
 | `tombstone-early` | `policy.kind` is `retention`, and the Tombstone's `recorded_at` is earlier than the label's `delete_after`. | [4.8](#48-tombstone) |
 
@@ -1220,7 +1333,7 @@ made on a run in which a chain check failed.
 | `series-links` | Two exports that are not copies ([8.1](#81-input-and-result)) have one `export_id`, or the `previous_export_id` links of an export lead back to it. This check is made on all the exports given, before they are put into runs. | [6.2](#62-manifestjson), [6.3](#63-scope) |
 | `series-cell` | An export and the one before it have different `cell_id`s. | [6.3](#63-scope) |
 | `series-scope` | One of them has a `filter` and the other has none, or their `content` differs. | [6.3](#63-scope) |
-| `series-time` | An export's `created_at` is earlier than that of the one before it, or a record in it has a `recorded_at` that is not later than the earlier `created_at`. | [3.5](#35-hash-chain), [6.3](#63-scope) |
+| `series-time` | An export's `created_at` is earlier than that of the one before it, or is the same while their `tree.size`s differ. Or a record in the export has a `recorded_at` that is not later than the `created_at` of the one before. | [3.5](#35-the-record-tree), [6.3](#63-scope) |
 
 **The content.** These checks apply to a run whose `scope.content` is
 `included`, except `content-corrupt`, which also applies to a `referenced`
@@ -1242,13 +1355,13 @@ A reader can hold an incremental export and not the exports before it. The
 validator still checks what it has. It does not make these checks, and the
 result is therefore *incomplete* or *invalid*, never *valid*:
 
-- `chain-base`, `series-cell`, `series-scope` and `series-time`, for the first
-  export of the run;
+- `tree-base`, `series-cell`, `series-scope` and `series-time`, for the first
+  export of the run against the one before it;
 - `reference-found`, `reference-type` and `filter-parent`, for a field that
   names a record the run does not hold. The record can be in an export the
   reader does not have;
 - `record-id-unique`, against the exports the reader does not have;
-- `chain-time`, against the chained records of those exports;
+- `tree-time`, against the records of those exports;
 - the checks on labels and Tombstones, for a target or a target's Document
   that the run does not hold;
 - `version-numbers` and the `ocfl-` checks, for a Document that the run does
@@ -1257,26 +1370,26 @@ result is therefore *incomplete* or *invalid*, never *valid*:
   last export, because a Document is never in a later export than its
   Versions.
 
-For a record the run does hold, the effective labels are always known. A
-`relabeled` Event is written after its target, so it is in the export that
-holds the target or in a later one.
+For a record the run does hold, the effective labels are known, unless a filter
+left out a `relabeled` Event that section 6.3 requires. A `relabeled` Event
+comes after its target, so it is in the export that holds the target or in a
+later one.
 
 ### 8.5 Checks across runs of one cell
 
 A reader can hold two series of one cell, for example a full export from each
-month. Each then checks the other. The chain hashes of a run, in order, are
-its first `chain.base`, which is `null` in a whole run, and the one that each
-line of its `chain.jsonl` files gives, `omitted` lines included.
-`cell-chain`, `cell-chain-kept` and `cell-filter-kept` are not made on a run
-in which a chain check failed.
+month. A cell has one record tree, so each run checks the other, as far as
+their records and lines cover the same positions. The note `cell-not-compared`
+([8.6](#86-notes)) says where they do not. `cell-tree`, `cell-checkpoint` and
+`cell-filter-kept` are not made on a run in which a check of the record tree
+failed.
 
 | Check | Fails when | Section |
 |---|---|---|
 | `cell-record` | Two records in different runs have the same `id` and are not the same JSON value. A record is never rewritten. | [2](#2-serialization) |
-| `cell-record-kept` | A whole, unfiltered run does not have a record that another run has, and the record's `recorded_at` is not later than the `created_at` of the first run's last export. Such a run holds every record the cell wrote up to that time. | [2](#2-serialization), [6.3](#63-scope) |
-| `cell-chain` | One chain hash, or `null`, is followed by different chain hashes in two runs. A cell has one chain. | [3.5](#35-hash-chain) |
-| `cell-chain-kept` | A whole run whose last export has the `created_at` *T* does not have a chain hash that it must have: the `chain.head` of any export with a `created_at` not later than *T*, or the chain hash of any Event or Tombstone with a `recorded_at` not later than *T*. | [3.5](#35-hash-chain), [6.3](#63-scope) |
-| `cell-filter-kept` | An `omitted` line of a filtered run has the body digest of a `relabeled` Event or a Tombstone that another run has, and the filtered run has the record it targets. | [6.3](#63-scope) |
+| `cell-tree` | Two runs have different records at one position, or a line of `tree.jsonl` in one run has another hash than the records and lines of the other run give for the same positions. | [3.5](#35-the-record-tree) |
+| `cell-checkpoint` | An export in one run does not agree with the checkpoint that an export in the other run gives. The roots are compared where section 6.4 says that a reader can. | [6.4](#64-the-record-tree-in-an-export) |
+| `cell-filter-kept` | A run has a `relabeled` Event or a Tombstone at a position that a filtered run covers and has no record for, and the filtered run has the record it targets. | [6.3](#63-scope) |
 | `cell-destroyed` | A Tombstone has a `recorded_at` later than an export's `created_at` and an `occurred_at` that is not. This check is also made inside one run. | [7.3](#73-filled-and-empty-versions) |
 
 ### 8.6 Notes
@@ -1291,6 +1404,8 @@ an error.
 | `content-external` | The state is *unverified external*. | [6.6](#66-content-states) |
 | `content-omitted` | The state is *intentionally omitted*. | [6.6](#66-content-states) |
 | `reference-omitted` | In a filtered export, a field names a record that the run does not hold: it is *not in this export*. | [6.3](#63-scope) |
+| `checkpoint-reach` | The largest checkpoint whose root was compared with a run has a lower `size` than the run's last export. The note gives both numbers. The checkpoints show nothing about the records from that `size` on. | [6.4](#64-the-record-tree-in-an-export) |
+| `cell-not-compared` | Two runs of a cell end at different sizes, and the run with the larger one does not give the root for the smaller one. `cell-checkpoint` then did not compare these roots, and the two runs can have different records that no check finds. | [6.4](#64-the-record-tree-in-an-export) |
 | `ocfl-warning` | An OCFL validator gave a warning, such as the one for a version with no `user` or for a version directory with no inventory. | [7.2](#72-objects-and-their-inventories) |
 
 A validator MAY add notes of its own, for example where an export departs
@@ -1301,14 +1416,18 @@ from a SHOULD.
 Some rules bind the writer, and an export does not hold what a reader would
 need to check them. A validator cannot tell:
 
-- whether the export is the cell's real history, unless the reader has the
-  cell's chain hash from somewhere else and gives it to the validator
-  (`chain-known-head`);
-- whether a record outside the chain was changed or removed, unless the
-  reader holds another export of the cell that has it (open question 6);
+- whether the records are the cell's real history. If the reader has a
+  checkpoint of the cell from somewhere else and gives it to the validator
+  (`tree-checkpoint`), this is known for the records below the checkpoint's
+  `size` and not for later ones. The note `checkpoint-reach` gives the numbers;
+- whether `created_at`, `scope` and the other fields of `manifest.json` that
+  the record tree does not cover are as the cell wrote them;
+- whether two runs of one cell have the same history, where the note
+  `cell-not-compared` says that their roots were not compared;
 - whether a filter left out a `relabeled` Event or a Tombstone that targets a
-  record in the series, which section 6.3 forbids. The validator sees only an
-  `omitted` line, unless another run has the record (`cell-filter-kept`);
+  record in the series, which section 6.3 forbids. The validator sees only
+  that a position has no record, unless another run has it
+  (`cell-filter-kept`);
 - in a filtered run, whether a check that needs a record the filter left out
   would pass. The note `reference-omitted` shows where that is so;
 - whether text was kept as the source gave it, whether a `salt` is random,
@@ -1340,8 +1459,9 @@ v0.1 leaves these parts open:
 2. **Filters are described in prose only.** `scope.filter` says that records
    were left out and describes them for a person. A reader cannot tell from
    the export which rule chose them. A filtered export also discloses how
-   many chained records it left out, where they sit in the chain, and a
-   digest of each.
+   many records it left out, the position of each, between which times it was
+   written, and its identifier if a record in the export refers to it
+   ([6.4](#64-the-record-tree-in-an-export)).
 3. **Sources and Persons that change.** A record is immutable and its
    identifier is deterministic, so v0.1 cannot record that a connector was
    upgraded or that a person's display name changed. The Source record keeps
@@ -1352,9 +1472,11 @@ v0.1 leaves these parts open:
    `prov:Derivation`, including `duplicate_of` and `near_duplicate_of`. PROV
    has `prov:alternateOf` for two entities that present the same thing, and a
    PROV reader takes a derivation to have a direction that duplicates lack.
-6. **What the chain covers.** Only Events and Tombstones are in the hash
-   chain, so a reader cannot detect that a Decision, Edge or Version record
-   was removed.
+6. **Signed checkpoints.** A checkpoint shows nothing about who made it or
+   when. v0.1 does not define a signature, which would stop an outsider from
+   forging one, or a timestamp from a third party, which would also stop the
+   cell's operator from rewriting the records before it. Either can cover the
+   checkpoint as it is.
 7. **Record identifiers as IRIs.** A bare UUID becomes a relative IRI in
    JSON-LD. Writing identifiers as `urn:uuid:` IRIs would remove the need for a
    base IRI and would make every reference longer.
@@ -1375,3 +1497,10 @@ v0.1 leaves these parts open:
     The extension 0004 is more widely supported, and it names an object's
     directory by a hash, so a person cannot find a Document's directory from
     its `id`.
+11. **A small export for an older checkpoint.** A filtered export that holds few
+    records can be compared with few of the cell's older checkpoints
+    ([6.4](#64-the-record-tree-in-an-export)). The manifest's `tree` could list
+    sizes at which the lines of `tree.jsonl` end, as they do at `tree.base`. A
+    cell could then prove a record to someone who holds any one of its
+    checkpoints, with at most 19 lines more for each size in a cell of 1,000,000
+    records.

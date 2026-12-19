@@ -13,9 +13,11 @@ from golden_bag import GOLDEN_BAG
 from honest_cell import DAY, HOUR, HonestCell
 from spec_support import RECORD_TYPES, SCHEMAS, SPEC
 from spec_tables import named_rows, table_references
+from test_validate_faults import change_lines
 
 from mekoria import schema
 from mekoria.cli import main
+from mekoria.export import Export
 from mekoria.validate import CHECKS, NOTES, Limits, UnsupportedVersion, validate
 from mekoria.validate.report import MOST, Recorder
 from mekoria.validate.run import REFERENCES
@@ -287,17 +289,6 @@ def test_a_tag_manifest_that_cannot_be_read(tmp_path):
     assert {"bag-files", "bag-checksum"} <= names(report.not_made)
 
 
-def test_a_known_head_for_an_export_with_no_usable_manifest(tmp_path):
-    bag = HonestCell(tmp_path).export()
-    write(bag.path / "data/manifest.json", "{")
-    seal(bag.path)
-
-    report = validate([bag.path], heads={bag.id: "sha512:" + "0" * 128})
-
-    assert names(report.failed) == {"manifest-schema"}
-    assert "chain-known-head" in names(report.not_made)
-
-
 def test_exports_that_name_each_other(tmp_path):
     """The spec does not say which checks are made on such a loop."""
     cell = HonestCell(tmp_path)
@@ -324,9 +315,193 @@ def test_a_run_that_is_not_whole_says_what_is_missing(tmp_path):
     report = validate([cell.export(first).path])
 
     assert report.result == "incomplete"
-    missing = {"chain-base", "series-time", "reference-found", "record-id-unique"}
+    missing = {"tree-base", "series-time", "reference-found", "record-id-unique"}
     assert missing <= names(report.not_made)
     assert all(first.id in skipped.reason for skipped in report.not_made)
+
+
+LABEL_CHECKS = {
+    *("relabel-target", "tombstone-target", "tombstone-hold"),
+    *("tombstone-policy", "tombstone-early"),
+}
+
+
+def remove_the_tree(bag):
+    (bag / "data/tree.jsonl").unlink()
+    seal(bag)
+
+
+def write_a_tree_line_over_the_limit(bag):
+    write(bag / "data/tree.jsonl", "x" * 5_001)
+    seal(bag)
+
+
+def write_a_tree_line_that_is_not_json(bag):
+    write(bag / "data/tree.jsonl", "{\n")
+    seal(bag)
+
+
+def repeat_a_seq(bag):
+    change_lines(bag, "records/document.jsonl", lambda lines: lines[0].update(seq=0))
+
+
+def change_a_salt(bag):
+    salt = "0" * 64
+    change_lines(bag, "records/person.jsonl", lambda lines: lines[0].update(salt=salt))
+
+
+def spoil_a_record(bag):
+    change_lines(bag, "records/person.jsonl", lambda lines: lines[0].update(x=1))
+
+
+@pytest.mark.parametrize(
+    ("spoil", "failed", "not_made"),
+    [
+        (remove_the_tree, {"bag-files"}, {"tree-schema", "tree-lines", "tree-root"}),
+        (
+            write_a_tree_line_over_the_limit,
+            set(),
+            {"tree-schema", "tree-lines", "tree-root"},
+        ),
+        (
+            write_a_tree_line_that_is_not_json,
+            {"tree-schema"},
+            {"tree-lines", "tree-root"},
+        ),
+        (
+            repeat_a_seq,
+            {"tree-seq", "tree-omitted"},
+            {"tree-lines", "tree-root", "tree-time", *LABEL_CHECKS},
+        ),
+        (change_a_salt, {"tree-root"}, set()),
+        (
+            spoil_a_record,
+            {"record-schema"},
+            {
+                *("record-cell", "record-time", "record-id-unique", "id-version"),
+                *("id-name", "version-pointer", "version-numbers", "edge-ends"),
+                *("reference-found", "reference-type", "filter-parent"),
+                *("tree-seq", "tree-omitted", "tree-lines", "tree-root"),
+                *("tree-time", "relabel-names", "tombstone-time", *LABEL_CHECKS),
+                *("content-missing", "content-corrupt", "cell-destroyed"),
+            },
+        ),
+    ],
+)
+def test_each_check_that_is_not_made_is_reported(spoil, failed, not_made, tmp_path):
+    cell = HonestCell(tmp_path)
+    source = cell.source()
+    document = cell.document(source, "x")
+    cell.event(cell.person(source, "a"), cell.version(document, "1"))
+    good, bad = (cell.export(content=False).path for _ in range(2))
+    spoil(bad)
+    limits = Limits(json_bytes=5_000)
+
+    report = validate([bad], limits=limits)
+    assert names(report.failed) == failed
+    assert names(report.not_made) == not_made
+
+    # With another run of the cell, so are the checks that compare the runs.
+    more = {"cell-tree", "cell-checkpoint", "cell-filter-kept"}
+    if spoil is spoil_a_record:
+        more.add("cell-record")
+    for paths in ([good, bad], [bad, good]):
+        report = validate(paths, limits=limits)
+        assert names(report.not_made) == not_made | more
+        assert {one.export for one in report.not_made} == {str(bad)}
+
+
+def test_whole_numbers_can_be_written_with_a_fraction(tmp_path):
+    """JSON has one kind of number, so 5.0 is the integer 5."""
+    cell = HonestCell(tmp_path)
+    source = cell.source()
+    for number in range(4):
+        cell.document(source, str(number))
+    first = cell.export(keep=lambda record: record["seq"] < 3)
+    cell.clock += DAY
+    cell.document(source, "new")
+    paths = [first.path, cell.export(first, keep=lambda record: True).path]
+
+    def change(value):
+        for name, member in value.items():
+            if isinstance(member, dict):
+                change(member)
+            elif type(member) is int:
+                value[name] = float(member)
+
+    for path in paths:
+        change_lines(path, "tree.jsonl", lambda lines: [*map(change, lines)])
+        manifest = path / "data/manifest.json"
+        value = json.loads(manifest.read_bytes())
+        change(value)
+        assert "5.0" in json_file(value)
+        write(manifest, json_file(value))
+        seal(path)
+
+    checkpoint = Export(paths[0]).manifest.checkpoint().to_dict()
+    checkpoint["size"] = float(checkpoint["size"])
+    assert validate(paths, checkpoints=[checkpoint]).result == "valid"
+
+
+# The notes on the record tree
+
+
+def test_a_note_on_runs_whose_roots_cannot_be_compared(tmp_path):
+    """The cell changes a record between two exports, and a filter hides it."""
+    cell = HonestCell(tmp_path)
+    source = cell.source()
+    for number in range(5):
+        cell.document(source, str(number))
+    first = cell.export(content=False)
+    cell.records[next(reversed(cell.records))]["salt"] = "0" * 64
+    cell.clock += DAY
+    for number in range(5, 10):
+        cell.document(source, str(number))
+    # One hash for records 4 to 7, and the first export ends with record 5.
+    hidden = cell.export(keep=lambda record: record["seq"] < 4)
+    shown = cell.export(keep=lambda record: record["seq"] < 5)
+
+    for paths in ([first.path, hidden.path], [hidden.path, first.path]):
+        report = validate(paths)
+        assert report.result == "valid"
+        [note] = [one for one in report.notes if one.name == "cell-not-compared"]
+        assert (note.export, note.where) == (str(hidden.path), "data/manifest.json")
+        assert "the first 6 records" in note.message and first.id in note.message
+
+    # The other filter keeps record 4, so the hash of record 5 is there.
+    report = validate([first.path, shown.path])
+    assert names(report.failed) == {"cell-checkpoint", "cell-tree"}
+    assert "cell-not-compared" not in names(report.notes)
+
+    # A run whose own tree is wrong is not compared at all, and the report says so.
+    manifest = json.loads((hidden.path / "data/manifest.json").read_bytes())
+    tree = manifest["tree"] | {"root": first.manifest["tree"]["root"]}
+    change_manifest(hidden.path, tree=tree)
+    report = validate([first.path, hidden.path])
+    assert names(report.failed) == {"tree-root"}
+    assert "cell-checkpoint" in names(report.not_made)
+    assert "cell-not-compared" not in names(report.notes)
+
+
+def test_one_note_for_each_run_that_cannot_be_compared(tmp_path):
+    cell = HonestCell(tmp_path)
+    source = cell.source()
+    exports = []
+    for number in range(7):
+        cell.document(source, str(number))
+        exports.append(cell.export(keep=lambda record: record["seq"] < 1))
+        cell.clock += DAY
+
+    report = validate([export.path for export in exports])
+
+    assert report.result == "valid"
+    # The exports have 2 to 8 records. The one with 8 has the hashes of record 1,
+    # of 2 and 3, and of 4 to 7, so it gives no root for 3, 5, 6 or 7 records.
+    found = [one for one in report.notes if one.name == "cell-not-compared"]
+    assert [one.export for one in found] == [str(one.path) for one in exports[2:]]
+    last = f"the first 7 records, to compare it with export {exports[-2].id}"
+    assert found[-1].message.endswith(f"{last} and 3 others")
+    assert found[0].message.endswith(exports[1].id)
 
 
 def test_the_most_that_a_path_and_bag_info_allow(tmp_path):
@@ -584,8 +759,8 @@ def test_command_escapes_control_characters(tmp_path, capsys):
     [
         ["does-not-exist"],
         [__file__],
-        [str(GOLDEN_BAG), "--head", "x"],
-        [str(GOLDEN_BAG), "--head", "x=sha512:" + "0" * 128],
+        [str(GOLDEN_BAG), "--checkpoint", "does-not-exist"],
+        [str(GOLDEN_BAG), "--checkpoint", __file__],
     ],
 )
 def test_command_says_when_there_is_no_result(arguments, capsys):

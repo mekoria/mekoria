@@ -12,18 +12,18 @@ from tempfile import TemporaryDirectory
 from typing import Any, BinaryIO, Literal, NamedTuple
 
 from mekoria.bag import (
-    CHAIN,
     LAYOUT,
     LAYOUT_CONFIG,
     LAYOUT_CONFIG_FILE,
     LAYOUT_FILE,
     MANIFEST,
     OCFL,
+    TREE,
     content_place,
     object_directory,
 )
 from mekoria.errors import ExportError
-from mekoria.export.manifest import Chain, Filter, Manifest, RecordCounts, Scope
+from mekoria.export.manifest import Filter, Manifest, RecordCounts, Scope, Tree
 from mekoria.export.reader import Export
 from mekoria.export.series import Relabels, Series
 from mekoria.ids import uuid7
@@ -39,6 +39,7 @@ from mekoria.models import (
     short_message,
 )
 from mekoria.schema import RECORD_TYPES, SPEC_VERSION, context
+from mekoria.tree import EMPTY_ROOT, Piece, Stack, leaf_hash, missing_nodes, to_text
 from mekoria.validate import Report, validate
 from mekoria.values import instant
 
@@ -99,7 +100,12 @@ def write_export(
 
     records are all that the cell wrote up to created_at, in any order. With
     previous, the export is incremental: it is added to that series, and records
-    are those that the cell wrote after the series' last export.
+    are those that the cell wrote after the series' last export. Their `seq` are
+    the next positions of the cell's record tree, each once: from 0, or from
+    `previous.next_seq`. The hash of each one stays in memory, which takes about
+    400 bytes for a record. With previous, this reads every record of the series'
+    last export, whose hashes are a part of the tree, and takes about 220 bytes
+    for each of those.
 
     cell_id is needed without previous. With previous, the cell is that of the
     series, and a cell_id that names another one raises a ValueError.
@@ -109,9 +115,9 @@ def write_export(
     None writes an export of the records only.
 
     With filter, the export is filtered: it holds the records that filter keeps,
-    and content must be None. records are still all of them, because the chain
-    has a line for each Event and Tombstone that is left out, and because their
-    `relabeled` Events give the labels that filter is asked with. Two rules of
+    and content must be None. records are still all of them, because the export
+    has the hashes of those that are left out, and because their `relabeled`
+    Events give the labels that filter is asked with. Two rules of
     section 6.3 come before what filter answers. A Version is left out if its
     Document is not in the series, and a Document if its Source is not. A
     `relabeled` Event or a Tombstone is kept if its target is in the series. A
@@ -195,11 +201,11 @@ def _write_bag(
     content: Content | None,
     filter: RecordFilter | None,
 ) -> None:
-    chain = _ChainLines(draft.chain.base)
-    written = _Records(draft, earlier, chain, has_content=content is not None)
+    leaves = _Leaves(earlier[-1]._stack() if earlier else Stack(), draft.tree.base)
+    written = _Records(draft, earlier, leaves, has_content=content is not None)
     written.write(files, records, filter)
     manifest = draft.model_copy(
-        update={"chain": chain.write(files), "record_counts": written.counts()}
+        update={"tree": leaves.write(files), "record_counts": written.counts()}
     )
     files.write_json(MANIFEST, manifest.to_dict())
     # A filter can leave out a Version, so the numbers can have a gap.
@@ -228,7 +234,8 @@ def _draft(
     for export in earlier:
         if export.manifest.export_id == export_id:
             raise ValueError(f"the export_id is that of {export.path}")
-    head = before.chain.head if before else None
+    size = before.tree.size if before else 0
+    root = before.tree.root if before else to_text(EMPTY_ROOT)
     manifest = Manifest(
         export_id=export_id,
         cell_id=cell_id,
@@ -239,7 +246,7 @@ def _draft(
             filter=filter,
         ),
         record_counts=RecordCounts(**dict.fromkeys(RECORD_TYPES, 0)),
-        chain=Chain(base=head, head=head, length=0, omitted=0),
+        tree=Tree(base=size, size=size, root=root),
         **fields,
     )
     if before and (message := manifest.cannot_follow(before)):
@@ -286,46 +293,61 @@ class _File:
         self.size += len(data)
 
 
-class _ChainLines:
-    """The part of the hash chain that the export covers (section 6.4)."""
+class _Leaves:
+    """The records that the export covers, as leaves of the record tree."""
 
-    def __init__(self, base: str | None) -> None:
+    def __init__(self, before: Stack, base: int) -> None:
+        self._before = before
+        """The nodes that cover the positions below base."""
         self._base = base
-        self._next: dict[str | None, tuple[str, str, str | None]] = {}
-        """Of the record after each hash: its chain hash, its name and, if the
-        export leaves it out, its body digest."""
+        self._found: dict[int, tuple[bytes, int]] = {}
+        """The hash and the recorded_at of the record at each position."""
+        self.held: list[int] = []
+        """The positions of the records that the export holds."""
 
-    def add(self, record: Event | Tombstone, *, is_held: bool = True) -> None:
+    def add(self, record: Record) -> None:
         """Add a record that the export holds or leaves out, in any order."""
         name = f"{record.type} {record.id}"
-        omitted = None if is_held else record.body_digest()
-        link = (record.chain_hash(), name, omitted)
-        other = self._next.setdefault(record.prev_hash, link)
-        if other is not link:
-            raise ValueError(f"{name}: it has the prev_hash of {other[1]}")
+        if record.seq < self._base:
+            message = f"its seq is {record.seq}, and the next one after the last"
+            raise ValueError(f"{name}: {message} export of previous is {self._base}")
+        if record.seq in self._found:
+            raise ValueError(f"{name}: another record has the seq {record.seq}")
+        digest = leaf_hash(record.to_dict())
+        self._found[record.seq] = (digest, instant(record.recorded_at))
 
-    def write(self, files: _Files) -> Chain:
-        """Write the lines, and return what the manifest says of them.
+    def write(self, files: _Files) -> Tree:
+        """Write `tree.jsonl`, and return what the manifest says of the tree.
 
-        Raises ValueError if the records are not one chain that starts at base.
+        Raises ValueError if a position has no record, or if a record is earlier
+        than one before it. The validator cannot see this in the records that are
+        left out.
         """
-        base = head = self._base
-        length = left_out = 0
-        with files.open(CHAIN) as file:
-            while found := self._next.pop(head, None):
-                head, _, omitted = found
-                length += 1
-                left_out += omitted is not None
-                line = (
-                    f'{{"omitted":"{omitted}"}}' if omitted else f'{{"hash":"{head}"}}'
-                )
-                file.write(f"{line}\n".encode())
-        if self._next:
-            # The first record that was left, in the order they were added.
-            _, name, _ = next(iter(self._next.values()))
-            start = "the chain.head of previous" if base else "the start of the chain"
-            raise ValueError(f"{name}: its prev_hash does not lead back to {start}")
-        return Chain(base=base, head=head, length=length, omitted=left_out)
+        base, size = self._base, self._base + len(self._found)
+        pieces: list[Piece] = []
+        latest = None
+        for position in range(base, size):
+            if position not in self._found:
+                message = f"no record has the seq {position}, and one has a later seq"
+                raise ValueError(message)
+            digest, recorded = self._found[position]
+            if latest is not None and recorded < latest:
+                message = f"the record with the seq {position} has a recorded_at that"
+                raise ValueError(f"{message} is earlier than that of one before it")
+            latest = recorded
+            pieces.append(Piece(position, 1, digest))
+        before = {node.start: node for node in self._before.nodes}
+        with files.open(TREE) as file:
+            for start, count in missing_nodes(base, size, sorted(self.held)):
+                if start < base:
+                    digest = before[start].hash
+                else:
+                    covered = pieces[start - base : start - base + count]
+                    digest = Stack(covered).root()
+                line = {"start": start, "count": count, "hash": to_text(digest)}
+                file.write(f"{json.dumps(line, separators=(',', ':'))}\n".encode())
+        root = Stack([*self._before.nodes, *pieces]).root()
+        return Tree(base=base, size=size, root=to_text(root))
 
 
 class _Records:
@@ -335,14 +357,13 @@ class _Records:
         self,
         draft: Manifest,
         earlier: Sequence[Export],
-        chain: _ChainLines,
+        leaves: _Leaves,
         *,
         has_content: bool,
     ) -> None:
         self._cell_id = draft.cell_id
-        self._base = draft.chain.base
         self._earlier = earlier
-        self._chain = chain
+        self._leaves = leaves
         self._has_content = has_content
         self._created = instant(draft.created_at)
         cut = earlier[-1].manifest.created_at if earlier else None
@@ -358,13 +379,11 @@ class _Records:
     def write(
         self, files: _Files, records: Iterable[Record], filter: RecordFilter | None
     ) -> None:
-        held: Iterable[Record] = map(self._checked, records)
-        left_out: list[Event | Tombstone] = []
+        held: Iterable[Record] = map(self._covered, records)
         if filter is not None:
             earlier = (one.id for export in self._earlier for one in export.records())
             given = list(held)
-            relabels = _relabels(given, self._base)
-            held, left_out = _choose(given, filter, set(earlier), relabels)
+            held = _choose(given, filter, set(earlier), _relabels(given))
         with ExitStack() as stack:
             lines = {
                 name: stack.enter_context(files.open(f"data/records/{name}.jsonl"))
@@ -373,11 +392,9 @@ class _Records:
             for record in held:
                 self._add(record)
                 lines[record.type].write(f"{record.to_json()}\n".encode())
-        for record in left_out:
-            self._chain.add(record, is_held=False)
 
-    def _checked(self, given: Record) -> Record:
-        """Return a record that the cell wrote in the time of the export."""
+    def _covered(self, given: Record) -> Record:
+        """Check a record that the export covers, and return it."""
         if not isinstance(given, Record):
             raise TypeError(f"a {type(given).__name__} is not a record")
         # A record can come from model_construct, which checks nothing.
@@ -395,12 +412,12 @@ class _Records:
         if self._after is not None and recorded <= self._after:
             message = "its recorded_at is not later than the last export of previous"
             raise ValueError(f"{name}: {message}")
+        self._leaves.add(record)
         return record
 
     def _add(self, record: Record) -> None:
         self._counts[record.type] += 1
-        if isinstance(record, Event | Tombstone):
-            self._chain.add(record)
+        self._leaves.held.append(record.seq)
         if isinstance(record, Tombstone):
             self.destroyed.add(record.target_id)
         if isinstance(record, Version) and (stored := _stored(record)):
@@ -412,34 +429,26 @@ class _Records:
         return RecordCounts(**{name: self._counts[name] for name in RECORD_TYPES})
 
 
-def _relabels(records: Iterable[Record], base: str | None) -> Relabels:
-    """Return what the `relabeled` Events of the records changed.
-
-    This follows `prev_hash` from base. If the Events and Tombstones are not one
-    chain that starts at base, it has only those that it reached, and
-    `_ChainLines` raises the error.
-    """
-    after = {r.prev_hash: r for r in records if isinstance(r, Event | Tombstone)}
-    found, head = Relabels(), base
-    while (record := after.pop(head, None)) is not None:
-        if isinstance(record, Event) and record.changes:
-            found.add(record.target_id, record.changes.to_dict())
-        head = record.chain_hash()
+def _relabels(records: Iterable[Record]) -> Relabels:
+    """Return what the `relabeled` Events of the records changed."""
+    found = Relabels()
+    events = (record for record in records if isinstance(record, Event))
+    for event in sorted(events, key=lambda event: event.seq):
+        if event.changes:
+            found.add(event.target_id, event.changes.to_dict())
     return found
 
 
 def _choose(
     records: Iterable[Record], filter: RecordFilter, held: set[str], relabels: Relabels
-) -> tuple[list[Record], list[Event | Tombstone]]:
-    """Return the records that a filtered export holds, and the Events and
-    Tombstones that it leaves out (section 6.3).
+) -> list[Record]:
+    """Return the records that a filtered export holds (section 6.3).
 
     held has the ids of the records in the earlier exports of the series.
     """
     chosen: list[Record] = []
     waiting: dict[str, list[Record]] = {}
     """The records that the export holds if it holds the record with an id."""
-    left_out: list[Event | Tombstone] = []
     given: set[str] = set()
 
     def hold(record: Record) -> None:
@@ -474,11 +483,7 @@ def _choose(
             hold(record)
         elif needs is not None:
             waiting.setdefault(needs, []).append(record)
-        elif isinstance(record, Event | Tombstone):
-            left_out.append(record)
-    for records_left in waiting.values():
-        left_out += (r for r in records_left if isinstance(r, Event | Tombstone))
-    return chosen, left_out
+    return chosen
 
 
 def _objects(records: _Records, earlier: Iterable[Export]) -> dict[str, list[_Stored]]:

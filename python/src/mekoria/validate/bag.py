@@ -4,7 +4,7 @@ import hashlib
 import re
 from collections.abc import Iterator
 
-from mekoria.bag import CHAIN, MANIFEST, Bag
+from mekoria.bag import MANIFEST, TREE, Bag
 from mekoria.errors import LimitReached
 from mekoria.schema import RECORD_TYPES, context
 from mekoria.validate.report import Recorder
@@ -13,7 +13,7 @@ TAG_FILES = ("bagit.txt", "bag-info.txt", "manifest-sha512.txt")
 TAG_MANIFEST = "tagmanifest-sha512.txt"
 DATA_FILES = (
     MANIFEST,
-    CHAIN,
+    TREE,
     "data/context.jsonld",
     *(f"data/records/{name}.jsonl" for name in RECORD_TYPES),
 )

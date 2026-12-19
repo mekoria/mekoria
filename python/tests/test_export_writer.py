@@ -12,7 +12,7 @@ import pytest
 from bag_writer import sha512
 from golden_bag import GOLDEN_BAG
 from honest_cell import DAY, HonestCell, timestamp
-from spec_support import DIGEST, UUID_V7
+from spec_support import DIGEST, UUID_V7, leaf_hash, tree_nodes, tree_root
 from test_validate import history, is_public
 from test_validate_faults import scene
 
@@ -55,7 +55,7 @@ def files_of(bag: Path) -> dict[str, object]:
             lines = data.splitlines()
             data = [line for line in lines if not line.startswith(b"Payload-Oxum: ")]
             assert len(data) == len(lines) - 1
-        elif name in ("data/chain.jsonl", "data/manifest.json"):
+        elif name in ("data/tree.jsonl", "data/manifest.json"):
             lines = data.splitlines() if name.endswith("l") else [data]
             data = [json.loads(line) for line in lines]
         found[name] = None if name in CHECKSUMS else data
@@ -130,7 +130,8 @@ def test_histories_have_what_the_test_above_needs(tmp_path):
     for seed in range(40):
         for last in history(tmp_path / str(seed), seed):
             if "filter" in last.manifest["scope"]:
-                omitted += last.manifest["chain"]["omitted"] > 0
+                covered = last.cell_records[last.manifest["tree"]["base"] :]
+                omitted += len(covered) > len(last.records)
 
                 def now(record, labels=last.cell_labels):
                     return is_public({"labels": labels[record["id"]]})
@@ -202,7 +203,11 @@ def test_exports_with_no_records(cell, tmp_path):
         name = "with" if content else "without"
         first = cell.send(tmp_path / name, [], content=content)
         assert list(first.records()) == []
-        assert first.manifest.chain.head is None
+        assert first.manifest.tree.to_dict() == {
+            "base": 0,
+            "size": 0,
+            "root": f"sha512:{sha512(b'')}",
+        }
         second = cell.send(
             tmp_path / f"{name}-2", [], content=content, previous=Series([first.path])
         )
@@ -451,6 +456,14 @@ def changed(records: list, kind: type, number: int, **fields) -> list:
     return [new if record is old else record for record in records]
 
 
+def renumbered(records: list, first: int = 0) -> list:
+    """Return the records with the next positions from first on."""
+    return [
+        record.model_copy(update={"seq": seq})
+        for seq, record in enumerate(records, first)
+    ]
+
+
 LATE = timestamp(1000 * DAY)
 
 
@@ -460,11 +473,23 @@ LATE = timestamp(1000 * DAY)
         # The id of a Document does not depend on the cell_id.
         (lambda r: changed(r, Document, 0, cell_id=UUID_V7), "^document .*its cell_id"),
         (lambda r: changed(r, Person, 0, recorded_at=LATE), "later than created_at"),
-        (lambda r: without(r, Event, 0), "^event .* back to the start of the chain"),
-        (lambda r: without(r, Event, 1), "^event .* back to the start of the chain"),
-        (lambda r: changed(r, Event, 2, prev_hash=None), "has the prev_hash of event"),
-        (lambda r: without(r, Version, 0), "content is v2, and the next .* is v1$"),
-        (lambda r: [*r, r[-4]], "content is v2, and the next .* is v3$"),
+        (lambda r: r[1:], "^no record has the seq 0, and one has a later seq$"),
+        (lambda r: without(r, Event, 1), "^no record has the seq 6, and one has a"),
+        (lambda r: changed(r, Event, 2, seq=6), "^event .* another .* has the seq 6$"),
+        (lambda r: changed(r, Event, 2, seq=8), "^no record has the seq 7, and one"),
+        (lambda r: [*r, r[-4]], "^version .*: another record has the seq 4$"),
+        (
+            lambda r: changed(r, Event, 2, recorded_at=timestamp(0)),
+            "^the record with the seq 7 has a recorded_at that is earlier than that of",
+        ),
+        (
+            lambda r: renumbered(without(r, Version, 0)),
+            "content is v2, and the next .* is v1$",
+        ),
+        (
+            lambda r: renumbered([*r, r[-4]]),
+            "content is v2, and the next .* is v3$",
+        ),
         (lambda r: changed(r, Version, 0, location=""), "^version .* location: "),
         (lambda r: [*r, Document.model_construct()], "^document without an id: "),
         (
@@ -522,12 +547,18 @@ def test_a_series_that_the_export_cannot_follow(filled, tmp_path):
     filled.clock += DAY
     for _ in range(2):
         filled.event(filled.person_1, filled.quote)
-    records = without(filled.after(first), Event, 0)
-    message = "back to the chain.head of previous"
+    records = filled.after(first)
     previous = Series([first.path])
-    is_refused(
-        filled, tmp_path / "bag", ValueError, message, records, previous=previous
-    )
+    assert previous.next_seq == records[0].seq == 8
+    for given, message in (
+        (records[1:], "^no record has the seq 8, and one has a later seq$"),
+        (
+            renumbered(records, 7),
+            "seq is 7, and the next one after the last export of previous is 8$",
+        ),
+    ):
+        path = tmp_path / "bag"
+        is_refused(filled, path, ValueError, message, given, previous=previous)
 
 
 @pytest.mark.parametrize("make", [Path.mkdir, Path.touch, lambda p: p.symlink_to("no")])
@@ -557,7 +588,7 @@ def test_nothing_is_left_after_an_interruption(filled, tmp_path):
 
 
 def test_an_export_that_is_not_valid(filled, tmp_path):
-    records = without(filled.all(), Person, 0)
+    records = renumbered(without(filled.all(), Person, 0))
     message = r"not valid.*: reference-found fails at .* \(and 2 more\)$"
     error = is_refused(filled, tmp_path / "bag", ExportError, message, records)
     assert str(tmp_path) not in str(error)
@@ -656,22 +687,103 @@ def test_a_gap_after_the_versions_of_a_series(filled, tmp_path, has_content):
     filled.clock += DAY
     filled.version(filled.quote, "3", b"three")
     filled.version(filled.quote, "4", b"four")
-    records = without(filled.after(first), Version, 0)
+    records = renumbered(without(filled.after(first), Version, 0), 8)
     options |= {"previous": Series([first.path]), "check": False}
     message = "content is v4, and the next one of its Document is v3$"
     is_refused(filled, tmp_path / "bag", ValueError, message, records, **options)
 
 
-def test_the_earlier_exports_are_read_only_for_new_versions(filled, tmp_path):
+def test_which_records_of_the_earlier_exports_are_read(filled, tmp_path):
+    """All of the last one, for the tree, and the Versions of each for a new one."""
     first = filled.send(tmp_path / "first")
+    second = filled.send(tmp_path / "second", [], previous=Series([first.path]))
     name = first.path / "data/records/version.jsonl"
     name.write_bytes(b"{}\n")
     filled.clock += DAY
-    options = {"previous": Series([first.path]), "check": False}
-    filled.send(tmp_path / "second", [], **options)
+    both = {"previous": Series([first.path, second.path]), "check": False}
+    alone = {"previous": Series([first.path]), "check": False}
+    filled.send(tmp_path / "third", [], **both)
+    path = tmp_path / "bag"
+    is_refused(filled, path, ExportError, r"version\.jsonl:1", [], **alone)
     filled.version(filled.quote, "3", b"three")
     records = filled.all()[-1:]
-    is_refused(filled, tmp_path / "bag", ExportError, "jsonl:1", records, **options)
+    is_refused(filled, path, ExportError, r"version\.jsonl:1", records, **both)
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (lambda lines: lines[0].update(hash=DIGEST), "do not give the tree.root"),
+        (lambda lines: lines.pop(0), "do not give the tree.root"),
+        (lambda lines: lines.append(lines[0]), "do not give the tree.root"),
+        # One that covers a record that the export holds.
+        (lambda lines: lines[0].update(start=2), "do not give the tree.root"),
+        (lambda lines: lines[0].update(start=100), "do not give the tree.root"),
+        (
+            lambda lines: lines[0].update(start=0, count=2**52),
+            "do not give the tree.root",
+        ),
+        (lambda lines: lines[0].update(count=2**53), "tree.jsonl:1: .* outside"),
+        (lambda lines: lines[0].update(count=3), "tree.jsonl:1: .*count"),
+        (lambda lines: lines[0].pop("count"), "tree.jsonl:1: .*count"),
+        (lambda lines: lines[0].update(a=1), "tree.jsonl:1: .*Extra inputs"),
+    ],
+)
+def test_a_tree_of_previous_that_is_wrong(cell, tmp_path, edit, message):
+    """The next export cannot have the right root, so none is written."""
+    for number in range(3):
+        cell.document(cell.source_1, str(number), RESTRICTED)
+    first = cell.send(tmp_path / "first", content=None, filter=PUBLIC)
+    assert tree_lines(first) == [(3, 1), (4, 2)]
+    path = first.path / "data/tree.jsonl"
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    edit(lines)
+    path.write_text("".join(f"{json.dumps(line)}\n" for line in lines))
+    options = {"content": None, "filter": PUBLIC, "previous": Series([first.path])}
+    for check in (True, False):
+        options["check"] = check
+        is_refused(cell, tmp_path / "bag", ExportError, message, [], **options)
+
+
+def test_a_size_of_previous_that_is_wrong(cell, tmp_path):
+    """Its root is that of the records it has, and its size counts one more."""
+    first = cell.send(tmp_path / "first", content=None, filter=PUBLIC)
+    path = first.path / "data/manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["tree"]["size"] += 1
+    path.write_text(json.dumps(manifest))
+    options = {"content": None, "filter": PUBLIC, "previous": Series([first.path])}
+    cell.clock += DAY
+    record = cell.document(cell.source_1, "new")
+    records = renumbered([record_from_dict(record)], manifest["tree"]["size"])
+    for check in (True, False):
+        options["check"] = check
+        message = "do not give the tree.root"
+        is_refused(cell, tmp_path / "bag", ExportError, message, records, **options)
+
+
+def test_the_tree_of_an_export_after_previous(cell, tmp_path):
+    """Its size and root are those of a full export, whatever is left out."""
+    for count in range(1, 12):
+        paths = []
+        for number in range(3):
+            for place in range(count):
+                labels = RESTRICTED if (place + number) % 3 else None
+                cell.document(cell.source_1, f"{count} {number} {place}", labels)
+            previous = Series(paths) if paths else None
+            start = previous.next_seq if previous else 0
+            path = tmp_path / f"{count}-{number}"
+            options = {"content": None, "previous": previous, "filter": PUBLIC}
+            export = cell.send(path, cell.all()[start:], **options)
+            paths.append(path)
+            leaves = [leaf_hash(record) for record in cell.records.values()]
+            tree = export.manifest.tree
+            assert (tree.base, tree.size) == (start, len(leaves))
+            assert tree.root == tree_root(leaves)
+            held = {record.seq for record in export.records()}
+            assert tree_lines(export) == tree_nodes(start, len(leaves), held)
+            cell.clock += DAY
+        assert validate(paths).result == "valid"
 
 
 def test_memory_of_an_export_without_content(cell, tmp_path):
@@ -690,8 +802,10 @@ def test_memory_of_an_export_without_content(cell, tmp_path):
         tracemalloc.start()
         cell.send(tmp_path / str(len(grown)), records(), content=content, check=False)
         tracemalloc.stop()
-    # Only content needs the Versions themselves.
-    assert grown[0] < 300 * 500 < 300 * 1_000 < grown[1]
+    # The tree needs the hash of each record. Only content needs the Versions
+    # themselves.
+    assert grown[0] < len(cell.records) * 350
+    assert grown[1] - grown[0] > 300 * 1_000
 
 
 def test_a_tombstone_of_an_earlier_version(tmp_path):
@@ -764,9 +878,10 @@ def since(cell: Cell, export: Export) -> list:
     return [r for r in cell.all() if instant(r.recorded_at) > created]
 
 
-def chain_lines(export: Export) -> list[str]:
-    lines = (export.path / "data/chain.jsonl").read_text().splitlines()
-    return [next(iter(json.loads(line))) for line in lines]
+def tree_lines(export: Export) -> list[tuple[int, int]]:
+    """Return the start and the count of each line of tree.jsonl."""
+    lines = (export.path / "data/tree.jsonl").read_text().splitlines()
+    return [(line["start"], line["count"]) for line in map(json.loads, lines)]
 
 
 def test_a_filter_leaves_records_out(cell, tmp_path):
@@ -795,11 +910,11 @@ def test_a_filter_leaves_records_out(cell, tmp_path):
     assert ids(export) == set(cell.records) - gone
     # A record that is held can name one that was left out.
     assert {events[2]["id"], edge["id"]} <= ids(export)
-    assert chain_lines(export) == ["hash", "omitted", "hash"]
+    assert tree_lines(export) == [(3, 1), (4, 1), (6, 1), (8, 1)]
     manifest = export.manifest
     assert manifest.scope.filter.description == "the restricted"
-    assert (manifest.chain.length, manifest.chain.omitted) == (3, 1)
-    assert manifest.chain.head == record_from_dict(events[2]).chain_hash()
+    assert (manifest.tree.base, manifest.tree.size) == (0, 11)
+    assert manifest.tree.root == tree_root(list(map(leaf_hash, cell.records.values())))
     info = (export.path / "bag-info.txt").read_text()
     assert "Mekoria-Export-Scope: full, metadata-only, filtered\n" in info
     whole = cell.export()
@@ -814,7 +929,6 @@ def test_a_filter_is_asked_with_the_effective_labels(cell, tmp_path):
     lowered = cell.version(cell.quote, "2", b"two", labels=RESTRICTED | {"x-a": 1})
     twice = cell.version(cell.quote, "3", b"three")
     to_raised = cell.relabel(cell.person_1, raised, RESTRICTED, ["x-a"])
-    # The chain has a Tombstone before the next Events.
     cell.destroy(cell.person_1, lowered)
     to_lowered = cell.relabel(cell.person_1, lowered, remove=["confidentiality"])
     cell.relabel(cell.person_1, twice, RESTRICTED | {"x-b": 2})
@@ -845,11 +959,11 @@ def test_a_filter_is_asked_with_the_effective_labels(cell, tmp_path):
         # the record.
         held = [to_raised, to_lowered, last, of_event, to_hidden]
         assert {event["id"] for event in held} <= ids(export)
-        assert chain_lines(export) == ["hash"] * 6 + ["omitted", "hash"]
+        assert tree_lines(export) == [(3, 1), (12, 1)]
         series = Series([export.path])
         for record in series.records():
             assert series.labels(record).to_dict() == asked[record.id]
-    # In a later export, the chain starts at the head of the one before.
+    # A later export also has the hashes of what the one before covers.
     cell.clock += DAY
     late = cell.version(cell.quote, "4", b"four")
     to_late = cell.relabel(cell.person_1, late, RESTRICTED)
@@ -857,6 +971,7 @@ def test_a_filter_is_asked_with_the_effective_labels(cell, tmp_path):
     second = cell.send(tmp_path / "later", since(cell, export), **options)
     assert asked[late["id"]] == RESTRICTED
     assert ids(second) == {to_late["id"]}
+    assert tree_lines(second) == [(0, 8), (8, 4), (12, 2), (14, 1)]
     paths = [export.path, second.path, cell.export().path]
     assert validate(paths).result == "valid"
 
@@ -884,7 +999,8 @@ def test_a_filter_keeps_what_targets_a_record_of_the_series(cell, tmp_path):
         path = tmp_path / str(number)
         export = cell.send(path, records, content=None, previous=series, filter=PUBLIC)
         assert ids(export) == needed
-        assert export.manifest.chain.omitted == len(of_secret)
+        tree = export.manifest.tree
+        assert tree.size - tree.base - len(needed) == len(of_secret)
         read = Series([first.path, path])
         [held] = read.records(Version)
         assert read.labels(held).confidentiality == "restricted"
@@ -914,7 +1030,7 @@ def test_a_record_is_left_out_with_its_parent(cell, tmp_path):
         tmp_path / "1", since(cell, first), content=None, previous=series, filter=PUBLIC
     )
     assert ids(second) == set()
-    assert chain_lines(second) == ["omitted"]
+    assert tree_lines(second) == [(0, 4), (4, 2), (6, 1), (7, 1), (8, 1)]
     assert validate([first.path, second.path]).result == "valid"
 
 
@@ -966,9 +1082,9 @@ def test_arguments_that_make_no_filtered_export(filled, tmp_path):
         ),
     ):
         is_refused(filled, path, error, message, **options)
-    # The chain is checked with the records that are left out.
+    # The positions are checked with the records that are left out.
     records = without(filled.all(), Event, 0)
-    message = "back to the start of the chain"
+    message = "^no record has the seq 5, and one has a later seq$"
     is_refused(filled, path, ValueError, message, records, content=None, filter=PUBLIC)
 
 
@@ -976,8 +1092,17 @@ def test_records_that_make_no_filtered_export(filled, tmp_path):
     secret = record_from_dict(filled.document(filled.source_1, "secret", RESTRICTED))
     records = filled.all()
     for given, error, message in (
-        ([*records, secret], ValueError, "^document .*: another record has its id"),
-        ([*records, records[0]], ValueError, "^source .*: another record has its id"),
+        ([*records, secret], ValueError, "^document .*: another record has the seq 8"),
+        (
+            renumbered([*records, secret]),
+            ValueError,
+            "^document .*: another record has its id",
+        ),
+        (
+            renumbered([*records, records[0]]),
+            ValueError,
+            "^source .*: another record has its id",
+        ),
         (changed(records, Document, 1, cell_id=UUID_V7), ValueError, "its cell_id"),
         (changed(records, Document, 1, recorded_at=LATE), ValueError, "later than"),
         (changed(records, Document, 1, native_id=""), ValueError, "native_id"),
@@ -994,6 +1119,7 @@ def test_records_that_make_no_filtered_export(filled, tmp_path):
     filled.clock += DAY
     again = filled.person_1 | {
         "recorded_at": timestamp(filled.clock),
+        "seq": 9,
         "labels": RESTRICTED,
     }
     message = "^person .*: another record has its id"
@@ -1022,13 +1148,13 @@ def test_a_filter_that_is_false_is_still_a_filter(cell, tmp_path):
     first = cell.send(tmp_path / "0", content=None, filter=public)
     assert first.manifest.scope.filter is not None
     assert secret["id"] not in ids(first)
-    assert chain_lines(first) == ["omitted"]
+    assert tree_lines(first) == [(3, 1), (4, 1), (6, 1)]
     cell.clock += DAY
     cell.event(cell.person_1, secret, RESTRICTED)
     series = Series([first.path])
     options = {"content": None, "filter": public, "previous": series}
     second = cell.send(tmp_path / "1", since(cell, first), **options)
-    assert chain_lines(second) == ["omitted"]
+    assert tree_lines(second) == [(0, 4), (4, 2), (6, 1), (7, 1)]
 
 
 def test_a_filter_keeps_what_targets_any_record_of_an_earlier_export(cell, tmp_path):
@@ -1054,6 +1180,6 @@ def test_a_filter_keeps_what_targets_any_record_of_an_earlier_export(cell, tmp_p
     assert {event.target_id for event in second.records(Event)} == {
         target["id"] for target in targets
     }
-    assert chain_lines(second) == ["hash"] * len(targets) + ["omitted"]
+    assert tree_lines(second) == [(0, 8), (8, 2), (16, 1)]
     paths = [first.path, second.path, cell.export().path]
     assert validate(paths).result == "valid"

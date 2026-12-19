@@ -3,7 +3,7 @@
 | Path | Contents |
 |---|---|
 | `*.json` | One valid record of each type |
-| [`export/`](export/) | The manifest and chain file of a filtered export that holds those records |
+| [`export/`](export/) | The manifest and tree file of a filtered export that holds those 8 records of a cell that has 15 |
 | [`golden-bag/`](golden-bag/) | A whole export with content: a BagIt bag with records and an OCFL storage root |
 
 The names, addresses and numbers in the examples are invented.

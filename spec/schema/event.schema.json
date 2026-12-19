@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://mekoria.dev/spec/v0.1/schema/event.schema.json",
   "title": "Event",
-  "description": "Something a person did to a Document or Version, or a change to a record's labels. A prov:Activity. Events and Tombstones form the cell's hash chain.",
+  "description": "Something a person did to a Document or Version, or a change to a record's labels. A prov:Activity.",
   "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
   "properties": {
     "type": { "const": "event" },
@@ -58,11 +58,9 @@
     "source_id": {
       "description": "The Source the event was read from.",
       "$ref": "common.schema.json#/$defs/uuid"
-    },
-    "prev_hash": { "$ref": "common.schema.json#/$defs/prev_hash" },
-    "salt": { "$ref": "common.schema.json#/$defs/salt" }
+    }
   },
-  "required": ["action", "actor_id", "target_id", "prev_hash", "salt"],
+  "required": ["action", "actor_id", "target_id"],
   "if": {
     "properties": { "action": { "const": "relabeled" } },
     "required": ["action"]

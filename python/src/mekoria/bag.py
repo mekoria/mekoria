@@ -14,7 +14,7 @@ from mekoria.errors import LimitReached
 from mekoria.values import Limits
 
 MANIFEST = "data/manifest.json"
-CHAIN = "data/chain.jsonl"
+TREE = "data/tree.jsonl"
 OCFL = "data/ocfl/"
 LAYOUT = "0007-n-tuple-omit-prefix-storage-layout"
 """The OCFL extension that gives each object its directory (section 7.1)."""

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://mekoria.dev/spec/v0.1/schema/tombstone.schema.json",
   "title": "Tombstone",
-  "description": "A record that a Version's content was destroyed on purpose. A Mekoria type that is also a prov:Activity which invalidated the Version. Events and Tombstones form the cell's hash chain.",
+  "description": "A record that a Version's content was destroyed on purpose. A Mekoria type that is also a prov:Activity which invalidated the Version.",
   "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
   "properties": {
     "type": { "const": "tombstone" },
@@ -19,8 +19,6 @@
       "description": "The Person who ordered the destruction. When a retention job destroyed the content: the Person responsible for the policy.",
       "$ref": "common.schema.json#/$defs/uuid"
     },
-    "prev_hash": { "$ref": "common.schema.json#/$defs/prev_hash" },
-    "salt": { "$ref": "common.schema.json#/$defs/salt" },
     "policy": {
       "type": "object",
       "properties": {
@@ -43,6 +41,6 @@
       "additionalProperties": false
     }
   },
-  "required": ["target_id", "method", "actor_id", "policy", "prev_hash", "salt"],
+  "required": ["target_id", "method", "actor_id", "policy"],
   "unevaluatedProperties": false
 }

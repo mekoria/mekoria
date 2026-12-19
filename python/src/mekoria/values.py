@@ -181,21 +181,6 @@ def sha512(data: bytes) -> str:
     return "sha512:" + hashlib.sha512(data).hexdigest()
 
 
-def _digest_bytes(digest: str | None) -> bytes:
-    return b"" if digest is None else bytes.fromhex(digest.removeprefix("sha512:"))
-
-
-def body_digest(record: dict) -> str:
-    """Return the body digest of an Event or a Tombstone (section 3.5)."""
-    body = {name: value for name, value in record.items() if name != "prev_hash"}
-    return sha512(canonical(body).encode("utf-8"))
-
-
-def next_chain_hash(previous: str | None, body: str) -> str:
-    """Return the chain hash that follows another one, or null (section 3.5)."""
-    return sha512(_digest_bytes(previous) + _digest_bytes(body))
-
-
 def is_real_date(timestamp: str) -> bool:
     """Tell whether the date of a timestamp exists."""
     year, month, day = (int(part) for part in timestamp[:10].split("-"))
