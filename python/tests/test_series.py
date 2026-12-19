@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 from bag_writer import json_file, json_line, sha512
 from golden_bag import GOLDEN_BAG
-from honest_cell import DAY, HonestCell
+from honest_cell import DAY, HonestCell, timestamp
 from spec_support import UUID_V7
-from test_export import NOTES
+from test_export import NOTES, failed_in_one_record
 from test_validate import history, is_public
 from test_validate_faults import FAULTS, later, scene, series
 
@@ -116,6 +116,14 @@ def test_every_series_that_follows_the_rules(seed, tmp_path):
         expected = labels_of(records)
         for id, record in found.items():
             assert read.labels(record).to_dict() == expected[id]
+        given = {
+            r["target_id"]: r["content"]
+            for r in records
+            if r.get("action") == "embedded"
+        }
+        for version in read.records(Version):
+            pointer = read.pointer(version).to_dict()
+            assert pointer == given.get(version.id, version.content.to_dict())
         assert states_of(read) == expected_states
         for version in read.records(Version):
             if version.id in expected_states:
@@ -129,7 +137,7 @@ def test_every_series_that_follows_the_rules(seed, tmp_path):
 
 
 def test_histories_have_what_the_test_above_needs(tmp_path):
-    relabeled = destroyed_later = filtered = content_later = 0
+    relabeled = destroyed_later = filtered = content_later = embedded_later = 0
     for seed in range(40):
         for last in history(tmp_path / str(seed), seed):
             place = {r["id"]: n for n, e in enumerate(last.series) for r in e.records}
@@ -138,6 +146,9 @@ def test_histories_have_what_the_test_above_needs(tmp_path):
                     target = place.get(record.get("target_id"), number)
                     relabeled += target < number and record.get("action") == "relabeled"
                     destroyed_later += target < number and record["type"] == "tombstone"
+                    embedded_later += (
+                        target < number and record.get("action") == "embedded"
+                    )
             filtered += len(last.series) > 1 and "filter" in last.manifest["scope"]
             read = Series(export.path for export in last.series)
             for export in read.exports[1:]:
@@ -145,7 +156,8 @@ def test_histories_have_what_the_test_above_needs(tmp_path):
                     content_later += (
                         read.content_state(version) is ContentState.VERIFIED
                     )
-    assert min(relabeled, destroyed_later, filtered, content_later) > 10
+    counts = (relabeled, destroyed_later, filtered, content_later, embedded_later)
+    assert min(counts) > 10
 
 
 def test_one_export_is_a_series():
@@ -247,7 +259,7 @@ def test_records_that_the_series_does_not_hold(tmp_path):
     for version in both.records(Version):
         changed = version.model_copy(update={"filename": "other.txt"})
         for ask in (
-            *(both.labels, both.content_state),
+            *(both.labels, both.pointer, both.content_state),
             *(both.content_path, both.read_content),
         ):
             with pytest.raises(ValueError, match="not hold this version"):
@@ -262,10 +274,132 @@ def test_an_instance_of_a_subclass_is_the_same_record(tmp_path):
     for version in read.records(Version):
         mine = Mine(**version.to_dict())
         for ask in (
-            *(read.labels, read.content_state),
+            *(read.labels, read.pointer, read.content_state),
             *(read.content_path, read.read_content),
         ):
             assert ask(mine) == ask(version)
+
+
+# Content that is embedded later
+
+
+@pytest.mark.parametrize(
+    ("kind", "state"),
+    [
+        ("fingerprint", ContentState.FINGERPRINT),
+        ("referenced", ContentState.EXTERNAL),
+    ],
+)
+def test_content_that_a_later_export_embeds(kind, state, tmp_path):
+    s = scene(tmp_path)
+    s.draft = s.cell.version(s.quote, "draft", b"draft", kind=kind)
+    paths = series(s, lambda: s.cell.embed(s.sato, s.draft, b"draft"))
+    read = Series(paths)
+    first, second = read.exports
+    [version] = [v for v in read.records(Version) if v.id == s.draft["id"]]
+    [event] = [e for e in read.records(Event) if e.action == "embedded"]
+
+    assert version.content.kind == kind
+    assert read.pointer(version) == event.content
+    assert read.content_state(version) is ContentState.VERIFIED
+    assert read.read_content(version) == b"draft"
+    path = read.content_path(version)
+    assert path.is_relative_to(second.path) and path.read_bytes() == b"draft"
+    # The first export knows nothing of it, and the second one lacks the record.
+    assert first.pointer(version) == version.content
+    assert first.content_path(version) is None
+    assert first.content_state(version) is state
+    with pytest.raises(ValueError, match="does not hold this Version"):
+        second.pointer(version)
+    assert Series(paths[:1]).pointer(version) == version.content
+
+    path.unlink()
+    assert Series(paths).content_state(version) is ContentState.MISSING
+    path.write_bytes(b"other")
+    with pytest.raises(ContentUnavailable, match="is corrupt"):
+        Series(paths).read_content(version)
+
+
+def test_content_that_is_destroyed_after_it_was_embedded_later(tmp_path):
+    s = scene(tmp_path)
+    s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
+    first = s.cell.export()
+    s.cell.clock += DAY
+    s.cell.embed(s.sato, s.draft, b"draft")
+    second = s.cell.export(first)
+    s.cell.clock += DAY
+    s.cell.destroy(s.sato, s.draft)
+    paths = [first.path, second.path, s.cell.export(second).path]
+
+    assert validate(paths).result == "valid"
+    for read, state in (
+        (Series(paths[:1]), ContentState.FINGERPRINT),
+        (Series(paths[:2]), ContentState.VERIFIED),
+        (Series(paths), ContentState.DESTROYED),
+    ):
+        [version] = [v for v in read.records(Version) if v.id == s.draft["id"]]
+        assert read.content_state(version) is state
+
+
+def test_two_pointers_for_one_version(tmp_path):
+    """This is an error, which the validator reports. The first pointer counts."""
+    s = scene(tmp_path)
+    s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
+    embedded = s.cell.embed(s.sato, s.draft, b"draft")
+    s.cell.embed(s.sato, s.quote_1, b"quote 1")
+    other = embedded["content"] | {"path": "other.txt"}
+    s.cell.records["again"] = embedded | {"content": other}
+    s.cell.renumber()
+    path = s.cell.export(content=False).path
+    # The order of the lines has no meaning.
+    change(path / "data/records/event.jsonl", lambda events: events.reverse())
+    assert "embed-target" in {one.name for one in validate([path]).failed}
+    expected = {
+        s.draft["id"]: embedded["content"],
+        s.quote_1["id"]: s.quote_1["content"],
+    }
+    for read in (Export(path), Series([path])):
+        versions = {v.id: v for v in read.records(Version)}
+        for id, pointer in expected.items():
+            assert read.pointer(versions[id]).to_dict() == pointer
+
+
+def test_two_pointers_for_one_version_in_two_exports(tmp_path):
+    s = scene(tmp_path)
+    s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
+    embedded = s.cell.embed(s.sato, s.draft, b"draft")
+    first = s.cell.export(content=False)
+    s.cell.clock += DAY
+    s.cell.records["again"] = embedded | {
+        "recorded_at": timestamp(s.cell.clock),
+        "content": embedded["content"] | {"path": "other.txt"},
+    }
+    s.cell.renumber()
+    second = s.cell.export(first, content=False)
+    paths = [first.path, second.path]
+    assert "embed-target" in {one.name for one in validate(paths).failed}
+    read = Series(paths)
+    assert len([e for e in read.records(Event) if e.action == "embedded"]) == 2
+    [version] = [v for v in read.records(Version) if v.id == s.draft["id"]]
+    assert read.pointer(version).to_dict() == embedded["content"]
+
+
+def test_an_embedded_event_whose_target_is_in_an_export_that_is_not_given(tmp_path):
+    """One incremental export is read and checked alone."""
+    s = scene(tmp_path)
+    s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
+    _, path = series(s, lambda: s.cell.embed(s.sato, s.draft, b"draft"))
+    report = validate([path])
+    assert report.failed == []
+    assert {"embed-target", "version-pointer"} <= {one.name for one in report.not_made}
+    assert s.draft["id"] not in {v.id for v in Export(path).records(Version)}
+
+    [file] = path.glob("data/ocfl/*/*/*/v3/content/*")
+    file.write_bytes(b"other")
+    report = validate([path])
+    assert s.draft["id"] in {
+        one.where for one in report.failed if one.name == "content-corrupt"
+    }
 
 
 # What does not make a series
@@ -491,10 +625,17 @@ def test_series_agrees_with_the_validator_on_faults(function, checks, tmp_path):
     except (ExportError, LimitReached):
         assert validate(paths).result != "valid"
         return
-    failed = {finding.name for finding in validate(paths).failed}
+    failed = failed_in_one_record(validate(paths))
     assert not failed & {
         *("manifest-schema", "record-json", "record-schema", "record-count"),
         *("record-cell", "record-time", "id-version", "id-name", "version-pointer"),
         *("series-links", "series-cell", "series-scope", "series-time"),
     }
-    assert states_of(read) == states_of_the_validator(paths)
+    held = {version.id: version for version in read.records(Version)}
+    expected = states_of_the_validator(paths)
+    expected = {id: s for id, s in expected.items() if id in held}
+    for id, version in held.items():
+        # The validator reports the two records, and the reader the bytes.
+        if read.pointer(version).digest != version.content.digest:
+            expected[id] = ContentState.CORRUPT
+    assert states_of(read) == expected

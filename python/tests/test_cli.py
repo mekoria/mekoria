@@ -79,7 +79,11 @@ def counts_of(exports: list) -> dict:
         for id in {*sources, *documents}
     ]
     targets = {r["target_id"] for r in records if r["type"] == "tombstone"}
-    kinds = Counter(record["content"]["kind"] for record in held)
+    later = {r["target_id"] for r in records if r.get("action") == "embedded"}
+    kinds = Counter(
+        "embedded" if record["id"] in later else record["content"]["kind"]
+        for record in held
+    )
     return {
         # The histories of the test cell have one Source, so there is no order.
         "sources": found,
@@ -222,17 +226,17 @@ def test_inspect_shows_the_golden_bag(capsys):
   created at  2026-12-01T09:00:00+09:00
   range       full
   content     included
-  records     3 source, 6 document, 8 version, 2 edge, 6 event, 4 person, \
+  records     3 source, 6 document, 9 version, 2 edge, 7 event, 4 person, \
 2 decision, 1 tombstone
-  tree size   32
+  tree size   34
   tree root   {root}
 
 Sources:
   git "https://git.example.co.jp/sales/quote-tools.git": 1 document, 1 version
   m365_mail "tanaka@example.co.jp": 2 documents, 2 versions
-  onedrive "sales@example.co.jp": 3 documents, 5 versions
+  onedrive "sales@example.co.jp": 3 documents, 6 versions
 
-Content pointers of the versions: 6 embedded, 1 referenced, 1 fingerprint
+Content pointers of the versions: 7 embedded, 1 referenced, 1 fingerprint
   Tombstones say that the content of 1 of them was destroyed.
 """
     )

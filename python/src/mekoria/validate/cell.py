@@ -153,7 +153,8 @@ def _check_filter(runs: list[Run], report: Recorder) -> None:
         record
         for export in _exports(runs)
         for record in export.records
-        if record["type"] == "tombstone" or record.get("action") == "relabeled"
+        if record["type"] == "tombstone"
+        or record.get("action") in ("relabeled", "embedded")
     ]
     for run in runs:
         if not run.is_filtered:

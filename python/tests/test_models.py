@@ -14,6 +14,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from spec_support import RECORD_TYPES, SCHEMAS, UUID_V5, UUID_V7, example, validator
 from test_spec_schema import (
     NESTED_OBJECTS,
+    event_embedded,
     event_relabeled,
     tombstone_by_retention,
 )
@@ -215,7 +216,10 @@ def version_with(**content) -> dict:
     ],
 )
 def test_file_names_agree_with_the_schema(path):
-    check_agreement(version_with(path=path))
+    found = check_agreement(version_with(path=path))
+    event = with_its_id(event_embedded())
+    event["content"] = {**event["content"], "path": path}
+    assert check_agreement(event) == found
 
 
 def test_every_character_of_a_file_name_agrees_with_the_schema():
@@ -692,6 +696,7 @@ def test_record_cannot_change():
             },
             "x-a is in both set and unset",
         ),
+        ({**event_embedded(), "id": UUID_V5}, "version 5 UUID of 'event:embedded:"),
         (
             {**tombstone_by_retention(), "occurred_at": "2026-12-01T00:00:05+09:00"},
             "occurred_at is later than its recorded_at",
@@ -712,6 +717,30 @@ def test_rule_for_one_record_is_kept(record, message):
     assert not check_agreement(record)
     with pytest.raises(ValidationError, match=message):
         record_from_dict(record)
+
+
+@pytest.mark.parametrize(
+    ("event", "message"),
+    [
+        ({**event_embedded(), "source_id": UUID_V5}, "has no source_id"),
+        ({**event_embedded(), "action": "approved"}, "content only if it is embedded"),
+        ({**event_relabeled(), "action": "embedded"}, "changes only if"),
+        (
+            {k: v for k, v in event_embedded().items() if k != "content"},
+            "content only if it is embedded",
+        ),
+    ],
+)
+def test_the_action_of_an_event_says_what_it_has(event, message):
+    event = with_its_id(event)
+    assert not check_agreement(event)
+    with pytest.raises(ValidationError, match=message):
+        record_from_dict(event)
+
+
+def test_the_document_of_an_embedded_pointer():
+    version = record_from_dict(example("version"))
+    assert version.content.document_id == version.document_id
 
 
 @pytest.mark.parametrize(

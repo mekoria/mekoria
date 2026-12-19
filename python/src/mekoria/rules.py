@@ -20,9 +20,12 @@ def broken_rules(record: dict) -> Iterator[tuple[str, str]]:
     if record["type"] == "tombstone" and record["id"][14] != "7":
         if record["policy"]["kind"] == "deletion_request":
             yield "id-version", "its id is not a version 7 UUID"
-    if record["type"] == "version" and record["content"]["kind"] == "embedded":
-        pointer = record["content"]
-        if pointer["ocfl_object"] != f"urn:uuid:{record['document_id']}":
+    # The content of a Version, or that of an embedded Event.
+    pointer = record.get("content", {})
+    if pointer.get("kind") == "embedded":
+        # The Document of an Event's target is not in the Event.
+        document = record.get("document_id")
+        if document and pointer["ocfl_object"] != f"urn:uuid:{document}":
             yield "version-pointer", "its ocfl_object does not name its Document"
         if len(pointer["path"].encode("utf-8")) > 255:
             yield "version-pointer", "its path is longer than 255 bytes"

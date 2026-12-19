@@ -19,7 +19,7 @@ new quote.
 | `見積書_v3.xlsx`, in OneDrive | Two, both with this file name | *verified* |
 | An email kept as `message.eml`, in ISO-2022-JP as it was sent | One | *verified* |
 | `見積書_v3.xlsx`, as the attachment of the email that sent it | One, with the same bytes as the second version in OneDrive | *verified* |
-| `最新版_修正.docx`, in OneDrive | Two. The cell kept only a fingerprint of the first. | *fingerprint only*, *verified* |
+| `最新版_修正.docx`, in OneDrive | Three. The cell kept only a fingerprint of the first two, and copied the bytes of the second later. | *fingerprint only*, *verified*, *verified* |
 | `tools/price.py`, in git | One, which the record points to | *unverified external* |
 | `顧客名簿.csv`, in OneDrive | One, destroyed under a retention policy | *intentionally destroyed* |
 
@@ -33,6 +33,11 @@ The other records:
 - The Events include the sending of the attachment and a `relabeled` Event
   that places a hold on the quote in OneDrive. The hold covers both versions of
   that Document. It does not cover the attachment, which is another Document.
+- An `embedded` Event says that Sato had the cell copy the second version of the
+  Word file ([spec 4.5](../spec.md#45-event)). The Version still has the
+  `fingerprint` pointer that it was written with. The third version was
+  embedded before it, so in the OCFL object `v1` holds the third version and
+  `v2` the second.
 - One Decision has a stated reason. The other has an inferred reason, with the
   customer's email and the first quote as evidence. Software does not know
   when that decision was made, so its `occurred_at` is that of the second

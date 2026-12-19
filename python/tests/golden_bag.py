@@ -247,18 +247,16 @@ class Cell:
 
     def embedded(self, document: dict, path: str, data: bytes) -> dict:
         """Store bytes as the document's next OCFL version and return the pointer."""
+        name = f"urn:uuid:{document['id']}"
+        # A pointer is in a Version or in an `embedded` Event.
         before = [
-            r
-            for r in self.records
-            if r["type"] == "version"
-            and r["document_id"] == document["id"]
-            and r["content"]["kind"] == "embedded"
+            r for r in self.records if r.get("content", {}).get("ocfl_object") == name
         ]
         digest = f"sha512:{sha512(data)}"
         self.content[digest] = data
         return {
             "kind": "embedded",
-            "ocfl_object": f"urn:uuid:{document['id']}",
+            "ocfl_object": name,
             "version": f"v{len(before) + 1}",
             "path": path,
             "digest": digest,
@@ -495,23 +493,29 @@ def write_records() -> tuple[Cell, dict]:
         },
     )
 
-    # A Word file. The cell kept only a fingerprint of its first version.
+    # A Word file. The cell kept only a fingerprint of its first two versions.
     made = ("2026-11-09T09:30:00+09:00", "2026-11-09T09:35:00+09:00")
     name = "最新版_修正.docx"
     terms = cell.document(drive, "01GOLDENTERMS", made)
-    for native_id, text, times in [
-        ("1.0", "納期は受注後6週間とする。", made),
+    second = docx(["取引条件", "納期は受注後5週間とする。"])
+    third = docx(["取引条件", "納期は受注後4週間とする。"])
+    for native_id, data, times in [
+        ("1.0", docx(["取引条件", "納期は受注後6週間とする。"]), made),
         (
             "2.0",
-            "納期は受注後4週間とする。",
+            second,
             ("2026-11-10T13:20:00+09:00", "2026-11-10T13:25:00+09:00"),
         ),
+        (
+            "3.0",
+            third,
+            ("2026-11-11T10:10:00+09:00", "2026-11-11T10:15:00+09:00"),
+        ),
     ]:
-        data = docx(["取引条件", text])
         content = {"kind": "fingerprint", "digest": f"sha512:{sha512(data)}"}
-        if native_id == "2.0":
+        if native_id == "3.0":
             content = cell.embedded(terms, name, data)
-        cell.version(
+        version = cell.version(
             terms,
             native_id,
             times,
@@ -519,9 +523,13 @@ def write_records() -> tuple[Cell, dict]:
             filename=name,
             content=content,
         )
+        if native_id == "2.0":
+            terms_2 = version
 
-    # Sato places a hold on the quote. Later a retention job destroys the
-    # customer list, under a policy that Sato is responsible for.
+    # Sato places a hold on the quote, and has the cell copy the second version of
+    # the Word file from OneDrive, which no longer has the first one. Later a
+    # retention job destroys the customer list, under a policy that Sato is
+    # responsible for.
     held = ("2026-11-12T15:00:00+09:00", "2026-11-12T15:00:01+09:00")
     cell.write(
         "event",
@@ -531,6 +539,15 @@ def write_records() -> tuple[Cell, dict]:
         actor_id=sato["id"],
         target_id=quotes["id"],
         changes={"set": {"hold": ["LH-2026-04"]}},
+    )
+    cell.write(
+        "event",
+        uuid5(cell.id, f"event:embedded:{terms_2['id']}"),
+        ("2026-11-12T15:10:00+09:00", "2026-11-12T15:10:01+09:00"),
+        action="embedded",
+        actor_id=sato["id"],
+        target_id=terms_2["id"],
+        content=cell.embedded(terms, name, second),
     )
     cell.write(
         "tombstone",

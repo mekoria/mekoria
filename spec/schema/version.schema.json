@@ -30,7 +30,7 @@
   "unevaluatedProperties": false,
   "$defs": {
     "content": {
-      "description": "Where the version's bytes are, and their digest.",
+      "description": "The content pointer that the version was written with. It has the digest of the bytes. An embedded event can give the version another pointer later.",
       "oneOf": [
         { "$ref": "#/$defs/embedded" },
         { "$ref": "#/$defs/referenced" },
@@ -105,7 +105,7 @@
       "additionalProperties": false
     },
     "fingerprint": {
-      "description": "The bytes are not kept. Only their digest is.",
+      "description": "The cell kept the digest of the bytes and not the bytes.",
       "type": "object",
       "properties": {
         "kind": { "const": "fingerprint" },

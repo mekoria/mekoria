@@ -20,6 +20,9 @@ No spec version is published yet. The first is `spec-v0.1`. Drafted so far:
   has no defined label and goes in `x-consent`.
 - The `relabeled` Event, which changes a record's labels without rewriting
   the record, and the rule for a record's effective labels.
+- The `embedded` Event, which gives a Version that was first kept as a
+  fingerprint or a reference an `embedded` pointer to the same bytes, and the
+  rule for a Version's effective pointer.
 - The record tree: one Merkle tree over every record of a cell, built as in
   RFC 9162 with SHA-512. Each record has its position in the tree, `seq`, which
   gives the order of the records, and a random `salt`, so its leaf hash cannot

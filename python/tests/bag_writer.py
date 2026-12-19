@@ -42,20 +42,28 @@ def object_directory(root: Path, document: str) -> Path:
     return root / document[:4] / document[4:8] / document
 
 
+def embeds(record: dict) -> str | None:
+    """Return the id of the Version that a record is the pointer record of, if its
+    pointer is embedded (section 4.3)."""
+    if record.get("content", {}).get("kind") != "embedded":
+        return None
+    return record["target_id"] if record["type"] == "event" else record["id"]
+
+
 def write_object(
     root: Path,
-    versions: list[dict],
+    document: str,
+    pointer_records: list[dict],
     new: set[str],
     empty: set[str],
     content: dict[str, bytes],
 ) -> None:
     """Write what an export adds to the OCFL object of one Document.
 
-    versions has every embedded Version of the Document so far, in order. new and
-    empty have the ids of those that are new in the export, and of those that a
-    Tombstone made empty.
+    pointer_records has that of every embedded Version of the Document so far, in
+    order. new and empty have the ids of the Versions that are new in the object, and
+    of those that a Tombstone made empty.
     """
-    document = versions[0]["document_id"]
     directory = object_directory(root, document)
     inventory = {
         "id": f"urn:uuid:{document}",
@@ -66,28 +74,28 @@ def write_object(
         "versions": {},
     }
     write(directory / "0=ocfl_object_1.1", "ocfl_object_1.1\n")
-    last = [record["id"] for record in versions if record["id"] in new][-1]
-    for record in versions:
-        pointer = record["content"]
+    last = [id for id in map(embeds, pointer_records) if id in new][-1]
+    for record in pointer_records:
+        pointer, version = record["content"], embeds(record)
         name, path = pointer["version"], pointer["path"]
         state = {}
-        if record["id"] not in empty:
+        if version not in empty:
             digest = pointer["digest"].removeprefix("sha512:")
             state = {digest: [path]}
             inventory["manifest"].setdefault(digest, []).append(
                 f"{name}/content/{path}"
             )
-            if record["id"] in new:
+            if version in new:
                 data = content[pointer["digest"]]
                 write(directory / name / "content" / path, data)
         inventory["head"] = name
         inventory["versions"][name] = {
             "created": record["recorded_at"],
-            "message": record["id"],
+            "message": version,
             "state": state,
         }
         # Section 7.2: only these version directories have an inventory.
-        if record["id"] == last or record["id"] in new & empty:
+        if version == last or version in new & empty:
             write_inventory(directory / name, inventory)
     write_inventory(directory, inventory)
 
@@ -150,7 +158,7 @@ def write_bag(
     """Write an export to a directory that does not exist yet.
 
     content has the bytes of each digest. For an incremental export, earlier has
-    the Versions of the exports before it, and empty the ids of those that are
+    the records of the exports before it, and empty the ids of the Versions that are
     empty in their objects.
     """
     bag.mkdir(parents=True)
@@ -167,14 +175,16 @@ def write_bag(
         root = data / "ocfl"
         write_root_files(root)
         destroyed = {r["target_id"] for r in records if r["type"] == "tombstone"}
-        new = {r["id"] for r in records if r["type"] == "version"}
+        new = set(filter(None, map(embeds, records)))
         objects: dict[str, list[dict]] = {}
         for record in [*earlier, *records]:
-            if record["type"] == "version" and record["content"]["kind"] == "embedded":
-                objects.setdefault(record["document_id"], []).append(record)
-        for versions in objects.values():
-            if any(version["id"] in new for version in versions):
-                write_object(root, versions, new, empty | (destroyed & new), content)
+            if embeds(record):
+                document = record["content"]["ocfl_object"].removeprefix("urn:uuid:")
+                objects.setdefault(document, []).append(record)
+        gone = empty | (destroyed & new)
+        for document, found in objects.items():
+            if any(embeds(record) in new for record in found):
+                write_object(root, document, found, new, gone, content)
 
     label = scope["range"]
     label += ", metadata-only" if scope["content"] == "omitted" else ""

@@ -27,7 +27,7 @@ mek:Edge a rdfs:Class ;
 mek:Event a rdfs:Class ;
     rdfs:subClassOf prov:Activity ;
     rdfs:label "Event" ;
-    rdfs:comment "Something a person did to a Document or Version, or a change to a record's labels." .
+    rdfs:comment "Something a person did to a Document or Version, a change to a record's labels, or the copying of a Version's bytes after its record was written." .
 
 mek:Person a rdfs:Class ;
     rdfs:subClassOf prov:Agent ;

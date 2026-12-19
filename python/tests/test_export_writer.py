@@ -63,16 +63,21 @@ def files_of(bag: Path) -> dict[str, object]:
 
 
 def write_again(
-    export: Export, path: Path, previous=None, rng=None, has_content=True
+    export: Export, path: Path, previous=None, rng=None, has_content=True, series=None
 ) -> Export:
-    """Write an export that was read, with its records in another order."""
+    """Write an export that was read, with its records in another order.
+
+    series is the one that ends with the export, if it is incremental: an `embedded`
+    Event can target a Version of an earlier export.
+    """
     records = list(export.records())
     if rng:
         rng.shuffle(records)
 
     def content(version):
+        read = series or export
         as_path = rng and rng.random() < 0.5
-        return export.content_path(version) if as_path else export.read_content(version)
+        return read.content_path(version) if as_path else read.read_content(version)
 
     manifest = export.manifest
     return write_export(
@@ -121,7 +126,8 @@ def test_every_export_that_a_cell_writes(seed, tmp_path):
         if "filter" in last.manifest["scope"]:
             write_filtered(last, path, previous, rng)
         else:
-            write_again(Export(last.path), path, previous, rng)
+            series = Series(export.path for export in last.series)
+            write_again(Export(last.path), path, previous, rng, series=series)
         assert files_of(path) == files_of(last.path)
 
 
@@ -264,6 +270,91 @@ def test_content_is_asked_for_what_the_export_holds(cell, tmp_path):
 
     cell.send(tmp_path / "bag", content=content)
     assert asked == [kept["id"]]
+
+
+@pytest.mark.parametrize("kind", ["fingerprint", "referenced"])
+def test_content_of_versions_that_are_embedded_later(kind, cell, tmp_path):
+    """The Event can be in the export of its target or in a later one."""
+    old = cell.version(cell.quote, "1", b"old", kind=kind)
+    same = cell.version(cell.quote, "2", b"same", kind=kind)
+    new = cell.version(cell.quote, "3", b"new")
+    cell.embed(cell.person_1, same, b"same")
+    asked = []
+
+    def content(version):
+        assert isinstance(version, Version)
+        asked.append((version.native_id, version.content.kind))
+        return cell.content[version.content.digest]
+
+    for seed in range(3):
+        records = cell.all()
+        random.Random(seed).shuffle(records)
+        first = cell.send(tmp_path / f"first-{seed}", records, content=content)
+        assert sorted(asked) == [("2", kind), ("3", "embedded")]
+        asked.clear()
+    cell.clock += DAY
+    cell.embed(cell.person_1, old, b"old")
+    newest = cell.version(cell.quote, "4", b"newest")
+    previous = Series([first.path])
+    records = cell.after(first)
+    second = cell.send(tmp_path / "second", records, content=content, previous=previous)
+    assert sorted(asked) == [("1", kind), ("4", "embedded")]
+
+    read = Series([first.path, second.path])
+    found = {v.id: (read.pointer(v), read.read_content(v)) for v in all_versions(read)}
+    assert {id: (pointer.version, data) for id, (pointer, data) in found.items()} == {
+        new["id"]: ("v1", b"new"),
+        same["id"]: ("v2", b"same"),
+        old["id"]: ("v3", b"old"),
+        newest["id"]: ("v4", b"newest"),
+    }
+    assert validate([first.path, second.path]).result == "valid"
+
+
+def all_versions(read: Series) -> list[Version]:
+    return list(read.records(Version))
+
+
+def test_content_that_is_embedded_later_and_destroyed_in_one_export(cell, tmp_path):
+    version = cell.version(cell.quote, "1", b"one", kind="fingerprint")
+    first = cell.send(tmp_path / "first")
+    cell.clock += DAY
+    cell.embed(cell.person_1, version, b"one")
+    cell.destroy(cell.person_1, version)
+    options = {"previous": Series([first.path]), "content": lambda _: pytest.fail()}
+    second = cell.send(tmp_path / "second", cell.after(first), **options)
+    [root] = second.path.glob("data/ocfl/????/????/*")
+    assert sorted(os.listdir(root / "v1")) == [
+        "inventory.json",
+        "inventory.json.sha512",
+    ]
+    assert validate([first.path, second.path]).result == "valid"
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_embedded_events_that_make_no_export(cell, tmp_path, check):
+    version = cell.version(cell.quote, "1", b"one", kind="fingerprint")
+    cell.embed(cell.person_1, version, b"one")
+    path, records = tmp_path / "bag", cell.all()
+    message = f"^{version['id']}: an embedded Event targets it, and no Version has"
+    left = renumbered(without(records, Version, 0))
+    is_refused(cell, path, ValueError, message, left, check=check)
+    options = {"content": lambda version: b"two", "check": check}
+    message = f"^version {version['id']}: .* not have its digest"
+    is_refused(cell, path, ValueError, message, records, **options)
+    records[-1] = records[-1].model_copy(
+        update={"content": records[-1].content.model_copy(update={"version": "v2"})}
+    )
+    message = "content is v2, and the next .* is v1$"
+    is_refused(cell, path, ValueError, message, records, check=check)
+
+
+def test_an_embedded_event_with_another_digest_than_its_target(cell, tmp_path):
+    version = cell.version(cell.quote, "1", b"one", kind="fingerprint")
+    cell.embed(cell.person_1, version, b"two")
+    content = {"content": lambda version: b"two"}
+    message = "not valid.*: version-pointer fails at "
+    is_refused(cell, tmp_path / "bag", ExportError, message, **content)
 
 
 def test_large_content_is_not_kept_in_memory(cell, tmp_path):
@@ -1006,6 +1097,38 @@ def test_a_filter_keeps_what_targets_a_record_of_the_series(cell, tmp_path):
         assert read.labels(held).confidentiality == "restricted"
         assert read.content_state(held) == "intentionally destroyed"
     assert validate([first.path, path, cell.export().path]).result == "valid"
+
+
+def test_a_filter_keeps_an_embedded_event_exactly_with_its_target(cell, tmp_path):
+    """What the filter answers for the Event has no effect."""
+    kinds = {"kind": "fingerprint"}
+    public = cell.version(cell.quote, "1", b"one", **kinds)
+    secret = cell.version(cell.quote, "2", b"two", labels=RESTRICTED, **kinds)
+    later = [
+        cell.version(cell.quote, "3", b"three", **kinds),
+        cell.version(cell.quote, "4", b"four", labels=RESTRICTED, **kinds),
+    ]
+    needed = cell.embed(cell.person_1, public, b"one", labels=RESTRICTED)
+    left_out = cell.embed(cell.person_1, secret, b"two")
+    for seed in range(5):
+        records = cell.all()
+        random.Random(seed).shuffle(records)
+        options = {"content": None, "filter": PUBLIC}
+        first = cell.send(tmp_path / str(seed), records, **options)
+        assert needed["id"] in ids(first)
+        assert not {left_out["id"], secret["id"], later[1]["id"]} & ids(first)
+    cell.clock += DAY
+    held = cell.embed(cell.person_1, later[0], b"three", labels=RESTRICTED)
+    cell.embed(cell.person_1, later[1], b"four")
+    options["previous"] = Series([first.path])
+    second = cell.send(tmp_path / "later", since(cell, first), **options)
+    assert ids(second) == {held["id"]}
+    paths = [first.path, second.path]
+    read = Series(paths)
+    for version in read.records(Version):
+        assert read.pointer(version).kind == "embedded"
+        assert read.content_state(version) == "intentionally omitted"
+    assert validate([*paths, cell.export().path]).result == "valid"
 
 
 def test_a_record_is_left_out_with_its_parent(cell, tmp_path):

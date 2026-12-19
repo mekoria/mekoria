@@ -451,6 +451,49 @@ filter_hides_a_relabel
     cell-filter-kept 1 data/tree.jsonl:1
 filter_hides_a_tombstone
     cell-filter-kept 1 data/tree.jsonl:1
+filter_hides_an_embedded_event
+    cell-filter-kept 1 data/tree.jsonl:1
+embedded_event_before_its_target
+    embed-target 0 embedded
+embedded_event_after_a_tombstone
+    embed-target 0 embedded
+embedded_event_in_a_later_export_than_a_tombstone
+    embed-target 1 embedded
+embedded_event_for_a_version_that_was_embedded
+    embed-target 0 embedded
+two_embedded_events_for_one_version
+    embed-target 0 again
+    id-name 0 again
+embedded_event_with_version_7
+    id-name 0 embedded
+    id-version 0 embedded
+embedded_event_points_to_another_object
+    version-pointer 0 embedded
+embedded_event_with_another_digest
+    version-pointer 1 embedded
+embedded_event_with_a_path_of_256_bytes
+    version-pointer 0 embedded
+embedded_event_skips_a_number
+    version-numbers 0 embedded
+embedded_event_with_the_number_of_a_later_version
+    version-numbers 0 embedded
+embedded_event_names_nothing
+    reference-found 0 embedded
+embedded_event_for_a_document
+    reference-type 0 embedded
+filter_leaves_out_the_target_of_an_embedded_event
+    filter-parent 0 embedded
+content_embedded_later_is_gone
+    content-missing 1 draft
+    ocfl-valid 1 data/ocfl/quote/v3/content/後で.txt
+inventory_with_the_time_of_a_version_embedded_later
+    ocfl-inventory 1 data/ocfl/quote/inventory.json
+later_inventory_with_the_time_of_a_version_embedded_later
+    ocfl-inventory 1 data/ocfl/quote/inventory.json
+later_inventory_with_the_id_of_an_embedded_event
+    ocfl-inventory 1 data/ocfl/quote/inventory.json
+inventory_with_the_id_of_an_embedded_event
+    ocfl-inventory 0 data/ocfl/quote/inventory.json
 record_that_only_a_run_that_is_not_whole_has
     cell-checkpoint 0 data/manifest.json
     cell-checkpoint 0 decision

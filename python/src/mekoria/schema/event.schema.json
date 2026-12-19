@@ -2,8 +2,29 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://mekoria.dev/spec/v0.1/schema/event.schema.json",
   "title": "Event",
-  "description": "Something a person did to a Document or Version, or a change to a record's labels. A prov:Activity.",
-  "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
+  "description": "Something a person did to a Document or Version, a change to a record's labels, or the copying of a Version's bytes after its record was written. A prov:Activity.",
+  "allOf": [
+    { "$ref": "common.schema.json#/$defs/record" },
+    {
+      "if": {
+        "properties": { "action": { "const": "relabeled" } },
+        "required": ["action"]
+      },
+      "then": { "required": ["changes"] },
+      "else": { "not": { "required": ["changes"] } }
+    },
+    {
+      "if": {
+        "properties": { "action": { "const": "embedded" } },
+        "required": ["action"]
+      },
+      "then": {
+        "required": ["content"],
+        "not": { "required": ["source_id"] }
+      },
+      "else": { "not": { "required": ["content"] } }
+    }
+  ],
   "properties": {
     "type": { "const": "event" },
     "labels": { "$ref": "common.schema.json#/$defs/no_hold" },
@@ -15,16 +36,21 @@
         "shared_link",
         "received",
         "approved",
-        "relabeled"
+        "relabeled",
+        "embedded"
       ]
     },
     "actor_id": {
-      "description": "The Person who acted.",
+      "description": "The Person who acted. For embedded: the Person who asked for the copy, or who is responsible for the rule that did.",
       "$ref": "common.schema.json#/$defs/uuid"
     },
     "target_id": {
-      "description": "The Version or Document acted on. For relabeled: the record whose labels change, of any type.",
+      "description": "The Version or Document acted on. For relabeled: the record whose labels change, of any type. For embedded: the Version whose bytes the cell copied.",
       "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "content": {
+      "description": "The content pointer that an embedded event gives its target. Required for embedded and not allowed otherwise.",
+      "$ref": "version.schema.json#/$defs/embedded"
     },
     "changes": {
       "description": "The label changes a relabeled event makes to its target. Required for relabeled and not allowed otherwise.",
@@ -56,20 +82,10 @@
       "uniqueItems": true
     },
     "source_id": {
-      "description": "The Source the event was read from.",
+      "description": "The Source the event was read from. Not allowed for embedded.",
       "$ref": "common.schema.json#/$defs/uuid"
     }
   },
   "required": ["action", "actor_id", "target_id"],
-  "if": {
-    "properties": { "action": { "const": "relabeled" } },
-    "required": ["action"]
-  },
-  "then": {
-    "required": ["changes"]
-  },
-  "else": {
-    "not": { "required": ["changes"] }
-  },
   "unevaluatedProperties": false
 }

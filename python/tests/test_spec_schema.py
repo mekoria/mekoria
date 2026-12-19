@@ -111,6 +111,13 @@ def event_relabeled() -> dict:
     return changed("event", action="relabeled", changes=changes)
 
 
+def event_embedded() -> dict:
+    content = example("version")["content"]
+    event = changed("event", action="embedded", content=content)
+    del event["source_id"], event["recipients"]
+    return event
+
+
 def tombstone_by_retention() -> dict:
     policy = {"kind": "retention", "reference": "quotes-7y"}
     return changed("tombstone", policy=policy)
@@ -141,6 +148,11 @@ NESTED_OBJECTS = [
     ),
     (decision_inferred, ["reason", "evidence", 0], ["record_id"]),
     (event_relabeled, ["changes"], []),
+    (
+        event_embedded,
+        ["content"],
+        ["kind", "ocfl_object", "version", "path", "digest"],
+    ),
     (lambda: example("tombstone"), ["policy"], ["kind"]),
     (tombstone_by_retention, ["policy"], ["kind", "reference"]),
 ]
@@ -683,6 +695,28 @@ def test_changes_are_required_for_relabeled_and_forbidden_otherwise():
 )
 def test_relabeled_event_rejects_malformed_changes(changes):
     assert relabeled(changes)
+
+
+def test_embedded_event_has_an_embedded_pointer():
+    assert errors(event_embedded()) == []
+    for other in (version_referenced(), version_fingerprint()):
+        assert errors({**event_embedded(), "content": other["content"]})
+    for name in ("content", "actor_id"):
+        event = event_embedded()
+        del event[name]
+        assert errors(event)
+
+
+def test_only_an_embedded_event_has_content():
+    content = example("version")["content"]
+    assert errors(changed("event", content=content))
+    assert errors({**event_relabeled(), "content": content})
+
+
+def test_embedded_event_has_no_source_and_no_changes():
+    event = event_embedded()
+    assert errors({**event, "source_id": UUID_V5})
+    assert errors({**event, "changes": event_relabeled()["changes"]})
 
 
 def test_inferred_reason_takes_a_confidence_level_and_real_evidence():

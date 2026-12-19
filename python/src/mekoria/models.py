@@ -508,6 +508,11 @@ class Embedded(_Object):
     path: Annotated[Text, AfterValidator(_file_name)]
     digest: Digest
 
+    @property
+    def document_id(self) -> str:
+        """The Document whose OCFL object has the bytes."""
+        return self.ocfl_object.removeprefix("urn:uuid:")
+
 
 class Referenced(_Object):
     """A pointer to bytes in a system the customer controls (section 4.3)."""
@@ -543,7 +548,9 @@ class AccessEntry(_Object):
 class Version(Record):
     """One version of a Document (section 4.3).
 
-    `access` is None if the source reported no access list.
+    `content` is the pointer that the Version was written with. An `embedded`
+    Event can give it another one: `pointer` of an `Export` or a `Series` gives the
+    effective one. `access` is None if the source reported no access list.
     """
 
     _can_be_held = True
@@ -609,7 +616,8 @@ class LabelChanges(_Object):
 
 
 class Event(Record):
-    """Something a person did, or a change to a record's labels (section 4.5)."""
+    """Something a person did, a change to a record's labels, or the copying of a
+    Version's bytes after its record was written (section 4.5)."""
 
     type: Literal["event"] = "event"
     action: Literal[
@@ -620,6 +628,7 @@ class Event(Record):
         "received",
         "approved",
         "relabeled",
+        "embedded",
     ]
     actor_id: Uuid
     target_id: Uuid
@@ -628,13 +637,19 @@ class Event(Record):
     ) = None
     source_id: Uuid | None = None
     changes: LabelChanges | None = None
+    content: Embedded | None = None
+    """The pointer that an `embedded` Event gives its target."""
 
     @model_validator(mode="after")
-    def _check_changes(self) -> Self:
+    def _check_action(self) -> Self:
         if (self.changes is None) != (self.action != "relabeled"):
             raise ValueError("it has changes only if it is relabeled")
         if self.changes and self.target_id == self.id:
             raise ValueError("it targets itself")
+        if (self.content is None) != (self.action != "embedded"):
+            raise ValueError("it has content only if it is embedded")
+        if self.content and self.source_id is not None:
+            raise ValueError("an embedded Event has no source_id")
         return self
 
 

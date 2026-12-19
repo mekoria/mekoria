@@ -36,6 +36,7 @@ CHECKS = (
     "tree-checkpoint",
     "relabel-names",
     "relabel-target",
+    "embed-target",
     "tombstone-time",
     "tombstone-target",
     "tombstone-hold",

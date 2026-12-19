@@ -85,7 +85,9 @@ def history(directory, seed: int):
     cell = HonestCell(directory, seed)
     source = cell.source()
     people = [cell.person(source, f"{name}@example.com") for name in "ab"]
-    documents, versions, edges, destroyed = [], [], [], set()
+    documents, versions, contents, edges, destroyed = [], [], [], [], set()
+    later = set()
+    """The Versions that an `embedded` Event targets."""
     latest = {True: None, False: None}
     """The last export of a series, by whether the series has a filter."""
     exports = []
@@ -106,11 +108,20 @@ def history(directory, seed: int):
     def add():
         if not documents or rng.random() < 0.4:
             documents.append(cell.document(source, str(len(documents)), labels()))
-        kind = rng.choice(["embedded"] * 4 + ["fingerprint", "referenced"])
+        kind = rng.choice(["embedded"] * 3 + ["fingerprint", "referenced"])
         data = rng.choice([b"", b"a", b"b"])
         name = str(len(versions))
         document = rng.choice(documents)
         versions.append(cell.version(document, name, data, labels=labels(), kind=kind))
+        contents.append(data)
+
+    def embed():
+        for version, data in zip(versions, contents, strict=True):
+            id = version["id"]
+            if version["content"]["kind"] != "embedded" and id not in later | destroyed:
+                cell.embed(rng.choice(people), version, data, labels=labels())
+                later.add(id)
+                return
 
     def act():
         if versions:
@@ -142,6 +153,7 @@ def history(directory, seed: int):
     def destroy():
         for version in versions:
             embedded = version["content"]["kind"] == "embedded"
+            embedded = embedded or version["id"] in later
             if embedded and version["id"] not in destroyed:
                 if not cell.is_held(version):
                     retention = "retention" in cell.labels[version["id"]]
@@ -159,10 +171,10 @@ def history(directory, seed: int):
         latest[filtered] = cell.export(before, keep=keep, content=content)
         exports.append(latest[filtered])
 
-    for _ in range(rng.randrange(8, 40)):
+    for _ in range(rng.randrange(8, 56)):
         # The clock can step back.
         cell.clock = max(0, cell.clock + rng.choice([0, 1, HOUR, DAY, -HOUR]))
-        rng.choice([add, add, act, connect, relabel, destroy, export])()
+        rng.choice([add, add, embed, act, connect, relabel, destroy, export])()
     export()
     return exports
 
@@ -321,7 +333,7 @@ def test_a_run_that_is_not_whole_says_what_is_missing(tmp_path):
 
 
 LABEL_CHECKS = {
-    *("relabel-target", "tombstone-target", "tombstone-hold"),
+    *("relabel-target", "embed-target", "tombstone-target", "tombstone-hold"),
     *("tombstone-policy", "tombstone-early"),
 }
 

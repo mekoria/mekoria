@@ -24,6 +24,7 @@ from mekoria.export import Export, Series, write_export
 from mekoria.models import (
     Document,
     Embedded,
+    Event,
     Labels,
     Record,
     Source,
@@ -254,7 +255,10 @@ class _Writing:
         self.known: set[str] = set()
         """The ids of the Sources, the Documents and the Versions of the cell."""
         self.numbers: dict[str, int] = {}
-        """The number of embedded Versions of each Document that has one."""
+        """The number of embedded Versions of each Document that has one, without
+        those that the Events of `unread` embed."""
+        self.unread = series
+        """The series, until its Events are read."""
         self.contents: dict[str, bytes | os.PathLike] = {}
         self.skipped: list[Skipped] = []
         self.seq = 0
@@ -273,9 +277,25 @@ class _Writing:
 
     def _add(self, record: Record) -> None:
         self.known.add(record.id)
-        if isinstance(record, Version) and isinstance(record.content, Embedded):
-            document = record.document_id
+        if isinstance(record, Version):
+            self._count(record)
+
+    def _count(self, record: Version | Event) -> None:
+        if isinstance(record.content, Embedded):
+            document = record.content.document_id
             self.numbers[document] = self.numbers.get(document, 0) + 1
+
+    def _next_number(self, document: str) -> int:
+        """Return the number of the next OCFL version of a Document.
+
+        The first call reads the Events. A cell can have many, and a run that
+        finds nothing new does not need them.
+        """
+        if self.unread is not None:
+            for event in self.unread.records(Event):
+                self._count(event)
+            self.unread = None
+        return self.numbers.get(document, 0) + 1
 
     def content(self, version: Version) -> bytes | os.PathLike:
         return self.contents[version.id]
@@ -385,10 +405,12 @@ class _Writing:
         return copy, f"sha512:{found.hexdigest()}"
 
     def _pointer(self, document: str, name: str | None, digest: str) -> Embedded:
+        number = self._next_number(document)
+
         def pointer(path: str) -> Embedded:
             return Embedded(
                 ocfl_object=f"urn:uuid:{document}",
-                version=f"v{self.numbers.get(document, 0) + 1}",
+                version=f"v{number}",
                 path=path,
                 digest=digest,
             )

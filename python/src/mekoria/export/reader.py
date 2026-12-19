@@ -18,6 +18,7 @@ from mekoria.export.manifest import Manifest, TreeLine
 from mekoria.models import (
     MODELS,
     Embedded,
+    Event,
     Fingerprint,
     Record,
     Referenced,
@@ -33,6 +34,8 @@ from mekoria.values import Limits, canonical, instant, sha512
 
 R = TypeVar("R", bound=Record)
 T = TypeVar("T")
+Pointer = Embedded | Referenced | Fingerprint
+"""A content pointer (section 4.3)."""
 
 
 class ContentState(StrEnum):
@@ -222,6 +225,27 @@ class Export:
             lambda: frozenset(found.target_id for found in self.records(Tombstone)),
         )
 
+    def _embedded(self) -> dict[str, Embedded]:
+        """Return the pointer that an `embedded` Event of the export gives each
+        Version, by the Version's id. A Version can be in an earlier export.
+
+        The first call reads the Events, and raises what `records` raises.
+        """
+
+        def read() -> dict[str, Embedded]:
+            found = [
+                (event.seq, event.target_id, event.content)
+                for event in self.records(Event)
+                if event.content
+            ]
+            pointers: dict[str, Embedded] = {}
+            for _, target, pointer in sorted(found, key=lambda one: one[0]):
+                # Of two Events for one Version, which is an error, the first counts.
+                pointers.setdefault(target, pointer)
+            return pointers
+
+        return self._once.get("embedded", read)
+
     def _stack(self) -> Stack:
         """Return the nodes of the record tree that cover what the cell had written.
 
@@ -249,22 +273,56 @@ class Export:
             raise ExportError(f"{self._place(TREE)}: {message}")
         return stack
 
-    # The three methods below read the export's Versions on the first call, and two
-    # of them its Tombstones.
+    # The four methods below read the export's Versions on the first call, its Events
+    # if the Version was not embedded when it was written, and two of them its
+    # Tombstones. They know nothing of a later export of the series: its `embedded`
+    # Events and its Tombstones are for `Series`.
+
+    def pointer(self, version: Version) -> Pointer:
+        """Return the effective content pointer of a Version that this export holds
+        (section 4.3).
+
+        It is the `content` of the Version, or that of the `embedded` Event of
+        this export that targets it. An Event in a later export of the series is
+        not known here: use `Series.pointer` for that. Raises ValueError if this
+        export does not hold the Version, and what `records` raises.
+        """
+        if not isinstance(version, Version) or not self._holds(version):
+            raise ValueError(f"{self.path} does not hold this Version {version.id}")
+        if isinstance(version.content, Embedded):
+            return version.content
+        return self._embedded().get(version.id, version.content)
 
     def content_path(self, version: Version) -> Path | None:
         """Return the file with a Version's content, or None if there is none.
 
-        This does not check the bytes. `content_state` does. Raises ValueError if
-        this export does not hold the Version, and what `records` raises.
+        This does not check the bytes. `content_state` does. Raises what `pointer`
+        raises.
         """
-        name = self._content_name(version)
-        return Path(self._bag.files[name]) if name else None
+        return self._content_path(version, self.pointer(version))
 
-    def _content_name(self, version: Version) -> str | None:
-        if not isinstance(version, Version) or not self._holds(version):
-            raise ValueError(f"{self.path} does not hold this Version {version.id}")
-        pointer = version.content
+    def content_state(self, version: Version) -> ContentState:
+        """Return the state of the content of a Version that this export holds.
+
+        This reads the content once to check its digest, a part at a time, and
+        keeps the digest. A Tombstone in a later export of the series is not known
+        here: use `Series.content_state` for that. Raises what `pointer` raises.
+        """
+        return self._content_state(version, self.pointer(version))
+
+    def read_content(self, version: Version) -> bytes:
+        """Return the content of a Version that this export holds.
+
+        Raises ContentUnavailable if its state is not *verified*, and what
+        `pointer` raises. The content can be larger than the memory: use
+        `content_state` and `content_path` then.
+        """
+        return self._read_content(version, self.pointer(version))
+
+    # These take the pointer, because a Series finds it in another export than the
+    # one that holds the Version.
+
+    def _content_name(self, version: Version, pointer: Pointer) -> str | None:
         if not isinstance(pointer, Embedded):
             return None
         if self.manifest.scope.content != "included":
@@ -272,37 +330,31 @@ class Export:
         name = content_name(version.document_id, pointer.version, pointer.path)
         return name if name in self._bag.files else None
 
-    def content_state(self, version: Version) -> ContentState:
-        """Return the state of the content of a Version that this export holds.
+    def _content_path(self, version: Version, pointer: Pointer) -> Path | None:
+        name = self._content_name(version, pointer)
+        return Path(self._bag.files[name]) if name else None
 
-        This reads the content once to check its digest, a part at a time, and
-        keeps the digest. A Tombstone in a later export of the series is not known
-        here: use `Series.content_state` for that. Raises ValueError if this export
-        does not hold the Version, and what `records` raises.
-        """
-        name = self._content_name(version)
+    def _content_state(self, version: Version, pointer: Pointer) -> ContentState:
+        name = self._content_name(version, pointer)
         digest = f"sha512:{self._bag.digest(name)}" if name else None
-        return self._state(version, digest)
+        return self._state(version, pointer, digest)
 
-    def read_content(self, version: Version) -> bytes:
-        """Return the content of a Version that this export holds.
-
-        Raises ContentUnavailable if its state is not *verified*, ValueError if
-        this export does not hold the Version, and what `records` raises. The
-        content can be larger than the memory: use `content_state` and
-        `content_path` then.
-        """
-        path = self.content_path(version)
+    def _read_content(self, version: Version, pointer: Pointer) -> bytes:
+        path = self._content_path(version, pointer)
         data = path.read_bytes() if path else None
-        state = self._state(version, None if data is None else sha512(data))
+        digest = None if data is None else sha512(data)
+        state = self._state(version, pointer, digest)
         if data is None or state is not ContentState.VERIFIED:
             raise ContentUnavailable(version, state)
         return data
 
-    def _state(self, version: Version, digest: str | None) -> ContentState:
+    def _state(
+        self, version: Version, pointer: Pointer, digest: str | None
+    ) -> ContentState:
         """Apply the table of section 6.6. digest is that of the bytes, if any."""
-        pointer = version.content
-        if digest is not None and digest != pointer.digest:
+        # An Event's pointer has the digest of the Version's own. If it does not,
+        # the bytes are still checked against what the Version says.
+        if digest is not None and digest != version.content.digest:
             return ContentState.CORRUPT
         if version.id in self.destroyed():
             return ContentState.DESTROYED

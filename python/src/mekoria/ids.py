@@ -14,6 +14,7 @@ import uuid
 __all__ = [
     "document_id",
     "edge_id",
+    "embedded_id",
     "event_id",
     "person_id",
     "source_id",
@@ -60,6 +61,10 @@ def _event(source_id: str, action: str, key: str) -> _Name:
     return source_id, f"event:{action}:{key}"
 
 
+def _embedded(cell_id: str, target_id: str) -> _Name:
+    return cell_id, f"event:embedded:{target_id}"
+
+
 def _edge(cell_id: str, relation: str, subject_id: str, object_id: str) -> _Name:
     return cell_id, f"edge:{relation}:{subject_id}:{object_id}"
 
@@ -97,6 +102,11 @@ def event_id(source_id: str, action: str, key: str) -> str:
     return uuid5(*_event(source_id, action, key))
 
 
+def embedded_id(cell_id: str, target_id: str) -> str:
+    """Return the id of the `embedded` Event of a Version."""
+    return uuid5(*_embedded(cell_id, target_id))
+
+
 def edge_id(cell_id: str, relation: str, subject_id: str, object_id: str) -> str:
     """Return the id of an Edge that a rule decided."""
     return uuid5(*_edge(cell_id, relation, subject_id, object_id))
@@ -125,6 +135,8 @@ def id_name(record: dict) -> tuple[str, str] | None:
         case "person" if "source_id" in record:
             first = record["identifiers"][0]
             return _person(record["source_id"], first["scheme"], first["value"])
+        case "event" if record["action"] == "embedded":
+            return _embedded(record["cell_id"], record["target_id"])
         case "edge" if record["decided_by"]["kind"] == "rule":
             ends = record["subject_id"], record["object_id"]
             return _edge(record["cell_id"], record["relation"], *ends)

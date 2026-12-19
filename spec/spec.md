@@ -28,7 +28,7 @@ destruction of content.
 | [Document](#42-document) | `prov:Entity` | The logical thing that exists across versions |
 | [Version](#43-version) | `prov:Entity` | One version of a Document |
 | [Edge](#44-edge) | `prov:Derivation` | A relation between two Versions |
-| [Event](#45-event) | `prov:Activity` | Something a person did to a Document or Version, or a change to a record's labels |
+| [Event](#45-event) | `prov:Activity` | Something a person did to a Document or Version, a change to a record's labels, or the copying of a Version's bytes after its record was written |
 | [Person](#46-person) | `prov:Agent` | Someone who acts on, receives or can read documents |
 | [Decision](#47-decision) | none | What was decided about a record, and why |
 | [Tombstone](#48-tombstone) | `prov:Activity` | The deliberate destruction of a Version's content |
@@ -47,6 +47,28 @@ every rule in this document. The schemas cannot express every rule: they
 check one record at a time, and some rules compare records. A record that a
 schema accepts and this document forbids does not conform. Where a schema
 rejects a record that this document allows, one of the two has a bug.
+
+### 1.1 Terms
+
+This list says where each term is defined. The definitions are in those
+sections only. The record types and the files are in the tables above.
+
+| Term | Section |
+|---|---|
+| cell, content, record | [1](#1-overview) |
+| checkpoint | [3.6](#36-checkpoints) |
+| content pointer, effective pointer, embedded Version, pointer record | [4.3](#43-version) |
+| content state | [6.6](#66-content-states) |
+| copy of an export, run, whole run | [8.1](#81-input-and-result) |
+| cut point | [3.5](#35-the-record-tree) |
+| effective labels, hold | [3.4](#34-labels) |
+| evidence item | [4.4](#44-edge) |
+| export | [6](#6-export) |
+| filled and empty version | [7.3](#73-filled-and-empty-versions) |
+| full, incremental and filtered export | [6.3](#63-scope) |
+| position, record tree, root, leaf hash | [3.5](#35-the-record-tree) |
+| series, in the series so far | [6.3](#63-scope) |
+| validator | [8](#8-validation) |
 
 ## 2. Serialization
 
@@ -88,7 +110,9 @@ rejects a record that this document allows, one of the two has a bug.
 - A record is immutable. A cell never rewrites or deletes a record, and an
   `id` appears once in a cell. A change in the world is recorded as a new
   record: a new Version, Event, Edge, Decision or Tombstone. A change to a
-  record's labels is recorded as a `relabeled` Event ([3.4](#34-labels)).
+  record's labels is recorded as a `relabeled` Event ([3.4](#34-labels)), and
+  the later copying of a Version's bytes as an `embedded` Event
+  ([4.3](#43-version)).
 
 ## 3. Fields every record carries
 
@@ -121,6 +145,7 @@ UTF-8 string:
 | Document | its `source_id` | `document:` + `native_id` |
 | Version | its `document_id` | `version:` + `native_id` |
 | Event read from a source | its `source_id` | `event:` + `action` + `:` + a key the connector documents |
+| Event whose `action` is `embedded` | `cell_id` | `event:embedded:` + `target_id` |
 | Person read from a source | its `source_id` | `person:` + `scheme` + `:` + `value` of its first identifier |
 | Edge decided by a rule | `cell_id` | `edge:` + `relation` + `:` + `subject_id` + `:` + `object_id` |
 | Tombstone written by a retention job | `cell_id` | `tombstone:` + `method` + `:` + `target_id` |
@@ -139,7 +164,8 @@ Edge a person enters, and a Tombstone for a deletion request, also when
 software carries the request out. A Decision or an Edge that a connector reads from a source is made by
 software, also when a person stated the reason or decided the Edge. A
 Tombstone that a retention job writes is made by software too, although its
-`actor_id` names a Person ([4.8](#48-tombstone)).
+`actor_id` names a Person ([4.8](#48-tombstone)). So is every `embedded` Event,
+also when a person asked for the copy ([4.5](#45-event)).
 
 ### 3.2 Timestamps
 
@@ -326,7 +352,7 @@ fields, and its schema is `checkpoint.schema.json`:
   "spec_version": "0.1",
   "cell_id": "01a0f4c2-c400-75dc-8d3a-e7fc39d307e2",
   "created_at": "2026-12-01T09:00:00+09:00",
-  "size": 32,
+  "size": 34,
   "root": "sha512:…"
 }
 ```
@@ -375,7 +401,7 @@ Documents, which Edges between their Versions can link.
 | `native_id` | yes | text | The source's own identifier for the version. It need only be unique within the Document. |
 | `location` | yes | text | Where the version sits in the source, such as a folder path or a mailbox folder |
 | `filename` | no | text | The original filename, as the source gives it ([2](#2-serialization)) |
-| `content` | yes | object | A content pointer, below |
+| `content` | yes | object | The content pointer that the Version was written with, below |
 | `access` | no | array | Who can read the version in the source, below |
 
 **Content pointer.** `kind` says which of three forms it is. Every form has a
@@ -385,7 +411,7 @@ Documents, which Edges between their Versions can link.
 |---|---|---|
 | `embedded` | `ocfl_object`, `version`, `path`, `digest` | The bytes are copied into the cell's OCFL store ([7](#7-content)). `ocfl_object` MUST be `urn:uuid:` + the Version's `document_id`. `version` is the OCFL version directory name, such as `v2`: `v` and a number with no leading zero. `path` is the file's logical path in that version: one file name that Linux, macOS, Windows and BagIt tools accept ([7.3](#73-filled-and-empty-versions)). |
 | `referenced` | `uri`, `version_id`, `digest`, optional `path` | The bytes stay in a system the customer controls. For git: `uri` is the repository, `version_id` the commit and `path` the file. For a versioned bucket: `uri` is the object and `version_id` its version ID. |
-| `fingerprint` | `digest` | The bytes are not kept. |
+| `fingerprint` | `digest` | The cell does not keep the bytes. |
 
 A `uri` is a URI as [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986)
 defines it, so any other character, such as a Japanese one, is
@@ -396,6 +422,21 @@ rest of the syntax.
 The `path` of a `referenced` pointer is text taken from the source, so it can
 carry a connector's encoding ([2](#2-serialization)). A reader decodes it as
 the Source's connector documents before it fetches the bytes.
+
+**Effective pointer.** `content` holds the pointer that the Version had when it
+was written. If the cell copies the bytes later, an `embedded` Event
+([4.5](#45-event)) gives the Version another pointer without rewriting the
+record. A Version's effective pointer at a position in the record tree
+([3.5](#35-the-record-tree)) is the `content` of the `embedded` Event that
+targets it, if that Event has a `seq` lower than that position. Otherwise it is
+the Version's own `content`. With no position named, it is the one after the
+cell's last record.
+
+An **embedded Version** is one whose effective pointer is of the `embedded`
+kind. Its **pointer record** is the record that holds that pointer: the Version
+itself, or the `embedded` Event. Wherever this specification speaks of the
+pointer of a Version, it means the effective pointer, unless it says that it is
+the Version's own.
 
 **Access list.** Each entry names one principal that can read the version:
 `principal_kind` is `user`, `group`, `domain` or `anyone`; `principal` is the
@@ -425,12 +466,13 @@ that supports the claim), a `description` (text), or both.
 
 | Field | Required | Type | Meaning |
 |---|---|---|---|
-| `action` | yes | string | `created`, `modified`, `sent_external`, `shared_link`, `received`, `approved` or `relabeled` |
-| `actor_id` | yes | UUID | The Person who acted |
-| `target_id` | yes | UUID | The Version or Document acted on. For `relabeled`: the record whose labels change, which may be of any type. |
+| `action` | yes | string | `created`, `modified`, `sent_external`, `shared_link`, `received`, `approved`, `relabeled` or `embedded` |
+| `actor_id` | yes | UUID | The Person who acted. For `embedded`: the Person who asked for the copy or, when a rule of the cell did, the one responsible for that rule. |
+| `target_id` | yes | UUID | The Version or Document acted on. For `relabeled`: the record whose labels change, which may be of any type. For `embedded`: the Version whose bytes the cell copied. |
 | `recipients` | no | array of UUID | The Persons a send or share went to, each listed once |
-| `source_id` | no | UUID | The Source the event was read from |
+| `source_id` | no | UUID | The Source the event was read from. Not allowed for `embedded`, which is not read from a source. |
 | `changes` | see below | object | Required for `relabeled`, not allowed for the other actions |
+| `content` | see below | object | Required for `embedded`, not allowed for the other actions |
 
 **Relabelling.** A `relabeled` Event changes the labels of its target
 ([3.4](#34-labels)). `changes` has `set`, `unset` or both:
@@ -458,6 +500,44 @@ This Event places a hold on a Version:
 
 The other Event fields are left out here. A Decision whose `subject_id` is the
 Event can record why the labels changed.
+
+**Embedding later.** A cell can write a Version without copying its bytes, and
+copy them once they matter, for example when the Version is sent outside or a
+Decision names it. It stores the bytes ([7](#7-content)) and then writes an
+`embedded` Event. `content` is the Version's new pointer, an `embedded` one as
+[4.3](#43-version) defines it.
+
+- The target MUST be a Version that comes before the Event, and its effective
+  pointer at the Event's position MUST NOT be `embedded`. A Version therefore
+  has at most one such Event.
+- The pointer's `digest` MUST be that of the Version's own `content`. A cell
+  that can no longer get these bytes cannot embed the Version.
+- The pointer's `ocfl_object` MUST be `urn:uuid:` + the target's `document_id`.
+- A Tombstone that targets the Version MUST NOT come before the Event. Content
+  that was destroyed on purpose is not embedded again.
+- `occurred_at` is when the cell copied the bytes.
+
+This Event embeds a Version that the cell first kept as a fingerprint:
+
+```json
+{
+  "action": "embedded",
+  "target_id": "8f0e5c1a-2d4b-5c7e-9a16-3b5d7f9e1c24",
+  "content": {
+    "kind": "embedded",
+    "ocfl_object": "urn:uuid:3c751b80-182d-5bf6-9388-5d6b35d3b992",
+    "version": "v3",
+    "path": "見積書_v1.xlsx",
+    "digest": "sha512:…"
+  }
+}
+```
+
+The other Event fields and the digest are left out here. The pointer names `v3`,
+because the cell had embedded two later versions of the file before this one.
+The Version's own `content` does not change, so a `referenced` one still says
+where the bytes came from. No action says the opposite: a cell that gives up its
+copy destroys the content and writes a Tombstone ([4.8](#48-tombstone)).
 
 ### 4.6 Person
 
@@ -644,7 +724,7 @@ holds. Its schema is `manifest.schema.json`.
 |---|---|---|
 | `range` | `full` | The export covers the cell from its first record. |
 | | `incremental` | The export adds to the export named by `previous_export_id`, which is required. |
-| `content` | `included` | `data/ocfl/` holds the content of every embedded Version in the export. Not allowed with a `filter`, below. |
+| `content` | `included` | `data/ocfl/` holds the content of every embedded Version whose pointer record ([4.3](#43-version)) is in the export. Not allowed with a `filter`, below. |
 | | `omitted` | The export holds records only. This is a metadata-only export. |
 | `filter` | absent | The export holds every record its range covers. |
 | | an object | The export belongs to a filtered series and may leave out records its range covers: for example those above a confidentiality level, or those a named reader cannot access. `description` says what the filter leaves out, for a person to read. |
@@ -693,16 +773,19 @@ MUST keep a series readable. In these rules, "in the series so far" means in
 the export or in an earlier export of its series:
 
 - If a Version is in the export, its Document is in the series so far. If a
-  Document is in the export, its Source is in the series so far.
-- If a record is in the series so far, the export holds every `relabeled`
-  Event and every Tombstone that targets it, among the records the export
-  covers.
+  Document is in the export, its Source is in the series so far. If an
+  `embedded` Event is in the export, its target is in the series so far,
+  because the Event's pointer has the digest and often the file name of that
+  Version.
+- If a record is in the series so far, the export holds every `relabeled` and
+  every `embedded` Event and every Tombstone that targets it, among the records
+  the export covers.
 
-The second rule takes precedence over what the filter is meant to hide. A
-`relabeled` Event or a Tombstone comes after its target, so the export that
-holds the target, or a later one, covers it. A reader of the series therefore
-computes the right effective labels for every record it has, and does not
-take destroyed content for lost content.
+The second rule takes precedence over what the filter is meant to hide. Each of
+these Events and Tombstones comes after its target, so the export that holds
+the target, or a later one, covers it. A reader of the series therefore
+computes the right effective labels and the right effective pointer for every
+record it has, and does not take destroyed content for lost content.
 
 **References.** In an unfiltered export, every identifier that a record or
 `manifest.json` uses to refer to a record MUST name a record in the series so
@@ -843,7 +926,7 @@ for the root above says. One whose `size` is the export's `tree.size` always
 can be, so the cell can send the checkpoint that the export gives in another
 way than the export. An older one often cannot: if an export holds only record
 5 of 1,000,000, it gives the root for 27 of the 1,000,001 sizes from 0 to
-1,000,000 (open question 11).
+1,000,000 (open question 9).
 
 ### 6.5 bag-info.txt
 
@@ -865,22 +948,26 @@ the export is invalid.
 
 A reader gives the content of every Version in an export one state. It takes
 the first row of this table that applies. Only *missing* and *corrupt* are
-errors.
+errors. The pointer is the Version's effective pointer
+([4.3](#43-version)) after the last record that the reader holds of the series.
+A reader that holds a later export of the series can therefore find content in
+it that an earlier one has only a fingerprint of.
 
 | State | When |
 |---|---|
 | *corrupt* | The pointer is `embedded`, `data/ocfl/` holds bytes for the Version, and their digest does not match. A Tombstone does not excuse this. |
-| *missing* | The pointer is `embedded`, the export that holds the Version has `scope.content` of `included` and holds no Tombstone that targets the Version, and `data/ocfl/` holds no bytes for it. A Tombstone in a later export does not excuse this. |
+| *missing* | The pointer is `embedded`, the export that holds the pointer record has `scope.content` of `included` and holds no Tombstone that targets the Version, and `data/ocfl/` holds no bytes for it. A Tombstone in a later export does not excuse this. |
 | *intentionally destroyed* | A Tombstone targets the Version, in the series so far or in a later export of the series that the reader holds. This holds whatever the pointer's kind, and whether or not bytes are present. A reader does not need to fetch the bytes of a `referenced` pointer here. |
 | *fingerprint only* | The pointer is `fingerprint`. There is nothing to check. |
 | *unverified external* | The pointer is `referenced`, and the reader did not or could not fetch the bytes. |
 | *corrupt* | The pointer is `referenced`, the reader fetched the bytes, and their digest does not match. |
 | *verified* | The reader has the bytes and their digest matches. |
-| *intentionally omitted* | The pointer is `embedded`, and the export that holds the Version has `scope.content` of `omitted`. |
+| *intentionally omitted* | The pointer is `embedded`, and the export that holds the pointer record has `scope.content` of `omitted`. |
 
-The bytes of an embedded Version are in the export that holds the Version
-record ([7.3](#73-filled-and-empty-versions)), so a reader never needs an
-earlier export to find them. A filtered export has `scope.content` of `omitted`
+The bytes of an embedded Version are in the export that holds its pointer
+record ([7.3](#73-filled-and-empty-versions)), and `data/ocfl/` in the table is
+that of this export. It is never an export before the one that holds the
+Version. A filtered export has `scope.content` of `omitted`
 ([6.3](#63-scope)), so none of its embedded Versions is *missing*.
 
 ## 7. Content
@@ -951,12 +1038,13 @@ There is one object for each Document that has an embedded Version. Its OCFL
 identifier is `urn:uuid:` + the Document's `id`, which is the `ocfl_object`
 of every embedded Version of the Document ([4.3](#43-version)).
 
-The embedded Versions of a Document name the OCFL versions `v1`, `v2` and so
-on, with no gaps and no leading zeros, in the order the cell wrote the
-Versions. Each names a different OCFL version, and the Version with the higher
-number has the higher `seq`. The order is the cell's, not the source's: if
-a connector reads an older version of a file later, that version gets the
-higher number, and an OCFL tool shows it as the object's current state.
+The pointers of a Document's embedded Versions name the OCFL versions `v1`, `v2`
+and so on, with no gaps and no leading zeros, in the order the cell wrote the
+pointer records ([4.3](#43-version)). Each names a different OCFL version, and
+the pointer record with the higher number has the higher `seq`. The order is
+the cell's, not the source's: if a connector reads an older version of a file
+later, or the cell embeds one later, that version gets the higher number, and
+an OCFL tool shows it as the object's current state.
 
 The object's inventory follows OCFL 1.1, with these values:
 
@@ -975,8 +1063,8 @@ The block of a version has:
 
 | Key | Value |
 |---|---|
-| `created` | The `recorded_at` of the Version that names this OCFL version, character for character |
-| `message` | The `id` of that Version |
+| `created` | The `recorded_at` of the pointer record that names this OCFL version, character for character |
+| `message` | The `id` of the Version that has this pointer, also when the pointer record is an `embedded` Event |
 | `state` | One file or none, below |
 
 A version block has no `user`. An OCFL validator reports that as a warning,
@@ -1012,8 +1100,8 @@ a path.
 ### 7.3 Filled and empty versions
 
 An OCFL version is **filled** or **empty**. Which one is decided once, in the
-export that holds the Version record, and later exports of the series do not
-change it:
+export that holds the pointer record ([4.3](#43-version)), and later exports of
+the series do not change it:
 
 - It is empty if a Tombstone that targets the Version is in that export. The
   content was destroyed before the export's cut point.
@@ -1021,7 +1109,7 @@ change it:
 
 Three rules make the records and the bytes agree in every export:
 
-- A cell stores a Version's bytes before it writes the Version record.
+- A cell stores a Version's bytes before it writes the pointer record.
 - Between destroying a Version's content and writing the Tombstone that
   records it, a cell writes no export, and no `relabeled` Event that targets
   the Version or its Document. The labels that allowed the destruction are
@@ -1034,9 +1122,11 @@ A crash can interrupt the first two. Before the cell stores another version
 of the same object, writes a `relabeled` Event that targets the Version or
 its Document, or writes an export, it repairs the gap:
 
-- If it stored a version's bytes and did not write the Version record, it
+- If it stored a version's bytes and did not write the pointer record, it
   writes the record, or replaces the object with one that does not have that
-  version.
+  version. If that record is an `embedded` Event, the cell also does this before
+  it writes a Tombstone that targets the Version, because no such Tombstone can
+  come before the Event ([4.5](#45-event)).
 - If it destroyed a Version's content and did not write the Tombstone, it
   writes the Tombstone.
 
@@ -1057,9 +1147,9 @@ ocfl-py 2.1.0 and rocfl 1.7.0 both accept one.
 
 A filled version stores its own copy of the bytes, also when another version
 of the object has the same bytes. The manifest then lists both content paths
-under the one digest. Each Version's bytes are therefore in the export that
-holds its record, and destroying one Version's content never touches
-another's.
+under the one digest. Each embedded Version's bytes are therefore in the export
+that holds its pointer record, and destroying one Version's content never
+touches another's.
 
 A Tombstone written after the export does not empty the version in later
 exports of the series. The bytes are already in the earlier export, which the
@@ -1069,7 +1159,7 @@ destroyed*, or as *corrupt* or *missing* if the bytes in the earlier export
 do not match or are not there ([6.6](#66-content-states)). Whoever holds the
 earlier export decides what to do with the copy in it.
 
-A writer chooses `path` when it writes the Version record, and every export
+A writer chooses `path` when it writes the pointer record, and every export
 uses it as a file name. It MUST therefore be a name that Linux, macOS,
 Windows and BagIt tools all accept:
 
@@ -1261,10 +1351,10 @@ in the run.
 | `record-cell` | A record's `cell_id` is not the manifest's. | [6.2](#62-manifestjson) |
 | `record-time` | A record's `recorded_at` is later than the export's `created_at`. | [6.2](#62-manifestjson) |
 | `record-id-unique` | Two records have the same `id`, in one export or in two. | [2](#2-serialization), [6.3](#63-scope) |
-| `id-version` | An identifier has the wrong UUID version. Version 5: a Source, a Document, a Version, an Event or Person with a `source_id`, and an Edge decided by a rule. Version 7: `cell_id`, `export_id` and a Tombstone with a `policy.kind` of `deletion_request`. For any other record the validator cannot tell which version is right. | [3](#3-fields-every-record-carries), [3.1](#31-identifiers), [6.2](#62-manifestjson) |
-| `id-name` | The `id` of a Source, a Document, a Version, a Person with a `source_id`, an Edge decided by a rule, or a Tombstone with a version 5 `id` and a `policy.kind` of `retention` is not the one that the table in section 3.1 gives. An Event's name has a key that only the connector knows, so its `id` is not checked. | [3.1](#31-identifiers) |
-| `version-pointer` | An `embedded` pointer's `ocfl_object` is not `urn:uuid:` + the `document_id`, or its `path` is longer than 255 bytes in UTF-8. | [4.3](#43-version), [7.3](#73-filled-and-empty-versions) |
-| `version-numbers` | Two embedded Versions of a Document name the same OCFL version, the one with the higher number has the lower `seq`, or, in an unfiltered run, the numbers do not start at `v1` or have a gap. This applies also when `scope.content` is `omitted`. | [7.2](#72-objects-and-their-inventories) |
+| `id-version` | An identifier has the wrong UUID version. Version 5: a Source, a Document, a Version, an Event or Person with a `source_id`, an `embedded` Event, and an Edge decided by a rule. Version 7: `cell_id`, `export_id` and a Tombstone with a `policy.kind` of `deletion_request`. For any other record the validator cannot tell which UUID version is right. | [3](#3-fields-every-record-carries), [3.1](#31-identifiers), [6.2](#62-manifestjson) |
+| `id-name` | The `id` of a Source, a Document, a Version, a Person with a `source_id`, an `embedded` Event, an Edge decided by a rule, or a Tombstone with a version 5 `id` and a `policy.kind` of `retention` is not the one that the table in section 3.1 gives. The name of an Event read from a source has a key that only the connector knows, so its `id` is not checked. | [3.1](#31-identifiers) |
+| `version-pointer` | The `ocfl_object` of an `embedded` pointer is not `urn:uuid:` + the Version's `document_id`, or its `path` is longer than 255 bytes in UTF-8. Or the `digest` in an `embedded` Event is not that of the target's own `content`. | [4.3](#43-version), [4.5](#45-event), [7.3](#73-filled-and-empty-versions) |
+| `version-numbers` | The pointers of two embedded Versions of a Document name the same OCFL version, the pointer record with the higher number has the lower `seq`, or, in an unfiltered run, the numbers do not start at `v1` or have a gap. This applies also when `scope.content` is `omitted`. | [7.2](#72-objects-and-their-inventories) |
 | `edge-ends` | An Edge's `subject_id` and `object_id` are the same. | [4.4](#44-edge) |
 
 **References.** The table gives every field that names a record, and the types
@@ -1279,7 +1369,7 @@ the record can have.
 | Edge `decided_by.person_id` | Person |
 | Edge `evidence[].record_id` | Any type |
 | Event `actor_id` and `recipients[]` | Person |
-| Event `target_id` | Version or Document; any type when `action` is `relabeled` |
+| Event `target_id` | Version or Document; any type when `action` is `relabeled`, and Version only when it is `embedded` |
 | Decision `subject_id` | Version, Document or Event |
 | Decision `reason.stated_by` | Person |
 | Decision `reason.evidence[].record_id` | Any type |
@@ -1291,7 +1381,7 @@ the record can have.
 |---|---|---|
 | `reference-found` | In an unfiltered export, a field names a record that is not in the series so far. | [6.3](#63-scope) |
 | `reference-type` | The record a field names has a type the table does not give. | [4](#4-record-types) |
-| `filter-parent` | In a filtered export, a Version's Document or a Document's Source is not in the series so far. | [6.3](#63-scope) |
+| `filter-parent` | In a filtered export, a Version's Document, a Document's Source or the target of an `embedded` Event is not in the series so far. | [6.3](#63-scope) |
 
 **The record tree.** These checks are the reader's check of
 [6.4](#64-the-record-tree-in-an-export) and the rules of
@@ -1312,14 +1402,16 @@ the record can have.
 failed, and `tree-root` is not made on one in which `tree-lines` failed.
 `tree-time` is not made on a run in which `tree-seq` failed.
 
-**Labels and Tombstones.** `relabel-target`, `tombstone-target`,
-`tombstone-hold`, `tombstone-policy` and `tombstone-early` use the order of the
-records, so they are not made on a run in which `tree-seq` failed.
+**Labels, later embedding and Tombstones.** `relabel-target`, `embed-target`,
+`tombstone-target`, `tombstone-hold`, `tombstone-policy` and `tombstone-early`
+use the order of the records, so they are not made on a run in which `tree-seq`
+failed.
 
 | Check | Fails when | Section |
 |---|---|---|
 | `relabel-names` | A label name is in both `set` and `unset`. | [4.5](#45-event) |
 | `relabel-target` | A `relabeled` Event does not come after its target, or gives a `hold` label to a record that is not a Version or a Document. | [4.5](#45-event) |
+| `embed-target` | An `embedded` Event does not come after its target, its target already has an `embedded` pointer there, or a Tombstone that targets the same Version comes before the Event. | [4.5](#45-event) |
 | `tombstone-time` | A Tombstone's `occurred_at` is later than its `recorded_at`. | [4.8](#48-tombstone) |
 | `tombstone-target` | A Tombstone does not come after its target. | [4.8](#48-tombstone) |
 | `tombstone-hold` | The target Version or its Document has a `hold` label at the Tombstone's position. | [4.8](#48-tombstone) |
@@ -1344,7 +1436,7 @@ pointer the validator fetched.
 | `ocfl-valid` | The storage roots of the run, put together in order, are not a valid OCFL 1.1 storage root. | [7.3](#73-filled-and-empty-versions), [7.4](#74-the-storage-root-of-an-incremental-export) |
 | `ocfl-layout` | The three files of the storage root are not as section 7.1 gives them, an object is not where the layout places it, an export does not hold the three files that section 7.4 asks for in the root of each object that gained a version, as they are after its new versions, or an export's storage root holds something else, such as the directory of a version that an earlier export holds. An inventory or its digest file in the directory of a version that the export adds is for `ocfl-inventory`. | [7.1](#71-the-storage-root-in-an-export), [7.4](#74-the-storage-root-of-an-incremental-export) |
 | `ocfl-inventory` | An inventory has a value that section 7.2 does not give, or escapes a character it need not. Or a version directory lacks an inventory or its digest file where section 7.2 asks for them, has either of them where it does not, or has an inventory that is not the object's inventory as it was when that version was the head. | [7.2](#72-objects-and-their-inventories) |
-| `ocfl-versions` | The embedded Versions of a Document and the OCFL versions of its object do not match one to one. | [7.2](#72-objects-and-their-inventories) |
+| `ocfl-versions` | The pointers of a Document's embedded Versions and the OCFL versions of its object do not match one to one. | [7.2](#72-objects-and-their-inventories) |
 | `ocfl-state` | A version is filled where it must be empty or the reverse, or its `state` is not the pointer's `path` under the pointer's `digest`. | [7.3](#73-filled-and-empty-versions) |
 | `content-missing` | A Version's content state is *missing*. | [6.6](#66-content-states) |
 | `content-corrupt` | A Version's content state is *corrupt*. | [6.6](#66-content-states) |
@@ -1362,18 +1454,25 @@ result is therefore *incomplete* or *invalid*, never *valid*:
   reader does not have;
 - `record-id-unique`, against the exports the reader does not have;
 - `tree-time`, against the records of those exports;
-- the checks on labels and Tombstones, for a target or a target's Document
-  that the run does not hold;
+- the checks on labels, later embedding and Tombstones, for a target or a
+  target's Document that the run does not hold;
+- `version-pointer`, for an `embedded` Event whose target the run does not
+  hold;
 - `version-numbers` and the `ocfl-` checks, for a Document that the run does
   not hold, against its Versions in exports the reader does not have. An
-  unfiltered run that holds a Document holds all its Versions up to the run's
-  last export, because a Document is never in a later export than its
-  Versions.
+  unfiltered run that holds a Document holds all its Versions, and the
+  `embedded` Events that target them, up to the run's last export, because a
+  Document is never in a later export than any of these.
 
-For a record the run does hold, the effective labels are known, unless a filter
-left out a `relabeled` Event that section 6.3 requires. A `relabeled` Event
-comes after its target, so it is in the export that holds the target or in a
-later one.
+For a record the run does hold, the effective labels and the effective pointer
+are known, unless a filter left out an Event that section 6.3 requires. A
+`relabeled` or an `embedded` Event comes after its target, so it is in the
+export that holds the target or in a later one.
+
+A run can hold an `embedded` Event and not its target. The content state of that
+Version, `version-numbers` and the `ocfl-` checks then use the Event alone: its
+`target_id` is the Version's `id`, its pointer has the digest, and `ocfl_object`
+names the Document.
 
 ### 8.5 Checks across runs of one cell
 
@@ -1389,7 +1488,7 @@ failed.
 | `cell-record` | Two records in different runs have the same `id` and are not the same JSON value. A record is never rewritten. | [2](#2-serialization) |
 | `cell-tree` | Two runs have different records at one position, or a line of `tree.jsonl` in one run has another hash than the records and lines of the other run give for the same positions. | [3.5](#35-the-record-tree) |
 | `cell-checkpoint` | An export in one run does not agree with the checkpoint that an export in the other run gives. The roots are compared where section 6.4 says that a reader can. | [6.4](#64-the-record-tree-in-an-export) |
-| `cell-filter-kept` | A run has a `relabeled` Event or a Tombstone at a position that a filtered run covers and has no record for, and the filtered run has the record it targets. | [6.3](#63-scope) |
+| `cell-filter-kept` | A run has a `relabeled` or an `embedded` Event or a Tombstone at a position that a filtered run covers and has no record for, and the filtered run has the record it targets. | [6.3](#63-scope) |
 | `cell-destroyed` | A Tombstone has a `recorded_at` later than an export's `created_at` and an `occurred_at` that is not. This check is also made inside one run. | [7.3](#73-filled-and-empty-versions) |
 
 ### 8.6 Notes
@@ -1425,9 +1524,9 @@ need to check them. A validator cannot tell:
 - whether two runs of one cell have the same history, where the note
   `cell-not-compared` says that their roots were not compared, and the
   comparisons with other runs do not show it;
-- whether a filter left out a `relabeled` Event or a Tombstone that targets a
-  record in the series, which section 6.3 forbids. The validator sees only
-  that a position has no record, unless another run has it
+- whether a filter left out a `relabeled` or an `embedded` Event or a Tombstone
+  that targets a record in the series, which section 6.3 forbids. The validator
+  sees only that a position has no record, unless another run has it
   (`cell-filter-kept`);
 - in a filtered run, whether a check that needs a record the filter left out
   would pass. The note `reference-omitted` shows where that is so;
@@ -1486,9 +1585,13 @@ v0.1 leaves these parts open:
    give that Version an empty OCFL version, as
    [7.3](#73-filled-and-empty-versions) does for destroyed content. The export
    would then disclose how many embedded Versions each Document has.
-9. **A Version whose bytes matter later.** A Version's content pointer is
-   fixed when the record is written. v0.1 cannot record that a Version first
-   kept as a fingerprint was embedded afterwards.
+9. **A small export for an older checkpoint.** A filtered export that holds few
+   records can be compared with few of the cell's older checkpoints
+   ([6.4](#64-the-record-tree-in-an-export)). The manifest's `tree` could list
+   sizes at which the lines of `tree.jsonl` end, as they do at `tree.base`. A
+   cell could then prove a record to someone who holds any one of its
+   checkpoints, with at most 19 lines more for each size in a cell of 1,000,000
+   records.
 10. **Tool support for the layout.** Not every OCFL tool knows the layout
     extension 0007. Of three validators tried on a storage root built as
     section 7 says, rocfl 1.7.0 accepted all of it, ocfl-py 2.1.0 validated
@@ -1498,10 +1601,3 @@ v0.1 leaves these parts open:
     The extension 0004 is more widely supported, and it names an object's
     directory by a hash, so a person cannot find a Document's directory from
     its `id`.
-11. **A small export for an older checkpoint.** A filtered export that holds few
-    records can be compared with few of the cell's older checkpoints
-    ([6.4](#64-the-record-tree-in-an-export)). The manifest's `tree` could list
-    sizes at which the lines of `tree.jsonl` end, as they do at `tree.base`. A
-    cell could then prove a record to someone who holds any one of its
-    checkpoints, with at most 19 lines more for each size in a cell of 1,000,000
-    records.

@@ -1,0 +1,34 @@
+{
+  "id": "urn:uuid:6337e545-4156-5cf4-8e73-00d896bc31ca",
+  "type": "https://ocfl.io/1.1/spec/#inventory",
+  "digestAlgorithm": "sha512",
+  "head": "v2",
+  "manifest": {
+    "4e3e033a2f74353d1e510472d88084f3e7fa018bdfee4738ebd92c3f076c5b9e33888f0ac8341693bc4db9ec46b530e82781b4949ddfdff91bd0a56c99ddb010": [
+      "v1/content/最新版_修正.docx"
+    ],
+    "04473f1dc1afcb9f87ebbf93ebcbbdd079b5c1cbdcc8b915d58ca3df498867b6510d0584bd14bb2d1ca131179b4ce9682f0cfba8d7c92681c0dae6e12bbf1f4d": [
+      "v2/content/最新版_修正.docx"
+    ]
+  },
+  "versions": {
+    "v1": {
+      "created": "2026-11-11T10:15:00+09:00",
+      "message": "d20650ba-f1b0-569c-9c84-6ee1744d66d2",
+      "state": {
+        "4e3e033a2f74353d1e510472d88084f3e7fa018bdfee4738ebd92c3f076c5b9e33888f0ac8341693bc4db9ec46b530e82781b4949ddfdff91bd0a56c99ddb010": [
+          "最新版_修正.docx"
+        ]
+      }
+    },
+    "v2": {
+      "created": "2026-11-12T15:10:01+09:00",
+      "message": "e2afeb27-41a7-5048-9013-9a193c065068",
+      "state": {
+        "04473f1dc1afcb9f87ebbf93ebcbbdd079b5c1cbdcc8b915d58ca3df498867b6510d0584bd14bb2d1ca131179b4ce9682f0cfba8d7c92681c0dae6e12bbf1f4d": [
+          "最新版_修正.docx"
+        ]
+      }
+    }
+  }
+}

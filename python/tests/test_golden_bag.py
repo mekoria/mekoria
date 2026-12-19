@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import uuid
@@ -17,7 +18,7 @@ from spec_support import (
     tree_problems,
     validator,
 )
-from spec_tables import table_references, values
+from spec_tables import TEXT, table_references, values
 
 DATA = GOLDEN_BAG / "data"
 OCFL = DATA / "ocfl"
@@ -36,10 +37,19 @@ def lines(name: str) -> list[dict]:
 RECORDS = {name: lines(f"records/{name}.jsonl") for name in RECORD_TYPES}
 BY_ID = {r["id"]: r for records in RECORDS.values() for r in records}
 DESTROYED = {r["target_id"] for r in RECORDS["tombstone"]}
-# The embedded Versions of each Document that has one, in the order of the file.
+LATER = {r["target_id"]: r for r in RECORDS["event"] if r["action"] == "embedded"}
+
+
+def pointer_record(version: dict) -> dict:
+    """Return the record with a Version's effective pointer (section 4.3)."""
+    return LATER.get(version["id"], version)
+
+
+# The embedded Versions of each Document that has one, in the order of their
+# pointer records.
 EMBEDDED: dict[str, list[dict]] = {}
-for record in RECORDS["version"]:
-    if record["content"]["kind"] == "embedded":
+for record in sorted(RECORDS["version"], key=lambda v: pointer_record(v)["seq"]):
+    if pointer_record(record)["content"]["kind"] == "embedded":
         EMBEDDED.setdefault(record["document_id"], []).append(record)
 
 
@@ -57,7 +67,7 @@ def object_root(document_id: str) -> Path:
 
 def stored(version: dict) -> bytes | None:
     """Return the bytes that the bag holds for an embedded Version, or None."""
-    pointer = version["content"]
+    pointer = pointer_record(version)["content"]
     root = object_root(version["document_id"])
     path = root / pointer["version"] / "content" / pointer["path"]
     return path.read_bytes() if path.exists() else None
@@ -65,7 +75,7 @@ def stored(version: dict) -> bytes | None:
 
 def content_state(version: dict) -> str:
     """Return the state of section 6.6 for a Version of this full export."""
-    kind = version["content"]["kind"]
+    kind = pointer_record(version)["content"]["kind"]
     data = stored(version) if kind == "embedded" else None
     if data is not None:
         digest = f"sha512:{hashlib.sha512(data).hexdigest()}"
@@ -200,6 +210,20 @@ def test_the_manifest_and_every_record_match_their_schemas():
     assert len(BY_ID) == sum(MANIFEST["record_counts"].values())
 
 
+def test_the_checkpoint_in_the_spec_is_that_of_the_bag():
+    """Section 3.6 shows it without its root."""
+    blocks = [
+        json.loads(block) for block in re.findall(r"```json\n(.*?)```", TEXT, re.S)
+    ]
+    fields = {"spec_version", "cell_id", "created_at", "size", "root"}
+    [shown] = [one for one in blocks if one.keys() == fields]
+    assert shown == {
+        **{name: MANIFEST[name] for name in ("spec_version", "cell_id", "created_at")},
+        "size": MANIFEST["tree"]["size"],
+        "root": "sha512:…",
+    }
+
+
 def test_identifiers_follow_section_3_1():
     def uuid5(namespace: str, name: str) -> str:
         return str(uuid.uuid5(uuid.UUID(namespace), name))
@@ -221,7 +245,10 @@ def test_identifiers_follow_section_3_1():
     for r in RECORDS["tombstone"]:
         assert r["id"] == uuid5(cell, f"tombstone:{r['method']}:{r['target_id']}")
     for r in RECORDS["event"]:
-        assert uuid.UUID(r["id"]).version == (5 if "source_id" in r else 7)
+        if r["action"] == "embedded":
+            assert r["id"] == uuid5(cell, f"event:embedded:{r['target_id']}")
+        else:
+            assert uuid.UUID(r["id"]).version == (5 if "source_id" in r else 7)
     assert [uuid.UUID(r["id"]).version for r in RECORDS["decision"]] == [7, 5]
     assert uuid.UUID(cell).version == uuid.UUID(MANIFEST["export_id"]).version == 7
 
@@ -237,6 +264,8 @@ def test_every_reference_names_a_record_of_the_right_type():
                 # A relabeled Event can target a record of any type.
                 if (field, record.get("action")) != ("event.target_id", "relabeled"):
                     assert BY_ID[value]["type"] in types, field
+                if (field, record.get("action")) == ("event.target_id", "embedded"):
+                    assert BY_ID[value]["type"] == "version"
     # The bag has an example of every field but these two.
     assert set(table_references()) - used == {
         "edge.decided_by.person_id",
@@ -305,7 +334,10 @@ def test_the_tombstone_follows_the_retention_label():
 
 def test_the_bag_shows_each_content_state_that_is_not_an_error():
     found = {
-        (BY_ID[v["document_id"]]["native_id"], v["content"].get("version")): (
+        (
+            BY_ID[v["document_id"]]["native_id"],
+            pointer_record(v)["content"].get("version"),
+        ): (
             v.get("filename"),
             content_state(v),
         )
@@ -321,7 +353,21 @@ def test_the_bag_shows_each_content_state_that_is_not_an_error():
         ("AAMkGOLDENRECEIVED", "v1"): (None, "verified"),
         ("01GOLDENTERMS", None): ("最新版_修正.docx", "fingerprint only"),
         ("01GOLDENTERMS", "v1"): ("最新版_修正.docx", "verified"),
+        ("01GOLDENTERMS", "v2"): ("最新版_修正.docx", "verified"),
     }
+
+
+def test_a_version_that_was_embedded_later_has_the_last_ocfl_version():
+    [(target, event)] = LATER.items()
+    version = BY_ID[target]
+    assert version["content"]["kind"] == "fingerprint"
+    assert version["content"]["digest"] == event["content"]["digest"]
+    # Version 3.0 is the newer one, and its bytes were there first.
+    assert [
+        (v["native_id"], pointer_record(v)["content"]["version"])
+        for v in EMBEDDED[version["document_id"]]
+    ] == [("3.0", "v1"), ("2.0", "v2")]
+    assert BY_ID[event["actor_id"]]["display_name"] == "佐藤 健"
 
 
 @pytest.mark.parametrize("document", EMBEDDED)
@@ -331,10 +377,10 @@ def test_an_object_holds_what_its_version_records_say(document):
     assert found.pop("0=ocfl_object_1.1") == b"ocfl_object_1.1\n"
     manifest: dict[str, list[str]] = {}
     versions = {}
-    recorded = [v["recorded_at"] for v in EMBEDDED[document]]
+    recorded = [pointer_record(v)["recorded_at"] for v in EMBEDDED[document]]
     assert recorded == sorted(recorded)
     for number, v in enumerate(EMBEDDED[document], start=1):
-        name, pointer = f"v{number}", v["content"]
+        name, pointer = f"v{number}", pointer_record(v)["content"]
         assert pointer["ocfl_object"] == f"urn:uuid:{document}"
         assert pointer["version"] == name
         state = {}
@@ -345,7 +391,7 @@ def test_an_object_holds_what_its_version_records_say(document):
             state = {digest: [pointer["path"]]}
             manifest.setdefault(digest, []).append(path)
         versions[name] = {
-            "created": v["recorded_at"],
+            "created": recorded[number - 1],
             "message": v["id"],
             "state": state,
         }

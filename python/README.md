@@ -26,9 +26,10 @@ mekoria validate path/to/export
 ```
 
 This makes the checks that section 8 of the
-[spec](https://github.com/mekoria/mekoria/blob/main/spec/spec.md) names. If you
-have several exports of one cell, give them all in one command, so that each is
-checked against the others. With a filter, an export can have one hash for
+[spec](https://github.com/mekoria/mekoria/blob/main/spec/spec.md) names. A
+**cell** is one Mekoria installation and the data it holds. If you have several
+exports of one cell, give them all in one command, so that each is checked
+against the others. With a filter, an export can have one hash for
 several records, and it then cannot always be compared with another one: the
 note `cell-not-compared` says where.
 
@@ -40,6 +41,8 @@ note `cell-not-compared` says where.
 | `incomplete` | 3 | No check failed, and some were not made, for example because an earlier export is missing. |
 
 - `--json` prints the report as JSON, and `--all` prints every finding.
+- A **run** in a message is a series of the exports you gave, in which each one
+  builds on the one before. A full export with no later ones is a run too.
 - `--checkpoint FILE` gives a checkpoint of the cell, if you have one from
   somewhere else than the exports. Repeat it for each file. A file can have up
   to 1 MiB.
@@ -123,16 +126,16 @@ of each source, and the number of versions with each kind of content pointer:
   created at  2026-12-01T09:00:00+09:00
   range       full
   content     included
-  records     3 source, 6 document, 8 version, 2 edge, 6 event, 4 person, 2 decision, 1 tombstone
-  tree size   32
-  tree root   sha512:9a22d5d6…
+  records     3 source, 6 document, 9 version, 2 edge, 7 event, 4 person, 2 decision, 1 tombstone
+  tree size   34
+  tree root   sha512:a73c52dd…
 
 Sources:
   git "https://git.example.co.jp/sales/quote-tools.git": 1 document, 1 version
   m365_mail "tanaka@example.co.jp": 2 documents, 2 versions
-  onedrive "sales@example.co.jp": 3 documents, 5 versions
+  onedrive "sales@example.co.jp": 3 documents, 6 versions
 
-Content pointers of the versions: 6 embedded, 1 referenced, 1 fingerprint
+Content pointers of the versions: 7 embedded, 1 referenced, 1 fingerprint
   Tombstones say that the content of 1 of them was destroyed.
 ```
 
@@ -141,8 +144,11 @@ Content pointers of the versions: 6 embedded, 1 referenced, 1 fingerprint
   incremental one can have documents and versions whose source is not known.
 - `inspect` reads no content and does not check that the export is right:
   `validate` does. The line `records` has the numbers that the manifest gives.
-  `inspect` reads only the files of the sources, documents, versions and
+  `inspect` reads only the files of the sources, documents, versions, events and
   tombstones.
+- A version that was written as a fingerprint or a reference, and whose bytes the
+  cell copied later, counts as embedded if one of the exports has the `embedded`
+  event.
 - A name longer than 100 characters is cut, with `...` after it.
 - `--json` prints the whole manifests, the checkpoint that each export gives, the
   whole names and the counts as JSON.
@@ -199,10 +205,14 @@ for version in export.records(Version):
   `read_content` returns the bytes only if they are *verified*, and raises
   `ContentUnavailable` otherwise. It reads the whole content into memory. For a
   large one, ask `content_state` and then open `content_path`.
+- `version.content` is the pointer that the Version was written with. A cell can
+  copy the bytes later, and an `embedded` Event then has another pointer.
+  `pointer(version)` gives the effective one of section 4.3 of the spec, and
+  `content_state`, `content_path` and `read_content` use it.
 - An `Export` knows its own records only. A later export of the series can have a
-  Tombstone for a Version of this one. Asking an export for the content of a
-  Version that it does not hold raises a `ValueError`. So does a Version with the
-  `id` of one that it holds and any other difference.
+  Tombstone or an `embedded` Event for a Version of this one. Asking an export for
+  the content of a Version that it does not hold raises a `ValueError`. So does a
+  Version with the `id` of one that it holds and any other difference.
 - `destroyed()` gives the ids of the Versions that the export's Tombstones target.
 - The labels of a record are those it was written with. A later `relabeled`
   Event can change them, and only a `Series` applies it.
@@ -230,6 +240,8 @@ for version in series.records(Version):
   the end of the last export you gave. The record itself does not change, so it
   keeps its hash. The first call reads the Events, whose `seq` gives the order of
   the changes.
+- `pointer`, `content_state`, `content_path` and `read_content` take an `embedded`
+  Event in a later export into account, and the bytes are then in that export.
 - `content_state` and `read_content` take a Tombstone in a later export into
   account. `content_path` does not.
 - `series.exports` has the exports in order. Unlike an `Export` that you open
@@ -284,9 +296,13 @@ write_export(
   wrote them, with no gap. With `previous`, they start at `previous.next_seq`.
 - A full export needs `cell_id`. With `previous`, the cell is that of the series.
 - `content` gives the bytes of a Version's content, or a `Path` (not a string)
-  of a file that has them. It is not called for a Version whose content one of the records, a
-  Tombstone, says was destroyed. The writer checks the digest. `content=None`
-  writes an export of the records only.
+  of a file that has them. The writer checks the digest. `content=None` writes an
+  export of the records only.
+- `content` is called for each Version that the records embed. That is a Version
+  of the records with an `embedded` pointer, and the target of an `embedded`
+  Event of the records, which can be a Version of `previous`. It is not called
+  for a Version whose content one of the records, a Tombstone, says was
+  destroyed.
 - The writer makes the manifest with the root of the record tree, `tree.jsonl`,
   the OCFL objects and the checksums. It does not change a record: its `seq` and
   its `salt` are those it was made with.
@@ -297,8 +313,8 @@ write_export(
 - `check=False` leaves this out, for example because the earlier exports are
   large: run `validate` later then. The writer still reads every record of the
   last export of `previous`, because their hashes are a part of the tree. It also
-  reads the Versions and Tombstones of every earlier export if a Document gets a
-  new embedded Version. It does not read their content. It then keeps about 400
+  reads the Versions, Events and Tombstones of every earlier export if a Document
+  gets a new embedded Version. It does not read their content. It then keeps about 400
   bytes in memory for each record, and about 220 for each record of the last
   export of `previous`.
 - It never replaces anything: if there is something at the path, it raises a
@@ -343,9 +359,10 @@ write_export(
   leaves out included. `tree.jsonl` gets the hashes of those, alone or with their
   neighbours, so a reader can still compute the root of the record tree.
 - Two rules of the spec come before the function's answer. A Version is left out
-  if its Document is not in the series, and a Document if its Source is not. A
-  `relabeled` Event or a Tombstone is held if its target is in the series, so the
-  reader has the right labels of every record it holds and knows which content
+  if its Document is not in the series, a Document if its Source is not, and an
+  `embedded` Event if its target is not. A `relabeled` or an `embedded` Event or
+  a Tombstone is held if its target is in the series, so the reader has the right
+  labels and the right pointer of every record it holds and knows which content
   was destroyed. If such an Event or Tombstone has something to hide, the filter
   does not hide it.
 - A record that an export left out stays out of its series. With `previous`, give
@@ -397,7 +414,8 @@ with open(records / "version.jsonl", "rb") as lines:
   `source_id(cell_id, kind, account)`, `document_id(source_id, native_id)`,
   `version_id(document_id, native_id)`, `person_id`, `event_id`, `edge_id` and
   `tombstone_id` for the records that software makes, and `uuid7()` for those
-  that a person makes.
+  that a person makes. An `embedded` Event always has the id that
+  `embedded_id(cell_id, target_id)` makes.
 - `mekoria.values.timestamp(time.time_ns())` writes a timestamp in UTC, and
   `timestamp(nanoseconds, 540)` one with the offset `+09:00`. It keeps every
   nanosecond.
@@ -483,7 +501,8 @@ print(result.export, result.skipped)
 - `run(directory, limits=Limits(...))` reads the exports with other limits. No
   record over the limits is written.
 - A connector cannot yet give a Person, an Event or an Edge, so an entry of
-  `access` cannot have a `person_id`.
+  `access` cannot have a `person_id`. `run` embeds each new version and writes no
+  `embedded` Event.
 
 `mekoria.sdk.fs` has an example, which reads the files under a folder with the
 standard library only:

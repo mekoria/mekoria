@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import pairwise
+from typing import NamedTuple
 
 from mekoria.bag import MANIFEST
 from mekoria.schema import RECORD_TYPES
@@ -28,7 +29,7 @@ REFERENCES: dict[str, dict[str, tuple[str, ...]]] = {
         "source_id": ("source",),
         "actor_id": ("person",),
         "recipients[]": ("person",),
-        # A relabeled Event can target any type.
+        # Other ones for a relabeled or an embedded Event: see _types.
         "target_id": ("version", "document"),
     },
     "person": {"source_id": ("source",)},
@@ -42,13 +43,23 @@ REFERENCES: dict[str, dict[str, tuple[str, ...]]] = {
 }
 PARENTS = {"version": "document_id", "document": "source_id"}
 _TREE_CHECKS = tuple(name for name in CHECKS if name.startswith("tree-"))
-_LABEL_CHECKS = (
-    "relabel-target",
+_TOMBSTONE_CHECKS = (
     "tombstone-target",
     "tombstone-hold",
     "tombstone-policy",
     "tombstone-early",
 )
+_ORDER_CHECKS = ("relabel-target", "embed-target", *_TOMBSTONE_CHECKS)
+
+
+class Pointer(NamedTuple):
+    """The effective content pointer of a Version (section 4.3)."""
+
+    version_id: str
+    document_id: str
+    content: dict
+    record: dict
+    """The pointer record: the Version, or the `embedded` Event that targets it."""
 
 
 @dataclass
@@ -87,6 +98,41 @@ class Run:
         found.sort(key=lambda one: (one[1]["seq"], instant(one[1]["recorded_at"])))
         return found
 
+    @cached_property
+    def _embedded(self) -> dict[str, dict]:
+        """The first `embedded` Event that targets each record, by the target's id.
+
+        A Version has one such Event. A second one, which is an error, gives it no
+        other pointer.
+        """
+        found: dict[str, dict] = {}
+        events = [one for one in self.held.values() if one.get("action") == "embedded"]
+        for event in sorted(events, key=lambda event: event["seq"]):
+            found.setdefault(event["target_id"], event)
+        return found
+
+    def pointers(self) -> Iterator[Pointer]:
+        """Yield the effective pointer of each Version of the run.
+
+        An `embedded` Event also gives that of a target that the run does not hold.
+        """
+        for version in self.held.values():
+            if version["type"] == "version":
+                record = version
+                if version["content"]["kind"] != "embedded":
+                    record = self._embedded.get(version["id"], version)
+                content, document = record["content"], version["document_id"]
+                yield Pointer(version["id"], document, content, record)
+        for target, event in self._embedded.items():
+            if target not in self.held:
+                content = event["content"]
+                document = content["ocfl_object"].removeprefix("urn:uuid:")
+                yield Pointer(target, document, content, event)
+
+    def holder(self, pointer: Pointer) -> Export:
+        """Return the export that holds the pointer record."""
+        return self.exports[self.place[pointer.record["id"]]]
+
     @property
     def not_whole(self) -> str:
         first = self.exports[0]
@@ -111,6 +157,22 @@ def _values(node: dict, path: list[str]) -> Iterator[str]:
             yield item
 
 
+def _types(record: dict, path: str) -> tuple[str, ...]:
+    """Return the types of record that a field of this record can name."""
+    if path == "target_id" and record.get("action") == "relabeled":
+        return RECORD_TYPES
+    if path == "target_id" and record.get("action") == "embedded":
+        return ("version",)
+    return REFERENCES[record["type"]][path]
+
+
+def _parent(record: dict) -> str | None:
+    """Return the field with the record that a filter must keep with this one."""
+    if record.get("action") == "embedded":
+        return "target_id"
+    return PARENTS.get(record["type"])
+
+
 def check_run(
     exports: list[Export], checkpoints: list[Checkpoint], report: Recorder
 ) -> Run:
@@ -123,6 +185,7 @@ def check_run(
     _check_series(run, report)
     for position, export in enumerate(exports):
         _check_references(run, position, export, report)
+    _check_pointers(run, report)
     _check_version_numbers(run, report)
     _check_order(run, report)
     _check_checkpoints(run, checkpoints, report)
@@ -132,7 +195,7 @@ def check_run(
         for export in exports
     )
     _check_tombstone_times(run, report)
-    _check_labels(run, report)
+    _check_changes(run, report)
     return run
 
 
@@ -195,7 +258,7 @@ def _check_references(
     unknown = run.why_unknown()
     for record in (export.run_manifest | {"type": "manifest"}, *export.records):
         where = record.get("id", MANIFEST)
-        for path, types in REFERENCES.get(record["type"], {}).items():
+        for path in REFERENCES.get(record["type"], {}):
             for target in _values(record, path.split(".")):
                 found = run.held.get(target)
                 if found is None and export.is_filtered:
@@ -214,34 +277,55 @@ def _check_references(
                     if run.place[target] > position and not export.is_filtered:
                         message = f"{path} names {target}, which a later export has"
                         report.fail("reference-found", export.path, where, message)
-                    any_type = (path, record.get("action")) == (
-                        "target_id",
-                        "relabeled",
-                    )
-                    if found["type"] not in types and not any_type:
+                    if found["type"] not in _types(record, path):
                         message = f"{path} names a record of type {found['type']}"
                         report.fail("reference-type", export.path, where, message)
-        parent = record.get(PARENTS.get(record["type"], ""))
+        parent = _parent(record)
         if export.is_filtered and parent:
-            if run.place.get(parent, position + 1) > position:
-                if parent not in run.held and unknown:
+            if run.place.get(record[parent], position + 1) > position:
+                if record[parent] not in run.held and unknown:
                     report.skip("filter-parent", export.path, unknown)
                 else:
-                    message = f"{PARENTS[record['type']]} names a record left out"
+                    message = f"{parent} names a record left out"
                     report.fail("filter-parent", export.path, where, message)
     if not export.complete:
         checks = ("reference-found", "reference-type", "filter-parent")
         report.skip(checks, export.path, UNREADABLE)
 
 
-def embedded_versions(run: Run) -> dict[str, list[dict]]:
-    """Return the embedded Versions of each Document id, by OCFL version number."""
+def _check_pointers(run: Run, report: Recorder) -> None:
+    """Compare the pointer of each `embedded` Event with the target."""
+    for export in run.exports:
+
+        def fail(event: dict, message: str, export=export) -> None:
+            report.fail("version-pointer", export.path, event["id"], message)
+
+        for event in export.records:
+            if event.get("action") != "embedded":
+                continue
+            target, content = run.held.get(event["target_id"]), event["content"]
+            if target is None:
+                _skip_absent(run, export, "version-pointer", report)
+            elif target["type"] != "version":
+                reason = "it needs reference-type"
+                report.skip("version-pointer", export.path, reason)
+            else:
+                if content["ocfl_object"] != f"urn:uuid:{target['document_id']}":
+                    message = "its ocfl_object does not name the Document of its target"
+                    fail(event, message)
+                if content["digest"] != target["content"]["digest"]:
+                    fail(event, "its digest is not that of its target's content")
+
+
+def embedded_versions(run: Run) -> dict[str, list[Pointer]]:
+    """Return the pointers of the embedded Versions of each Document id, by OCFL
+    version number."""
     found = defaultdict(list)
-    for record in run.held.values():
-        if record["type"] == "version" and record["content"]["kind"] == "embedded":
-            found[record["document_id"]].append(record)
-    for versions in found.values():
-        versions.sort(key=lambda version: number_of(version["content"]["version"]))
+    for pointer in run.pointers():
+        if pointer.content["kind"] == "embedded":
+            found[pointer.document_id].append(pointer)
+    for pointers in found.values():
+        pointers.sort(key=lambda pointer: number_of(pointer.content["version"]))
     return found
 
 
@@ -251,29 +335,29 @@ def number_of(name: str) -> tuple[int, str]:
 
 
 def _check_version_numbers(run: Run, report: Recorder) -> None:
-    for document, versions in embedded_versions(run).items():
-        names = [version["content"]["version"] for version in versions]
+    for document, pointers in embedded_versions(run).items():
+        names = [pointer.content["version"] for pointer in pointers]
 
-        def fail(version: dict, message: str) -> None:
-            export = run.exports[run.place[version["id"]]]
-            report.fail("version-numbers", export.path, version["id"], message)
+        def fail(pointer: Pointer, message: str) -> None:
+            export, where = run.holder(pointer), pointer.record["id"]
+            report.fail("version-numbers", export.path, where, message)
 
-        for before, version in zip(versions, versions[1:], strict=False):
-            if before["content"]["version"] == version["content"]["version"]:
-                fail(version, "another Version of its Document has its OCFL version")
-            elif version["seq"] < before["seq"]:
-                fail(version, "its seq is lower than that of the OCFL version before")
+        for before, pointer in pairwise(pointers):
+            if before.content["version"] == pointer.content["version"]:
+                fail(pointer, "another Version of its Document has its OCFL version")
+            elif pointer.record["seq"] < before.record["seq"]:
+                fail(pointer, "its seq is lower than that of the OCFL version before")
         if run.is_filtered:
             continue
         unknown = run.why_unknown()
         if unknown and (document not in run.held or not run.is_complete):
-            first = run.exports[run.place[versions[0]["id"]]]
+            first = run.holder(pointers[0])
             report.skip("version-numbers", first.path, unknown)
             continue
-        for number, version in enumerate(versions, start=1):
+        for number, pointer in enumerate(pointers, start=1):
             if names[number - 1] != f"v{number}":
                 if len(set(names)) == len(names):
-                    fail(version, f"its Document has no Version for v{number}")
+                    fail(pointer, f"its Document has no Version for v{number}")
                 break
 
 
@@ -358,16 +442,21 @@ def _check_tombstone_times(run: Run, report: Recorder) -> None:
                 report.fail("tombstone-time", export.path, record["id"], message)
 
 
-def _check_labels(run: Run, report: Recorder) -> None:
-    """Follow the labels in the order of seq, and check what depends on them."""
+def _check_changes(run: Run, report: Recorder) -> None:
+    """Follow the labels, the pointers and the Tombstones in the order of seq, and
+    check what depends on them."""
     reason = None if run.is_complete else UNREADABLE
     if _has_wrong_order(run, report):
         reason = "it needs tree-seq"
     if reason:
         for export in run.exports:
-            report.skip(_LABEL_CHECKS, export.path, reason)
+            report.skip(_ORDER_CHECKS, export.path, reason)
         return
     changed: dict[str, dict] = {}
+    embedded: set[str] = set()
+    """The targets of the `embedded` Events so far."""
+    destroyed: set[str] = set()
+    """The targets of the Tombstones so far."""
 
     def labels(record: dict) -> dict:
         return changed.get(record["id"], record["labels"])
@@ -376,6 +465,10 @@ def _check_labels(run: Run, report: Recorder) -> None:
         if record["type"] == "tombstone":
             target = run.held.get(record["target_id"])
             _check_tombstone(run, export, record, target, labels, report)
+            destroyed.add(record["target_id"])
+        elif record.get("action") == "embedded":
+            _check_embedded(run, export, record, embedded, destroyed, report)
+            embedded.add(record["target_id"])
         elif record.get("action") == "relabeled":
             target = run.held.get(record["target_id"])
             _check_relabel(run, export, record, target, report)
@@ -407,6 +500,36 @@ def _check_relabel(
         fail(f"it gives a hold to a record of type {target['type']}")
 
 
+def _check_embedded(
+    run: Run,
+    export: Export,
+    event: dict,
+    embedded: set[str],
+    destroyed: set[str],
+    report: Recorder,
+) -> None:
+    """Make the check embed-target. The two sets have the targets of the `embedded`
+    Events and of the Tombstones before this Event."""
+
+    def fail(message: str) -> None:
+        report.fail("embed-target", export.path, event["id"], message)
+
+    target = run.held.get(event["target_id"])
+    if event["target_id"] in destroyed:
+        fail("a Tombstone that targets its target comes before it")
+    if event["target_id"] in embedded:
+        fail("another embedded Event for its target comes before it")
+    if target is None:
+        _skip_absent(run, export, "embed-target", report)
+        return
+    if target["seq"] >= event["seq"]:
+        fail("it does not come after its target")
+    if target["type"] != "version":
+        report.skip("embed-target", export.path, "it needs reference-type")
+    elif target["content"]["kind"] == "embedded":
+        fail("its target was written with an embedded pointer")
+
+
 def _check_tombstone(
     run: Run,
     export: Export,
@@ -419,12 +542,12 @@ def _check_tombstone(
         report.fail(check, export.path, tombstone["id"], message)
 
     if target is None:
-        _skip_absent(run, export, _LABEL_CHECKS[1:], report)
+        _skip_absent(run, export, _TOMBSTONE_CHECKS, report)
         return
     if target["seq"] >= tombstone["seq"]:
         fail("tombstone-target", "it does not come after its target")
     if target["type"] != "version":
-        report.skip(_LABEL_CHECKS[2:], export.path, "it needs reference-type")
+        report.skip(_TOMBSTONE_CHECKS[1:], export.path, "it needs reference-type")
         return
     document = run.held.get(target["document_id"])
     if document is None:

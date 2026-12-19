@@ -13,11 +13,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from honest_cell import DAY, HonestCell
 
 import mekoria.sdk.connector
 import mekoria.sdk.fs
 from mekoria import __version__, ids
-from mekoria.errors import LimitReached
+from mekoria.errors import ExportError, LimitReached
 from mekoria.export import Export, Limits, Series
 from mekoria.models import AccessEntry, Document, Labels, Record, Source, Version
 from mekoria.sdk import Connector, FoundVersion, RunResult, Skipped
@@ -202,6 +203,56 @@ def test_a_later_run_writes_what_is_new(tmp_path):
     assert contents == {"v1": b"one", "v2": b"second", "v3": b"fourth"}
     assert run(connector, tmp_path) is None
     assert len(exports_in(tmp_path)) == 2
+
+
+@pytest.mark.parametrize("in_one_export", [True, False])
+def test_the_numbers_go_on_after_a_version_that_was_embedded_later(
+    tmp_path, in_one_export
+):
+    """No connector writes such an Event, and the exports can have one."""
+    root = tmp_path / "exports"
+    root.mkdir()
+    cell = HonestCell(root)
+    source = cell.source("share")
+    person = cell.person(source, "a@example.com")
+    document = cell.document(source, "d1")
+    version = cell.version(document, "1", b"one", kind="fingerprint")
+    last = None if in_one_export else cell.export()
+    cell.clock += DAY
+    cell.embed(person, version, b"one")
+    cell.export(last)
+
+    connector = Fixed("share")
+    connector.kind = source["kind"]
+    connector.found = [found(), found("d1", "2", content=b"two")]
+    export = run(connector, root)
+    assert validate(exports_in(root)).result == "valid"
+    [new] = export.records(Version)
+    assert (new.native_id, new.content.version) == ("2", "v2")
+    series = read(root)
+    assert {series.read_content(v) for v in series.records(Version)} == {
+        b"one",
+        b"two",
+    }
+
+
+def test_the_events_are_read_only_for_a_new_version(tmp_path):
+    """A cell can have many. A line that is not a record shows who reads them."""
+    cell = HonestCell(tmp_path)
+    source = cell.source("share")
+    document = cell.document(source, "d1")
+    version = cell.version(document, "1", b"one")
+    cell.event(cell.person(source, "a@example.com"), version)
+    path = cell.export().path
+    (path / "data/records/event.jsonl").write_bytes(b"{}\n")
+
+    connector = Fixed("share")
+    connector.kind = source["kind"]
+    connector.found = [found()]
+    assert run(connector, tmp_path) is None
+    connector.found = [found(), found("d1", "2")]
+    with pytest.raises(ExportError, match=r"event\.jsonl:1"):
+        run(connector, tmp_path, check=False)
 
 
 def test_the_place_and_the_salt_of_each_record(tmp_path):

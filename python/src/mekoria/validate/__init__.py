@@ -98,10 +98,12 @@ def validate(
 
 
 _RUN_CHECKS = (
-    *("reference-", "filter-", "tree-time", "relabel-target", "tombstone-"),
-    *("series-", "ocfl-", "content-", "cell-", "record-id-unique"),
-    *("version-numbers", "tree-checkpoint"),
+    *("reference-", "filter-", "tree-time", "relabel-target", "embed-target"),
+    *("tombstone-", "series-", "ocfl-", "content-", "cell-", "record-id-unique"),
+    *("version-pointer", "version-numbers", "tree-checkpoint"),
 )
+"""How the names start of the checks that are made on a run, all or a part of them.
+An export with no usable manifest is in no run."""
 
 
 def _distinct(exports: list[Export], report: Recorder) -> list[Export]:

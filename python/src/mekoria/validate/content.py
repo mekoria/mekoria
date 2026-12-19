@@ -33,7 +33,13 @@ from mekoria.validate.ocfl import (
     object_roots,
 )
 from mekoria.validate.report import Recorder
-from mekoria.validate.run import UNREADABLE, Run, embedded_versions, number_of
+from mekoria.validate.run import (
+    UNREADABLE,
+    Pointer,
+    Run,
+    embedded_versions,
+    number_of,
+)
 from mekoria.values import canonical, parse
 
 SIDECAR = f"{INVENTORY}.sha512"
@@ -56,48 +62,46 @@ def check_content(run: Run, report: Recorder) -> None:
 
 
 def _check_states(run: Run, report: Recorder) -> None:
-    """Give each Version its content state, and report it unless it is verified."""
+    """Give each Version its content state, and report it unless it is verified.
+
+    A state is reported in the export that holds the pointer record, which is the
+    one that must have the bytes, and with the id of the Version.
+    """
     destroyed = set().union(*(export.destroyed for export in run.exports))
+    for id, document, pointer, record in run.pointers():
+        export = run.exports[run.place[record["id"]]]
+        name = None
+        if pointer["kind"] == "embedded":
+            name = content_name(document, pointer["version"], pointer["path"])
+        has_bytes = export.has_content and name in export.bag.files
+
+        def say(method, check: str, message: str, export=export, id=id):
+            method(check, export.path, id, message)
+
+        if has_bytes and f"sha512:{export.bag.digest(name)}" != pointer["digest"]:
+            message = f"{name} does not have the digest of the Version"
+            say(report.fail, "content-corrupt", message)
+        elif (
+            name and export.has_content and not has_bytes and id not in export.destroyed
+        ):
+            if export.complete:
+                message = f"{name} is not there, and the export has no Tombstone"
+                say(report.fail, "content-missing", message)
+            else:
+                report.skip("content-missing", export.path, UNREADABLE)
+        elif id in destroyed:
+            message = "a Tombstone says that the content was destroyed"
+            say(report.note, "content-destroyed", message)
+        elif pointer["kind"] == "fingerprint":
+            message = "the cell kept a digest of the content only"
+            say(report.note, "content-fingerprint", message)
+        elif pointer["kind"] == "referenced":
+            message = f"the content is at {pointer['uri']} and was not fetched"
+            say(report.note, "content-external", message)
+        elif not has_bytes:
+            message = "the export holds records only"
+            say(report.note, "content-omitted", message)
     for export in run.exports:
-        for version in export.records:
-            if version["type"] != "version":
-                continue
-            pointer = version["content"]
-            name = None
-            if pointer["kind"] == "embedded":
-                document = version["document_id"]
-                name = content_name(document, pointer["version"], pointer["path"])
-            has_bytes = export.has_content and name in export.bag.files
-
-            def say(method, check: str, message: str, export=export, version=version):
-                method(check, export.path, version["id"], message)
-
-            if has_bytes and f"sha512:{export.bag.digest(name)}" != pointer["digest"]:
-                message = f"{name} does not have the digest of the Version"
-                say(report.fail, "content-corrupt", message)
-            elif (
-                name
-                and export.has_content
-                and not has_bytes
-                and version["id"] not in export.destroyed
-            ):
-                if export.complete:
-                    message = f"{name} is not there, and the export has no Tombstone"
-                    say(report.fail, "content-missing", message)
-                else:
-                    report.skip("content-missing", export.path, UNREADABLE)
-            elif version["id"] in destroyed:
-                message = "a Tombstone says that the content was destroyed"
-                say(report.note, "content-destroyed", message)
-            elif pointer["kind"] == "fingerprint":
-                message = "the cell kept a digest of the content only"
-                say(report.note, "content-fingerprint", message)
-            elif pointer["kind"] == "referenced":
-                message = f"the content is at {pointer['uri']} and was not fetched"
-                say(report.note, "content-external", message)
-            elif not has_bytes:
-                message = "the export holds records only"
-                say(report.note, "content-omitted", message)
         if not export.complete:
             checks = ("content-missing", "content-corrupt")
             report.skip(checks, export.path, UNREADABLE)
@@ -113,8 +117,8 @@ class _Root:
         self.last = run.exports[-1].path
         self.versions = embedded_versions(run)
         self.names = {
-            document: {version["content"]["version"] for version in versions}
-            for document, versions in self.versions.items()
+            document: {pointer.content["version"] for pointer in pointers}
+            for document, pointers in self.versions.items()
         }
         """The OCFL versions that the records of each Document name."""
         self.position_of_bag = {
@@ -125,9 +129,10 @@ class _Root:
         # These are made once for the run: it can have many exports and objects.
         self.added: list[dict[str, set[str]]] = [{} for _ in run.exports]
         """The OCFL versions that each export adds, by the object's directory."""
-        for document, versions in self.versions.items():
-            for version in versions:
-                place, name = run.place[version["id"]], version["content"]["version"]
+        for document, pointers in self.versions.items():
+            for pointer in pointers:
+                place = run.place[pointer.record["id"]]
+                name = pointer.content["version"]
                 directory = object_directory(document)
                 self.added[place].setdefault(directory, set()).add(name)
                 self.adder.setdefault((directory, name), run.exports[place].path)
@@ -208,7 +213,7 @@ class _Root:
                 document = self._named_by_inventory(root)
             seen.add(document)
             self._check_object(root, document)
-        for document, versions in self.versions.items():
+        for document, pointers in self.versions.items():
             if document not in seen:
                 declaration = f"{object_directory(document)}/{OBJECT_DECLARATION}"
                 if declaration in self.tree.files:
@@ -217,7 +222,7 @@ class _Root:
                     self.report.skip(_CHECKS, self._export_of(declaration), reason)
                     continue
                 message = "the Document has an embedded Version and no object"
-                export = self.run.exports[self.run.place[versions[0]["id"]]]
+                export = self.run.holder(pointers[0])
                 self.report.fail("ocfl-versions", export.path, document, message)
         if not self.run.is_complete:
             checks = ("ocfl-inventory", "ocfl-versions", "ocfl-state")
@@ -367,7 +372,7 @@ class _Root:
         if not in_version:
             fail(path, "an object cannot have this file")
             return
-        # A version with no Version record is for ocfl-versions.
+        # A version with no pointer record is for ocfl-versions.
         if name in self.names.get(place[3], ()) and name not in added.get(root, ()):
             fail(path, f"another export of the run holds {name}")
 
@@ -399,10 +404,13 @@ class _Root:
             for key in sorted(block.keys() ^ {"created", "message", "state"}):
                 there = "has" if key in block else "has no"
                 fail_about(name, f"{name} {there} {key}")
-            record = said.records.get(name)
-            if record and block["created"] != record["recorded_at"]:
-                fail_about(name, f"created of {name} is not its Version's recorded_at")
-            if record and block.get("message", record["id"]) != record["id"]:
+            pointer = said.pointers.get(name)
+            if pointer and block["created"] != pointer.record["recorded_at"]:
+                message = "is not the recorded_at of its pointer record"
+                fail_about(name, f"created of {name} {message}")
+            if pointer and block.get("message", pointer.version_id) != (
+                pointer.version_id
+            ):
                 fail_about(name, f"message of {name} is not its Version's id")
         if _manifest_of(newest["versions"]) != _sorted(newest):
             message = "its manifest is not one content path for each file of a state"
@@ -452,7 +460,7 @@ class _Root:
         # export stays. There are none if a record could not be read: then any
         # version can be empty, or the last one.
         place = self.run.place
-        ends = {place[said.records[name]["id"]]: name for name in said.blocks}
+        ends = {place[said.pointers[name].record["id"]]: name for name in said.blocks}
         empty = {name for name, block in said.blocks.items() if not block["state"]}
         needed = empty.union(ends.values())
         # A version with no record is for ocfl-versions. The one before it is
@@ -506,19 +514,19 @@ class _Root:
             return
         blocks = inventory["versions"]
         path = join(root, INVENTORY)
-        for name in blocks.keys() - said.records.keys():
+        for name in blocks.keys() - said.pointers.keys():
             message = f"no embedded Version of the Document names {name}"
             self._fail("ocfl-versions", path, message)
-        for name, version in said.records.items():
-            export = self.run.exports[self.run.place[version["id"]]]
+        for name, pointer in said.pointers.items():
+            export, record_id = self.run.holder(pointer), pointer.record["id"]
 
-            def fail(check: str, message: str, export=export, version=version) -> None:
-                # Name the Version, or the inventory of another export.
-                wrong = said.first_wrong(version["content"]["version"])
+            def fail(check: str, message: str, export=export, id=record_id, name=name):
+                # Name the pointer record, or the inventory of another export.
+                wrong = said.first_wrong(name)
                 if wrong and wrong != export.path:
                     self.report.fail(check, wrong, PREFIX + path, message)
                 else:
-                    self.report.fail(check, export.path, version["id"], message)
+                    self.report.fail(check, export.path, id, message)
 
             if name not in blocks:
                 fail("ocfl-versions", f"its object has no version {name}")
@@ -528,7 +536,7 @@ class _Root:
             # In another export, the directory is for ocfl-layout.
             if not state and directory in export.bag.directories:
                 message = f"{directory} is there for destroyed content"
-                self.report.fail("ocfl-state", export.path, version["id"], message)
+                self.report.fail("ocfl-state", export.path, record_id, message)
             if blocks[name]["state"] != state:
                 kind = "its path under its digest" if state else "empty"
                 fail("ocfl-state", f"the state of {name} is not {kind}")
@@ -555,23 +563,21 @@ class _Said:
         self.root = root
         self.top = join(root, INVENTORY)
         self.id = f"urn:uuid:{document}"
-        self.records: dict[str, dict] = {}
-        """The first Version record that names each OCFL version."""
-        for version in owner.versions.get(document, ()):
-            self.records.setdefault(version["content"]["version"], version)
+        self.pointers: dict[str, Pointer] = {}
+        """The first pointer that names each OCFL version."""
+        for pointer in owner.versions.get(document, ()):
+            self.pointers.setdefault(pointer.content["version"], pointer)
         self.blocks: dict[str, dict] = {}
         """The block that sections 7.2 and 7.3 give to each of them. It is empty
         if a record could not be read: a Tombstone can be missing."""
         if self.run.is_complete:
-            for name, version in self.records.items():
-                export = self.run.exports[self.run.place[version["id"]]]
-                pointer = version["content"]
-                digest = pointer["digest"].removeprefix("sha512:")
-                is_empty = version["id"] in export.destroyed
+            for name, pointer in self.pointers.items():
+                digest = pointer.content["digest"].removeprefix("sha512:")
+                is_empty = pointer.version_id in self.run.holder(pointer).destroyed
                 self.blocks[name] = {
-                    "created": version["recorded_at"],
-                    "message": version["id"],
-                    "state": {} if is_empty else {digest: [pointer["path"]]},
+                    "created": pointer.record["recorded_at"],
+                    "message": pointer.version_id,
+                    "state": {} if is_empty else {digest: [pointer.content["path"]]},
                 }
         self._read_before: dict[tuple[int, str], _Reading] = {}
 
@@ -609,7 +615,7 @@ class _Said:
             return None
         # The version is missing. An export before the one that adds it cannot
         # have it, and the search ends at the first that should and does not.
-        place = self.run.place[self.records[name]["id"]]
+        place = self.run.place[self.pointers[name].record["id"]]
         for position in holders[bisect_left(holders, place) :]:
             if name not in self._read(position, self.top).versions:
                 return self.run.exports[position].path

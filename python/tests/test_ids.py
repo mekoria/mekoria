@@ -29,6 +29,7 @@ def named(namespace: str, name: str) -> str:
         (ids.version_id(OTHER, "2.0"), OTHER, "version:2.0"),
         (ids.person_id(OTHER, "email", "a@b.jp"), OTHER, "person:email:a@b.jp"),
         (ids.event_id(OTHER, "shared", "item-7"), OTHER, "event:shared:item-7"),
+        (ids.embedded_id(CELL, OTHER), CELL, f"event:embedded:{OTHER}"),
         (
             ids.edge_id(CELL, "derived_from", OTHER, CELL),
             CELL,
@@ -58,6 +59,8 @@ def test_ids_are_those_of_the_golden_bag():
             case Person(source_id=str(source)):
                 first = record.identifiers[0]
                 expected = ids.person_id(source, first.scheme, first.value)
+            case Event(action="embedded"):
+                expected = ids.embedded_id(record.cell_id, record.target_id)
             case Edge() if record.decided_by.kind == "rule":
                 ends = record.subject_id, record.object_id
                 expected = ids.edge_id(record.cell_id, record.relation, *ends)
@@ -70,7 +73,9 @@ def test_ids_are_those_of_the_golden_bag():
         elif record.type == "document":
             assert record.id == ids.document_id(record.source_id, record.native_id)
             checked.add(record.type)
-    assert checked == {"source", "document", "version", "person", "edge", "tombstone"}
+    assert checked == {
+        *("source", "document", "version", "person", "event", "edge", "tombstone")
+    }
     # An Event read from a source: the key is known to the connector only.
     from_source = [e for e in export.records(Event) if e.source_id is not None]
     assert from_source

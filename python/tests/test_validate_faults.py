@@ -17,7 +17,7 @@ from fault_places import PLACES
 from honest_cell import DAY, HOUR, HonestCell, timestamp
 from spec_support import DIGEST, RECORD_TYPES, leaf_hash, tree_lines, tree_root
 
-from mekoria.validate import CHECKS, validate
+from mekoria.validate import CHECKS, Limits, validate
 
 FAULTS = []
 
@@ -813,6 +813,183 @@ def relabel_targets_a_later_record(s):
     event = s.cell.event(s.sato, s.quote_1)
     assert event["id"] == target
     return [s.cell.export().path]
+
+
+# Later embedding
+
+
+def embed(s: SimpleNamespace, version: dict | None = None) -> dict:
+    """Write a third Version of the quote as a fingerprint, and embed it."""
+    if version is None:
+        version = s.draft = s.cell.version(
+            s.quote, "draft", b"draft", kind="fingerprint"
+        )
+    s.embedded = s.cell.embed(s.sato, version, b"draft")
+    return s.embedded
+
+
+@fault("embed-target")
+def embedded_event_before_its_target(s):
+    embed(s)
+    s.cell.records[s.draft["id"]] = s.cell.records.pop(s.draft["id"])
+    s.cell.renumber()
+    return [s.cell.export().path]
+
+
+@fault("embed-target")
+def embedded_event_after_a_tombstone(s):
+    s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
+    s.cell.destroy(s.sato, s.draft)
+    embed(s, s.draft)
+    return [s.cell.export().path]
+
+
+@fault("embed-target")
+def embedded_event_in_a_later_export_than_a_tombstone(s):
+    s.draft = s.cell.version(s.quote, "draft", b"draft", kind="referenced")
+    s.cell.destroy(s.sato, s.draft)
+    return series(s, lambda: embed(s, s.draft))
+
+
+@fault("embed-target")
+def embedded_event_for_a_version_that_was_embedded(s):
+    s.embedded = s.cell.embed(s.sato, s.quote_1, b"quote 1")
+    return [s.cell.export(content=False).path]
+
+
+@fault("embed-target", "id-name")
+def two_embedded_events_for_one_version(s):
+    """The first by seq gives the pointer, and the order of the lines does not."""
+    embed(s)
+    other = s.cell.records["again"] = copy.deepcopy(s.embedded)
+    other["id"] = s.cell.uuid5(s.cell.id, "event:embedded:again")
+    other["content"]["version"] = "v3"
+    s.again = other
+    s.cell.renumber()
+    s.cell.labels["again"] = s.cell.labels[other["id"]] = {}
+    path = s.cell.export(content=False).path
+    change_lines(path, "records/event.jsonl", lambda events: events.reverse())
+    return [path]
+
+
+@fault("id-name", "id-version")
+def embedded_event_with_version_7(s):
+    embed(s)["id"] = s.cell.uuid7()
+    return [s.cell.export(content=False).path]
+
+
+@fault("version-pointer")
+def embedded_event_points_to_another_object(s):
+    embed(s)["content"]["ocfl_object"] = f"urn:uuid:{s.prices['id']}"
+    return [s.cell.export(content=False).path]
+
+
+@fault("version-pointer")
+def embedded_event_with_another_digest(s):
+    s.draft = s.cell.version(s.quote, "draft", b"another", kind="fingerprint")
+    return series(s, lambda: embed(s, s.draft))
+
+
+@fault("version-pointer")
+def embedded_event_with_a_path_of_256_bytes(s):
+    embed(s)["content"]["path"] = "é" * 128
+    return [s.cell.export(content=False).path]
+
+
+@fault("version-numbers")
+def embedded_event_skips_a_number(s):
+    embed(s)["content"]["version"] = "v3"
+    return [s.cell.export(content=False).path]
+
+
+@fault("version-numbers")
+def embedded_event_with_the_number_of_a_later_version(s):
+    embed(s)
+    later(s)
+    s.embedded["content"]["version"] = "v3"
+    s.quote_2["content"]["version"] = "v2"
+    return [s.cell.export(content=False).path]
+
+
+@fault("reference-found")
+def embedded_event_names_nothing(s):
+    version_id = s.cell.uuid5(s.quote["id"], "version:other")
+    embed(s, {"id": version_id, "document_id": s.quote["id"]})
+    return [s.cell.export().path]
+
+
+@fault("reference-type")
+def embedded_event_for_a_document(s):
+    embed(s, {"id": s.quote["id"], "document_id": s.quote["id"]})
+    return [s.cell.export(content=False).path]
+
+
+@fault("filter-parent")
+def filter_leaves_out_the_target_of_an_embedded_event(s):
+    embed(s)
+    path = s.cell.export(keep=lambda record: True).path
+    leave_out(s, path, s.draft)
+    return [path]
+
+
+@fault("ocfl-valid", "content-missing")
+def content_embedded_later_is_gone(s):
+    s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
+    paths = series(s, lambda: embed(s, s.draft))
+    (object_of(paths[1], s.quote) / "v3/content/後で.txt").unlink()
+    seal(paths[1])
+    return paths
+
+
+@fault("ocfl-inventory")
+def inventory_with_the_time_of_a_version_embedded_later(s):
+    """The time must be that of the Event."""
+    s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
+    paths = series(s, lambda: embed(s, s.draft))
+    time = s.draft["recorded_at"]
+    change_inventories(
+        paths[1], s.quote, lambda value: value["versions"]["v3"].update(created=time)
+    )
+    return paths
+
+
+@fault("ocfl-inventory")
+def later_inventory_with_the_time_of_a_version_embedded_later(s):
+    """The export with the Event is right, and nothing is reported on it."""
+    embed(s)
+    s.embedded["recorded_at"] = timestamp(s.cell.clock + 1)
+    s.cell.clock = s.cell.latest = s.cell.clock + 1
+    paths = series(s)
+    time = s.draft["recorded_at"]
+    change_inventories(
+        paths[1], s.quote, lambda value: value["versions"]["v2"].update(created=time)
+    )
+    return paths
+
+
+@fault("ocfl-inventory")
+def later_inventory_with_the_id_of_an_embedded_event(s):
+    embed(s)
+    paths = series(s)
+    change_inventories(
+        paths[1],
+        s.quote,
+        lambda value: value["versions"]["v2"].update(message=s.embedded["id"]),
+    )
+    return paths
+
+
+@fault("ocfl-inventory")
+def inventory_with_the_id_of_an_embedded_event(s):
+    """The message must be the id of the Version."""
+    embed(s)
+    path = s.cell.export().path
+    change_inventories(
+        path,
+        s.quote,
+        lambda value: value["versions"]["v2"].update(message=s.embedded["id"]),
+    )
+    return [path]
 
 
 @fault("tombstone-time")
@@ -1726,6 +1903,15 @@ def filter_hides_a_tombstone(s):
     return [whole.path, path]
 
 
+@fault("cell-filter-kept")
+def filter_hides_an_embedded_event(s):
+    event = embed(s)
+    whole = s.cell.export()
+    path = s.cell.export(keep=lambda record: True).path
+    leave_out(s, path, event)
+    return [whole.path, path]
+
+
 @fault("cell-checkpoint")
 def record_that_only_a_run_that_is_not_whole_has(s):
     first = s.cell.export()
@@ -1785,6 +1971,34 @@ def places(s: SimpleNamespace, paths: list[Path], report) -> list[str]:
         where = re.sub("[0-9a-f-]{36}", lambda id: names.get(id[0], "other"), where)
         found.add(f"{finding.name} {exports.index(finding.export)} {where}")
     return sorted(found)
+
+
+@pytest.mark.parametrize(
+    ("function", "checks"),
+    # To seal a bag again repairs what the checks of the bag look for.
+    [
+        one
+        for one in FAULTS
+        if not all(name.startswith("bag-") for name in one.values[1])
+    ],
+)
+def test_no_check_is_silent_without_a_manifest(function, checks, tmp_path):
+    """Section 8.1: a check that is not made is reported, with the reason."""
+    paths = function(scene(tmp_path))
+    for path in paths:
+        change_file(path, "data/manifest.json", lambda data: data + b" " * 200_000)
+
+    report = validate(paths, limits=Limits(json_bytes=100_000))
+
+    said = {one.name for one in [*report.failed, *report.not_made]}
+    assert {name for name in checks if not name.startswith("bag-")} <= said
+
+
+def test_checks_not_made_on_an_embedded_event_for_another_type(tmp_path):
+    report = validate(embedded_event_for_a_document(scene(tmp_path)))
+
+    skipped = {one.name for one in report.not_made if "reference-type" in one.reason}
+    assert {"embed-target", "version-pointer"} <= skipped
 
 
 def test_checks_not_made_on_an_object_under_another_one(tmp_path):

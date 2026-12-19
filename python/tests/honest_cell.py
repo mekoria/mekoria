@@ -9,7 +9,7 @@ import uuid
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
-from bag_writer import sha512, write_bag
+from bag_writer import embeds, sha512, write_bag
 from spec_support import RECORD_TYPES, leaf_hash, tree_lines, tree_root
 
 SECOND = 10**9
@@ -141,22 +141,9 @@ class HonestCell:
         labels: dict | None = None,
         kind: str = "embedded",
     ) -> dict:
-        digest = f"sha512:{sha512(data)}"
-        content = {"kind": kind, "digest": digest}
+        content = {"kind": kind, "digest": f"sha512:{sha512(data)}"}
         if kind == "embedded":
-            before = [
-                record
-                for record in self.records.values()
-                if record["type"] == "version"
-                and record["document_id"] == document["id"]
-                and record["content"]["kind"] == "embedded"
-            ]
-            self.content[digest] = data
-            content |= {
-                "ocfl_object": f"urn:uuid:{document['id']}",
-                "version": f"v{len(before) + 1}",
-                "path": path,
-            }
+            content = self.store(document["id"], path, data)
         elif kind == "referenced":
             content |= {"uri": "https://git.example.com/q.git", "version_id": "3f2a"}
         return self.write(
@@ -167,6 +154,44 @@ class HonestCell:
             native_id=native_id,
             location="/営業",
             content=content,
+        )
+
+    def store(self, document_id: str, path: str, data: bytes) -> dict:
+        """Keep bytes as the next OCFL version of a Document. Return the pointer."""
+        ocfl_object = f"urn:uuid:{document_id}"
+        before = [
+            record
+            for record in self.records.values()
+            if embeds(record) and record["content"]["ocfl_object"] == ocfl_object
+        ]
+        digest = f"sha512:{sha512(data)}"
+        self.content[digest] = data
+        return {
+            "kind": "embedded",
+            "ocfl_object": ocfl_object,
+            "version": f"v{len(before) + 1}",
+            "path": path,
+            "digest": digest,
+        }
+
+    def embed(
+        self,
+        actor: dict,
+        version: dict,
+        data: bytes = b"content",
+        path: str = "後で.txt",
+        *,
+        labels: dict | None = None,
+    ) -> dict:
+        """Embed a Version that the cell wrote with another pointer (section 4.5)."""
+        return self.write(
+            "event",
+            self.uuid5(self.id, f"event:embedded:{version['id']}"),
+            labels=labels,
+            action="embedded",
+            actor_id=actor["id"],
+            target_id=version["id"],
+            content=self.store(version["document_id"], path, data),
         )
 
     def edge(self, subject: dict, target: dict) -> dict:
@@ -270,6 +295,8 @@ class HonestCell:
         """Tell whether a filter that kept the record would leave out its parent."""
         parent = {"version": "document_id", "document": "source_id"}
         name = parent.get(record["type"])
+        if record.get("action") == "embedded":
+            name = "target_id"
         return name is not None and record[name] not in held
 
     def renumber(self) -> None:
@@ -301,8 +328,8 @@ class HonestCell:
         base = before.manifest["tree"]["size"] if before else 0
         records = []
         for record in list(self.records.values())[base:]:
-            changes = (
-                record["type"] == "tombstone" or record.get("action") == "relabeled"
+            changes = record["type"] == "tombstone" or (
+                record.get("action") in ("relabeled", "embedded")
             )
             if (
                 not keep
@@ -339,7 +366,7 @@ class HonestCell:
         export.cell_records = list(self.records.values())
         export.cell_labels = dict(self.labels)
         export.empty = {r["target_id"] for r in records if r["type"] == "tombstone"}
-        export.empty &= {r["id"] for r in records if r["type"] == "version"}
+        export.empty &= set(map(embeds, records))
         write_bag(
             export.path,
             manifest,

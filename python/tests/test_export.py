@@ -659,6 +659,12 @@ def test_junctions_are_not_followed(bag, monkeypatch):
 # Against the validator
 
 
+def failed_in_one_record(report) -> set[str]:
+    """Return the checks that failed, without version-pointer where it compares an
+    `embedded` Event with its target: the reader does not compare two records."""
+    return {one.name for one in report.failed if "its target" not in one.message}
+
+
 def states_of_the_validator(path: Path) -> dict[str, ContentState]:
     report = validate([path])
     return {
@@ -683,13 +689,17 @@ def test_reader_agrees_with_the_validator_on_faults(function, checks, tmp_path):
         except (ExportError, LimitReached, UnsupportedVersion):
             assert validate([path]).result != "valid"
             continue
-        failed = {finding.name for finding in validate([path]).failed}
+        failed = failed_in_one_record(validate([path]))
         assert not failed & {
             *("manifest-schema", "record-json", "record-schema", "record-count"),
             *("record-cell", "record-time", "id-version", "id-name"),
             "version-pointer",
         }
-        assert states_of_the_reader(path) == states_of_the_validator(path)
+        held = {version.id for version in Export(path).records(Version)}
+        expected = states_of_the_validator(path)
+        assert states_of_the_reader(path) == {
+            id: state for id, state in expected.items() if id in held
+        }
 
 
 @pytest.mark.parametrize("seed", range(20))
@@ -698,7 +708,15 @@ def test_reader_reads_every_export_that_follows_the_rules(seed, tmp_path):
         read = Export(export.path)
         held = {record.id: record.to_dict() for record in read.records()}
         assert held == {record["id"]: record for record in export.records}
-        assert states_of_the_reader(export.path) == states_of_the_validator(export.path)
+        # The validator also gives a state to a Version of an earlier export, if
+        # this one has the `embedded` Event that targets it.
+        expected = states_of_the_validator(export.path)
+        assert states_of_the_reader(export.path) == {
+            id: state for id, state in expected.items() if id in held
+        }
+        assert expected.keys() - held.keys() <= {
+            r["target_id"] for r in export.records if r.get("action") == "embedded"
+        }
 
 
 # The package

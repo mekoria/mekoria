@@ -9,8 +9,8 @@ from typing import Any, overload
 
 from mekoria.bag import MANIFEST
 from mekoria.errors import ContentUnavailable, ExportError
-from mekoria.export.reader import ContentState, Export, Once, R
-from mekoria.models import Event, Labels, Record, Version
+from mekoria.export.reader import ContentState, Export, Once, Pointer, R
+from mekoria.models import Embedded, Event, Labels, Record, Version
 from mekoria.values import Limits, instant
 
 _REMOVED = object()
@@ -48,10 +48,11 @@ class Series:
     Opening reads the manifests, and checks that each export builds on the one
     before.
 
-    The labels of a record and the state of a Version's content are those at the
-    end of the last export given. Reading checks what `Export` does, and that each
-    record is later than the export before its own. It does not check the record
-    tree, or compare one record with another. `mekoria.validate` does.
+    The labels of a record, and the pointer and the state of a Version's content,
+    are those at the end of the last export given. Reading checks what `Export`
+    does, and that each record is later than the export before its own. It does not
+    check the record tree, or compare one record with another. `mekoria.validate`
+    does.
 
     Raises ValueError if the exports are not those of one whole series, and what
     `Export` raises.
@@ -170,33 +171,61 @@ class Series:
             raise ValueError(f"the series does not hold this {record.type} {record.id}")
         return self.exports[position]
 
+    def pointer(self, version: Version) -> Pointer:
+        """Return the effective content pointer of a Version of the series
+        (section 4.3).
+
+        It is the `content` of the Version, or that of the `embedded` Event that
+        targets it. Raises ValueError if the series does not hold the Version, and
+        what `records` raises.
+        """
+        return self._pointer(version)[1]
+
+    def _pointer(self, version: Version) -> tuple[Export, Pointer]:
+        """Return a Version's pointer, and the export that has the bytes if any has:
+        the one with the pointer record."""
+        holder = self._holder(version)
+        if isinstance(version.content, Embedded):
+            return holder, version.content
+        found = self._once.get("embedded", self._read_embedded)
+        return found.get(version.id, (holder, version.content))
+
+    def _read_embedded(self) -> dict[str, tuple[Export, Pointer]]:
+        found: dict[str, tuple[Export, Pointer]] = {}
+        for export in self.exports:
+            for target, pointer in export._embedded().items():
+                found.setdefault(target, (export, pointer))
+        return found
+
     def content_path(self, version: Version) -> Path | None:
         """Return the file with a Version's content, or None if there is none.
 
         This does not check the bytes or the Tombstones. `content_state` does.
-        Raises ValueError if the series does not hold the Version, and what
-        `records` raises.
+        Raises what `pointer` raises.
         """
-        return self._holder(version).content_path(version)
+        export, pointer = self._pointer(version)
+        return export._content_path(version, pointer)
 
     def content_state(self, version: Version) -> ContentState:
         """Return the state of the content of a Version of the series.
 
         A Tombstone in a later export counts, unless the content is *missing* or
-        *corrupt* in the export that has the Version. This reads the content as
+        *corrupt* in the export that must have it. This reads the content as
         `Export.content_state` does, and raises the same errors.
         """
-        return self._state(version, self._holder(version).content_state(version))
+        export, pointer = self._pointer(version)
+        return self._state(version, export._content_state(version, pointer))
 
     def read_content(self, version: Version) -> bytes:
         """Return the content of a Version of the series.
 
-        Raises ContentUnavailable if its state is not *verified*, ValueError if
-        the series does not hold the Version, and what `records` raises.
+        Raises ContentUnavailable if its state is not *verified*, and what
+        `pointer` raises.
         """
+        export, pointer = self._pointer(version)
         data = None
         try:
-            data = self._holder(version).read_content(version)
+            data = export._read_content(version, pointer)
             state = ContentState.VERIFIED
         except ContentUnavailable as error:
             state = error.state
@@ -206,7 +235,7 @@ class Series:
         return data
 
     def _state(self, version: Version, state: ContentState) -> ContentState:
-        """Return the state in the series, from that in the export of the Version."""
+        """Return the state in the series, from that in the export of the pointer."""
         if state in (ContentState.CORRUPT, ContentState.MISSING):
             return state
         return ContentState.DESTROYED if version.id in self.destroyed() else state

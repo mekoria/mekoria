@@ -11,16 +11,16 @@
   "record_counts": {
     "source": 3,
     "document": 6,
-    "version": 8,
+    "version": 9,
     "edge": 2,
-    "event": 6,
+    "event": 7,
     "person": 4,
     "decision": 2,
     "tombstone": 1
   },
   "tree": {
     "base": 0,
-    "size": 32,
-    "root": "sha512:9a22d5d6169bb2f72daa9488a1d377de8c9fea5194d2a8bd0d55c0149361bcfe0b158c4a00e7f9383c9210326798b3037e4cd2dcba35e0b219c93476e94715c5"
+    "size": 34,
+    "root": "sha512:a73c52ddffaf992efa3e8fd09ed0329e0a7347648244343cdd0fbb1469e6944c1f76967c4453d197e83756a84ff334c78c0386cbbf03df643a08f8aa9b8d0635"
   }
 }

@@ -59,6 +59,19 @@ def test_event_is_associated_with_its_actor_and_started_at_occurred_at():
     assert node[PROV + "startedAtTime"][0]["@value"] == event["occurred_at"]
 
 
+def test_the_content_of_an_embedded_event_has_the_terms_of_that_of_a_version():
+    version = example("version")
+    event = {
+        **example("event"),
+        "action": "embedded",
+        "target_id": version["id"],
+        "content": version["content"],
+    }
+    del event["source_id"], event["recipients"]
+
+    assert expanded(event)[MEK + "content"] == expanded(version)[MEK + "content"]
+
+
 def test_edge_is_the_qualified_derivation_of_its_subject_from_its_object():
     edge = example("edge")
     node = expanded(edge)

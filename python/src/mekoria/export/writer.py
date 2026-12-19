@@ -4,9 +4,17 @@ import hashlib
 import json
 import os
 from collections import Counter
-from collections.abc import Callable, Container, Generator, Iterable, Sequence
+from collections.abc import (
+    Callable,
+    Container,
+    Generator,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, BinaryIO, Literal, NamedTuple
@@ -66,7 +74,9 @@ class _Stored(NamedTuple):
     """What an OCFL inventory says of an embedded Version."""
 
     id: str
+    """The id of the Version."""
     recorded_at: str
+    """That of the pointer record (section 4.3)."""
     name: str
     """The OCFL version, such as v1."""
     path: str
@@ -74,12 +84,20 @@ class _Stored(NamedTuple):
     is_filled: bool = True
 
 
-def _stored(version: Version) -> _Stored | None:
-    pointer = version.content
+def _stored(record: Record) -> tuple[str, _Stored] | None:
+    """Return the id of a Document, and what its inventory says of the embedded
+    Version that the record is the pointer record of. None if it is not one."""
+    if not isinstance(record, Version | Event):
+        return None
+    pointer = record.content
     if not isinstance(pointer, Embedded):
         return None
-    return _Stored(
-        version.id, version.recorded_at, pointer.version, pointer.path, pointer.digest
+    if isinstance(record, Version):
+        document, version = record.document_id, record.id
+    else:
+        document, version = pointer.document_id, record.target_id
+    return document, _Stored(
+        version, record.recorded_at, pointer.version, pointer.path, pointer.digest
     )
 
 
@@ -110,19 +128,21 @@ def write_export(
     cell_id is needed without previous. With previous, the cell is that of the
     series, and a cell_id that names another one raises a ValueError.
 
-    content is called for each embedded Version of the records whose content the
-    export holds, which is every one that no Tombstone of the records targets.
-    None writes an export of the records only.
+    content is called once for each Version whose content the export holds: each
+    one that the records embed and that no Tombstone of the records targets. A
+    record embeds a Version if it is the Version and has an `embedded` pointer, or
+    if it is an `embedded` Event that targets the Version, which can then be one of
+    previous. None writes an export of the records only.
 
     With filter, the export is filtered: it holds the records that filter keeps,
     and content must be None. records are still all of them, because the export
     has the hashes of those that are left out, and because their `relabeled`
     Events give the labels that filter is asked with. Two rules of
     section 6.3 come before what filter answers. A Version is left out if its
-    Document is not in the series, and a Document if its Source is not. A
-    `relabeled` Event or a Tombstone is kept if its target is in the series. A
-    filtered export keeps all the records in memory. Every export of a series
-    has a filter or none has.
+    Document is not in the series, a Document if its Source is not, and an
+    `embedded` Event if its target is not. A `relabeled` or an `embedded` Event or
+    a Tombstone is kept if its target is in the series. A filtered export keeps all
+    the records in memory. Every export of a series has a filter or none has.
 
     The export is validated with those of previous before it gets its name, which
     reads all of them, content included, and keeps all their records in memory:
@@ -213,6 +233,7 @@ def _write_bag(
     if filter is None:
         objects = _objects(written, earlier)
         if content is not None:
+            written.find_targets(files)
             _write_content(files, written, objects, content)
     _write_tags(files, manifest)
 
@@ -280,6 +301,11 @@ class _Files:
     def write_json(self, name: str, value: dict[str, Any]) -> None:
         # Section 7.2 allows no \u escape that JSON does not need.
         self.write(name, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+    def read_lines(self, name: str) -> Iterator[Any]:
+        """Yield the JSON value of each line of a file that was written."""
+        with open(self._root / name, "rb") as file:
+            yield from map(json.loads, file)
 
 
 class _File:
@@ -371,9 +397,10 @@ class _Records:
         self._after = None if cut is None else instant(cut)
         self._counts: Counter[str] = Counter()
         self.embedded: dict[str, list[_Stored]] = {}
-        """The embedded Versions of each Document."""
+        """The Versions that the records embed, by the id of the Document."""
         self.versions: dict[str, Version] = {}
-        """The same Versions by id, if the export has content."""
+        """The same Versions by id, if the export has content. `find_targets` adds
+        those that an `embedded` Event targets."""
         self.destroyed: set[str] = set()
         """The ids of the Versions that a Tombstone targets."""
 
@@ -421,10 +448,30 @@ class _Records:
         self._leaves.held.append(record.seq)
         if isinstance(record, Tombstone):
             self.destroyed.add(record.target_id)
-        if isinstance(record, Version) and (stored := _stored(record)):
-            self.embedded.setdefault(record.document_id, []).append(stored)
-            if self._has_content:
+        if found := _stored(record):
+            document, stored = found
+            self.embedded.setdefault(document, []).append(stored)
+            if self._has_content and isinstance(record, Version):
                 self.versions[record.id] = record
+
+    def find_targets(self, files: _Files) -> None:
+        """Find the Versions that the `embedded` Events target.
+
+        They are read from the files. An Event can come before its target in the
+        records, and to keep every Version until then would take much memory.
+        """
+        wanted = {one.id for found in self.embedded.values() for one in found}
+        wanted -= self.versions.keys()
+        if not wanted:
+            return
+        here = map(record_from_dict, files.read_lines("data/records/version.jsonl"))
+        before = (export.records(Version) for export in self._earlier)
+        for version in chain(here, *before):
+            if isinstance(version, Version) and version.id in wanted:
+                self.versions[version.id] = version
+        if missing := wanted - self.versions.keys():
+            message = "an embedded Event targets it, and no Version has this id"
+            raise ValueError(f"{min(missing)}: {message}")
 
     def counts(self) -> RecordCounts:
         return RecordCounts(**{name: self._counts[name] for name in RECORD_TYPES})
@@ -480,6 +527,9 @@ def _choose(
             needs = record.target_id
         elif isinstance(record, Event) and record.changes and not is_kept:
             needs = record.target_id
+        elif isinstance(record, Event) and record.content:
+            # Both rules are for this one: the filter's answer has no effect.
+            needs = record.target_id
         if needs in held or (needs is None and is_kept):
             hold(record)
         elif needs is not None:
@@ -495,12 +545,13 @@ def _objects(records: _Records, earlier: Iterable[Export]) -> dict[str, list[_St
     objects: dict[str, list[_Stored]] = {document: [] for document in records.embedded}
     # With no object, there is no need to read the earlier exports.
     for export in earlier if objects else ():
-        # A version is filled or empty as the export that holds its record decided.
+        # A version is filled or empty as the export that holds its pointer record
+        # decided.
         destroyed = export.destroyed()
         held: dict[str, list[_Stored]] = {}
-        for version in export.records(Version):
-            if version.document_id in objects and (stored := _stored(version)):
-                held.setdefault(version.document_id, []).append(stored)
+        for record in chain(export.records(Version), export.records(Event)):
+            if (found := _stored(record)) and found[0] in objects:
+                held.setdefault(found[0], []).append(found[1])
         _extend(objects, held, destroyed)
     _extend(objects, records.embedded, records.destroyed)
     for versions in objects.values():
@@ -549,7 +600,7 @@ def _write_content(
             place = inventory.add(stored)
             if stored.is_filled:
                 version = records.versions[stored.id]
-                _copy(files, f"{root}/{place}", version, content)
+                _copy(files, f"{root}/{place}", version, stored.digest, content)
             # No other version directory has an inventory: each one would list
             # every version before it. An empty version has no other file.
             if stored.name == versions[-1].name or not stored.is_filled:
@@ -592,8 +643,10 @@ class _Inventory:
         files.write(f"{name}.sha512", f"{files.digests[name]}  inventory.json\n")
 
 
-def _copy(files: _Files, name: str, version: Version, content: Content) -> None:
-    """Write the content of a Version, and check its digest."""
+def _copy(
+    files: _Files, name: str, version: Version, digest: str, content: Content
+) -> None:
+    """Write the content of a Version, and check that it has the digest."""
     given = content(version)
     with files.open(name) as file:
         if isinstance(given, bytes):
@@ -607,7 +660,7 @@ def _copy(files: _Files, name: str, version: Version, content: Content) -> None:
                 f"content gave a {type(given).__name__} for version {version.id}, "
                 "not bytes or a Path"
             )
-    if f"sha512:{files.digests[name]}" != version.content.digest:
+    if f"sha512:{files.digests[name]}" != digest:
         raise ValueError(
             f"version {version.id}: the content given does not have its digest"
         )
