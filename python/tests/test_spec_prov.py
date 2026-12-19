@@ -38,9 +38,10 @@ def test_context_maps_every_field_of_the_example(record_type):
 
     mapped = set(node) - {"@id", "@type"}
     fields = {name for name, value in record.items() if value is not None}
-    assert len(mapped) == len(fields - {"id", "type"})
+    assert len(mapped) == len(fields - {"id", "type", "relation"})
     assert node["@id"] == BASE + record["id"]
-    assert node["@type"] == [MEK + record_type.capitalize()]
+    assert MEK + record_type.capitalize() in node["@type"]
+    assert len(node["@type"]) == len(fields & {"type", "relation"})
 
 
 def test_version_is_a_specialization_of_its_document_generated_at_occurred_at():
@@ -72,14 +73,46 @@ def test_the_content_of_an_embedded_event_has_the_terms_of_that_of_a_version():
     assert expanded(event)[MEK + "content"] == expanded(version)[MEK + "content"]
 
 
-def test_edge_is_the_qualified_derivation_of_its_subject_from_its_object():
-    edge = example("edge")
-    node = expanded(edge)
+def read_by_pyld(record: dict) -> rdflib.Graph:
+    options = {"base": BASE, "format": "application/n-quads"}
+    quads = jsonld.to_rdf({"@context": CONTEXT, **record}, options)
+    return rdflib.Graph().parse(data=quads, format="nt")
 
-    assert ids(node[PROV + "entity"]) == [BASE + edge["object_id"]]
-    assert ids(node["@reverse"][PROV + "qualifiedDerivation"]) == [
-        BASE + edge["subject_id"]
-    ]
+
+def read_by_rdflib(record: dict) -> rdflib.Graph:
+    """rdflib looks only at the first name that the context gives to `@type`.
+
+    The context therefore names `relation` before `type`.
+    """
+    data = json.dumps({"@context": CONTEXT, **record})
+    return rdflib.Graph().parse(data=data, format="json-ld", base=BASE)
+
+
+@pytest.mark.parametrize("read", [read_by_pyld, read_by_rdflib])
+@pytest.mark.parametrize(
+    ("relation", "kind"),
+    [
+        ("derived_from", PROV + "Derivation"),
+        ("duplicate_of", MEK + "Duplicate"),
+        ("near_duplicate_of", MEK + "NearDuplicate"),
+    ],
+)
+def test_only_a_derived_from_edge_is_a_derivation(relation, kind, read):
+    edge = {**example("edge"), "relation": relation}
+    id, subject, object_ = (
+        rdflib.URIRef(BASE + edge[name]) for name in ("id", "subject_id", "object_id")
+    )
+    graph = read(edge)
+
+    assert set(graph.objects(id, RDF.type)) == {
+        rdflib.URIRef(MEK + "Edge"),
+        rdflib.URIRef(kind),
+    }
+    ends = {(subject, PROV + "qualifiedDerivation", id), (id, PROV + "entity", object_)}
+    if relation != "derived_from":
+        ends = {(id, MEK + "subject_id", subject), (id, MEK + "object_id", object_)}
+        assert PROV not in graph.serialize(format="nt")
+    assert ends == {(s, str(p), o) for s, p, o in graph if {s, o} & {subject, object_}}
 
 
 def test_tombstone_invalidated_its_target():
@@ -99,7 +132,7 @@ def test_the_two_version_fields_get_their_own_terms():
     assert connector[MEK + "connector_version"][0]["@value"] == "0.1.0"
 
 
-def test_vocabulary_declares_each_record_type_with_its_prov_superclass():
+def test_vocabulary_declares_each_class_with_its_superclass():
     graph = rdflib.Graph().parse(SPEC / "vocab.ttl", format="turtle")
     superclasses = {
         str(subject).removeprefix(MEK): {
@@ -113,7 +146,9 @@ def test_vocabulary_declares_each_record_type_with_its_prov_superclass():
         "Source": set(),
         "Document": {"Entity"},
         "Version": {"Entity"},
-        "Edge": {"Derivation"},
+        "Edge": set(),
+        "Duplicate": {MEK + "Edge"},
+        "NearDuplicate": {MEK + "Edge"},
         "Event": {"Activity"},
         "Person": {"Agent"},
         "Decision": set(),

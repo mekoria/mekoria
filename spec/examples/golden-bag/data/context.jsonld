@@ -7,6 +7,7 @@
     "xsd": "http://www.w3.org/2001/XMLSchema#",
 
     "id": "@id",
+    "relation": "@type",
     "type": "@type",
 
     "source": "mek:Source",
@@ -22,13 +23,16 @@
         "occurred_at": { "@id": "prov:generatedAtTime", "@type": "xsd:dateTime" }
       }
     },
-    "edge": {
-      "@id": "mek:Edge",
+    "edge": "mek:Edge",
+    "derived_from": {
+      "@id": "prov:Derivation",
       "@context": {
         "subject_id": { "@reverse": "prov:qualifiedDerivation", "@type": "@id" },
         "object_id": { "@id": "prov:entity", "@type": "@id" }
       }
     },
+    "duplicate_of": "mek:Duplicate",
+    "near_duplicate_of": "mek:NearDuplicate",
     "event": {
       "@id": "mek:Event",
       "@context": {
@@ -56,6 +60,7 @@
     "actor_id": { "@id": "prov:wasAssociatedWith", "@type": "@id" },
     "target_id": { "@id": "mek:target_id", "@type": "@id" },
     "subject_id": { "@id": "mek:subject_id", "@type": "@id" },
+    "object_id": { "@id": "mek:object_id", "@type": "@id" },
     "recipients": { "@id": "mek:recipients", "@type": "@id" },
     "person_id": { "@id": "mek:person_id", "@type": "@id" },
     "stated_by": { "@id": "mek:stated_by", "@type": "@id" },

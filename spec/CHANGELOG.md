@@ -34,7 +34,8 @@ No spec version is published yet. The first is `spec-v0.1`. Drafted so far:
   that draft do not conform to this one.
 - The rules a Tombstone must meet: no hold on its target, and for a retention
   policy the policy's name and its `delete_after` time.
-- A JSON-LD context and a vocabulary file that map records to W3C PROV.
+- A JSON-LD context and a vocabulary file that map records to W3C PROV. An Edge
+  is a `prov:Derivation` only if its `relation` is `derived_from`.
 - The export: a BagIt bag with `manifest.json`, one records file per type,
   `tree.jsonl` and an optional OCFL storage root. Its scope is a range (full
   or incremental), content included or omitted, and an optional filter.

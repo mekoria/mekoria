@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://mekoria.dev/spec/v0.1/schema/edge.schema.json",
   "title": "Edge",
-  "description": "A relation between two Versions: the subject is derived from, or duplicates, the object. A prov:Derivation.",
+  "description": "A relation between two Versions: the subject is derived from, or duplicates, the object. If its relation is derived_from, it is a prov:Derivation.",
   "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
   "properties": {
     "type": { "const": "edge" },

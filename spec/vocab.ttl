@@ -20,9 +20,18 @@ mek:Version a rdfs:Class ;
     rdfs:comment "One version of a Document. A prov:specializationOf its Document." .
 
 mek:Edge a rdfs:Class ;
-    rdfs:subClassOf prov:Derivation ;
     rdfs:label "Edge" ;
-    rdfs:comment "A qualified derivation between two Versions." .
+    rdfs:comment "A relation between two Versions. One whose relation is derived_from is also a prov:Derivation." .
+
+mek:Duplicate a rdfs:Class ;
+    rdfs:subClassOf mek:Edge ;
+    rdfs:label "Duplicate" ;
+    rdfs:comment "An Edge whose relation is duplicate_of. No PROV equivalent." .
+
+mek:NearDuplicate a rdfs:Class ;
+    rdfs:subClassOf mek:Edge ;
+    rdfs:label "Near duplicate" ;
+    rdfs:comment "An Edge whose relation is near_duplicate_of. No PROV equivalent." .
 
 mek:Event a rdfs:Class ;
     rdfs:subClassOf prov:Activity ;

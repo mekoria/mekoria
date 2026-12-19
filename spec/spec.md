@@ -27,7 +27,7 @@ destruction of content.
 | [Source](#41-source) | none | One account in one source system, read by one connector |
 | [Document](#42-document) | `prov:Entity` | The logical thing that exists across versions |
 | [Version](#43-version) | `prov:Entity` | One version of a Document |
-| [Edge](#44-edge) | `prov:Derivation` | A relation between two Versions |
+| [Edge](#44-edge) | `prov:Derivation` if `derived_from`, otherwise none | A relation between two Versions |
 | [Event](#45-event) | `prov:Activity` | Something a person did to a Document or Version, a change to a record's labels, or the copying of a Version's bytes after its record was written |
 | [Person](#46-person) | `prov:Agent` | Someone who acts on, receives or can read documents |
 | [Decision](#47-decision) | none | What was decided about a record, and why |
@@ -368,7 +368,7 @@ hash of a node that covers several.
 
 A checkpoint has about 300 bytes, however many records the cell has. It shows
 the number of records and nothing else about them. v0.1 does not define how a
-checkpoint is signed (open question 6).
+checkpoint is signed (open question 5).
 
 ## 4. Record types
 
@@ -623,18 +623,30 @@ The context maps:
 | Document and Version `occurred_at` | `prov:generatedAtTime` |
 | Event and Tombstone `occurred_at` | `prov:startedAtTime` |
 | Event and Tombstone `actor_id` | `prov:wasAssociatedWith` |
-| Edge `subject_id` | the subject's `prov:qualifiedDerivation` is the Edge |
-| Edge `object_id` | `prov:entity` |
+| Edge `subject_id`, if `relation` is `derived_from` | the subject's `prov:qualifiedDerivation` is the Edge |
+| Edge `object_id`, if `relation` is `derived_from` | `prov:entity` |
 | Tombstone `target_id` | `prov:invalidated` |
 
-Every other field maps to a term in the namespace `https://mekoria.dev/ns#`
-with the field's own name. There are two exceptions, because `version` is
-also the name of a record type: `version` inside `connector` maps to
-`connector_version`, and `version` inside a content pointer maps to
-`ocfl_version`. `labels` and `changes` are carried as JSON literals.
+`type` and an Edge's `relation` both give the record a class. `relation` gives
+`prov:Derivation` for `derived_from`, and `Duplicate` or `NearDuplicate` in the
+namespace `https://mekoria.dev/ns#` for the other two.
 
-`vocab.ttl` declares each Mekoria class and the PROV class it is a subclass
-of.
+Every other field maps to a term in that namespace with the field's own name.
+There are two exceptions, because `version` is also the name of a record type:
+`version` inside `connector` maps to `connector_version`, and `version` inside
+a content pointer maps to `ocfl_version`. `labels` and `changes` are carried as
+JSON literals.
+
+`vocab.ttl` declares each Mekoria class and the class it is a subclass of, if
+there is one.
+
+**Duplicates.** An Edge whose `relation` is `duplicate_of` or
+`near_duplicate_of` says nothing in PROV terms. The nearest term,
+`prov:alternateOf`, would say too much. It is transitive and symmetric, and it
+holds between a Version and its Document, because a specialization is also an
+alternate ([PROV-CONSTRAINTS](https://www.w3.org/TR/prov-constraints/),
+inferences 17, 18 and 20). One pair of duplicates would therefore make every
+version of both Documents an alternate of every other one.
 
 Record identifiers are bare UUIDs, so a JSON-LD processor resolves them
 against a base IRI that the reader supplies.
@@ -732,7 +744,7 @@ holds. Its schema is `manifest.schema.json`.
 A filtered export MUST have `content` of `omitted`. An OCFL object numbers
 its versions without gaps, and its inventory lists every version. An object
 for a Document with a left-out Version would have to show that Version's
-place, and v0.1 does not define how (open question 8).
+place, and v0.1 does not define how (open question 7).
 
 **Series.** A full export and the incremental exports that build on it, each
 naming the one before as `previous_export_id`, form a series. A reader that
@@ -926,7 +938,7 @@ for the root above says. One whose `size` is the export's `tree.size` always
 can be, so the cell can send the checkpoint that the export gives in another
 way than the export. An older one often cannot: if an export holds only record
 5 of 1,000,000, it gives the root for 27 of the 1,000,001 sizes from 0 to
-1,000,000 (open question 9).
+1,000,000 (open question 8).
 
 ### 6.5 bag-info.txt
 
@@ -1568,31 +1580,27 @@ v0.1 leaves these parts open:
    the connector version it was first written with.
 4. **The same person in two Sources.** Two Sources produce two Person records
    for one human. v0.1 has no record that links them.
-5. **Duplicates as derivations.** The context maps every Edge to
-   `prov:Derivation`, including `duplicate_of` and `near_duplicate_of`. PROV
-   has `prov:alternateOf` for two entities that present the same thing, and a
-   PROV reader takes a derivation to have a direction that duplicates lack.
-6. **Signed checkpoints.** A checkpoint shows nothing about who made it or
+5. **Signed checkpoints.** A checkpoint shows nothing about who made it or
    when. v0.1 does not define a signature, which would stop an outsider from
    forging one, or a timestamp from a third party, which would also stop the
    cell's operator from rewriting the records before it. Either can cover the
    checkpoint as it is.
-7. **Record identifiers as IRIs.** A bare UUID becomes a relative IRI in
+6. **Record identifiers as IRIs.** A bare UUID becomes a relative IRI in
    JSON-LD. Writing identifiers as `urn:uuid:` IRIs would remove the need for a
    base IRI and would make every reference longer.
-8. **Content in a filtered export.** A filtered export holds records only.
+7. **Content in a filtered export.** A filtered export holds records only.
    To carry content, the object of a Document with a left-out Version could
    give that Version an empty OCFL version, as
    [7.3](#73-filled-and-empty-versions) does for destroyed content. The export
    would then disclose how many embedded Versions each Document has.
-9. **A small export for an older checkpoint.** A filtered export that holds few
+8. **A small export for an older checkpoint.** A filtered export that holds few
    records can be compared with few of the cell's older checkpoints
    ([6.4](#64-the-record-tree-in-an-export)). The manifest's `tree` could list
    sizes at which the lines of `tree.jsonl` end, as they do at `tree.base`. A
    cell could then prove a record to someone who holds any one of its
    checkpoints, with at most 19 lines more for each size in a cell of 1,000,000
    records.
-10. **Tool support for the layout.** Not every OCFL tool knows the layout
+9. **Tool support for the layout.** Not every OCFL tool knows the layout
     extension 0007. Of three validators tried on a storage root built as
     section 7 says, rocfl 1.7.0 accepted all of it, ocfl-py 2.1.0 validated
     the objects and rejected the layout as unknown, and gocfl 2.0.5 failed.
