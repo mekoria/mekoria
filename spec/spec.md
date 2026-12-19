@@ -57,6 +57,7 @@ sections only. The record types and the files are in the tables above.
 |---|---|
 | cell, content, record | [1](#1-overview) |
 | checkpoint | [3.6](#36-checkpoints) |
+| connector | [4.1](#41-source) |
 | content pointer, effective pointer, embedded Version, pointer record | [4.3](#43-version) |
 | content state | [6.6](#66-content-states) |
 | copy of an export, run, whole run | [8.1](#81-input-and-result) |
@@ -78,9 +79,10 @@ sections only. The record types and the files are in the tables above.
   on numbers made a requirement:
   - No object has two members with the same name.
   - No string contains an unpaired surrogate or a Unicode noncharacter.
-  - Every number is within the range and precision of an IEEE 754 double, and
-    its value as a double is between −(2⁵³−1) and 2⁵³−1, however it is
-    written. A number outside that range can be given as a string.
+  - Every number has at most 17 significant digits, not counting zeros at the
+    start and at the end. Its value as an IEEE 754 double is between −(2⁵³−1)
+    and 2⁵³−1, however it is written, and is 0 only if the number is 0. Any
+    other number can be given as a string.
 
   Two JSON parsers can read anything else differently, and would then compute
   different hashes for one record ([3.5](#35-the-record-tree)).
@@ -122,13 +124,25 @@ sections only. The record types and the files are in the tables above.
 | `type` | string | `source`, `document`, `version`, `edge`, `event`, `person`, `decision` or `tombstone` |
 | `spec_version` | string | `"0.1"` |
 | `cell_id` | UUID | The cell the record belongs to. A version 7 UUID chosen when the cell is created. |
-| `occurred_at` | timestamp | When the thing the record describes happened or came to exist, as the source reports it |
+| `occurred_at` | timestamp | When the thing the record describes happened or came to exist, as the source reports it, below |
 | `recorded_at` | timestamp | When the cell wrote the record |
 | `seq` | integer | The record's position in the cell's record tree, counted from 0. See [3.5](#35-the-record-tree). |
 | `salt` | string | 64 lowercase hexadecimal characters of random data. See [3.5](#35-the-record-tree). |
 | `labels` | object | See [3.4](#34-labels). May be empty. |
 
 All nine are required.
+
+A source often does not report when something came to exist. A writer that does
+not know the time gives the latest time that it can be:
+
+- for a Source, when the cell first connected to the account;
+- for a Document, the `occurred_at` of the first Version of it that the cell
+  writes;
+- for a Person, the time of the item in which the connector first found the
+  person, such as an email, or the time when it read a list of users;
+- for an Edge, the later `occurred_at` of its two Versions;
+- for a Decision, the time that [4.7](#47-decision) gives;
+- for any other record, when the cell read it.
 
 ### 3.1 Identifiers
 
@@ -147,7 +161,7 @@ UTF-8 string:
 | Event read from a source | its `source_id` | `event:` + `action` + `:` + a key the connector documents |
 | Event whose `action` is `embedded` | `cell_id` | `event:embedded:` + `target_id` |
 | Person read from a source | its `source_id` | `person:` + `scheme` + `:` + `value` of its first identifier |
-| Edge decided by a rule | `cell_id` | `edge:` + `relation` + `:` + `subject_id` + `:` + `object_id` |
+| Edge decided by a rule | `cell_id` | `edge:` + `relation` + `:` + `subject_id` + `:` + `object_id` + `:` + the `rule` in `decided_by` |
 | Tombstone written by a retention job | `cell_id` | `tombstone:` + `method` + `:` + `target_id` |
 
 A Version's namespace is its Document, because source systems number versions
@@ -157,15 +171,16 @@ An Event or Person read from a source MUST carry `source_id`, so that a reader
 can recompute its identifier.
 
 Any other record made by software uses `cell_id` as the namespace. Its name
-starts with the record's `type` and a colon, and is the same on every run.
+starts with the record's `type` and a colon, and is the same on every run. It is
+not a name that the table gives to another record with the namespace `cell_id`.
 
 **Records made by a person use UUID version 7.** Examples: a Decision or an
 Edge a person enters, and a Tombstone for a deletion request, also when
-software carries the request out. A Decision or an Edge that a connector reads from a source is made by
-software, also when a person stated the reason or decided the Edge. A
-Tombstone that a retention job writes is made by software too, although its
-`actor_id` names a Person ([4.8](#48-tombstone)). So is every `embedded` Event,
-also when a person asked for the copy ([4.5](#45-event)).
+software carries the request out. A Decision or an Edge that a connector reads
+from a source is made by software, also when a person stated the reason or
+decided the Edge. A Tombstone that a retention job writes is made by software
+too, although its `actor_id` names a Person ([4.8](#48-tombstone)). So is every
+`embedded` Event, also when a person asked for the copy ([4.5](#45-event)).
 
 ### 3.2 Timestamps
 
@@ -174,7 +189,8 @@ date-time, narrowed as follows:
 
 - It has an uppercase `T` and a time zone, which is `Z` or a numeric offset:
   `2026-11-06T17:02:31+09:00`.
-- It names a real date and time. `2026-02-30` is not one.
+- It names a real date and time, in a year from `0001` to `9999`. `2026-02-30`
+  is not a real date.
 - Seconds run from `00` to `59`. A leap second is written as `59`.
 - Fractional seconds are allowed, with at most nine digits.
 
@@ -269,6 +285,10 @@ MUST use `seq`, and not `recorded_at`, `occurred_at` or the place of a record
 in a records file, wherever this specification says that one record comes
 before another.
 
+**References.** A record MUST name only records that come before it. A cell
+therefore writes a Person before the first Event of that Person, and no record
+names itself. [8.3](#83-checks-on-one-run) lists the fields that name a record.
+
 **Hashes.** The tree is the one that
 [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162#section-2.1.1),
 section 2.1.1, defines, with SHA-512 as its hash function. Its entries are the
@@ -326,9 +346,9 @@ again instead. Three cases need a later time still:
 - When a cell destroys content after it writes an export, the Tombstone's
   `occurred_at` is later than that export's `created_at`, also when the
   cell's clock gave the same time or an earlier one.
-- A Tombstone's `recorded_at` is not earlier than its `occurred_at`, nor,
-  under a retention policy, than the `delete_after` of the label it cites
-  ([4.8](#48-tombstone)).
+- A Tombstone's `recorded_at` is not earlier than its `occurred_at`. Under a
+  retention policy, neither of the two is earlier than the `delete_after` of the
+  label it cites ([4.8](#48-tombstone)).
 
 This keeps every rule that compares two of these times.
 
@@ -376,6 +396,9 @@ Each table lists the fields a type adds to those in section 3. "Text" means a
 string with at least one character.
 
 ### 4.1 Source
+
+A Source is one account in one source system. A **connector** is the software
+that reads a Source and writes what it finds as records.
 
 | Field | Required | Type | Meaning |
 |---|---|---|---|
@@ -446,11 +469,15 @@ pointer of a Version, it means the effective pointer, unless it says that it is
 the Version's own.
 
 **Access list.** Each entry names one principal that can read the version:
-`principal_kind` is `user`, `group`, `domain` or `anyone`; `principal` is the
-source's identifier for it and is required unless the kind is `anyone`;
-`person_id` MAY give the Person record for a user. An absent `access` means
-the source reported no access list. It does not mean everyone can read the
-version.
+`principal_kind` is `user`, `group`, `domain` or `anyone`. `principal` is the
+source's identifier for it. It is not allowed if the kind is `anyone`, and
+required otherwise. `person_id` MAY give the Person record if the kind is
+`user`, and is not allowed otherwise. An absent `access` means the source
+reported no access list. It does not mean everyone can read the version.
+
+`location`, `filename` and `access` are as the source gave them when the record
+was written. v0.1 cannot record a later change of one of them for which the
+source makes no new version (open question 2).
 
 ### 4.4 Edge
 
@@ -468,6 +495,11 @@ they MUST be two different Versions.
 
 An **evidence item** is an object with a `record_id` (a record in the cell
 that supports the claim), a `description` (text), or both.
+
+Two rules that find the same relation between two Versions make two Edges,
+because the name of the rule is a part of the `id` ([3.1](#31-identifiers)). One
+rule makes one. If a later `rule_version` finds another `similarity`, v0.1
+cannot record it (open question 2).
 
 ### 4.5 Event
 
@@ -490,8 +522,6 @@ that supports the claim), a `description` (text), or both.
 | `unset` | array of string | Names of labels to remove. At least one name, none repeated. |
 
 - A label name MUST NOT appear in both `set` and `unset`.
-- The target MUST come before the Event ([3.5](#35-the-record-tree)). An Event
-  therefore cannot target itself.
 - `set` MUST NOT give a `hold` label to a record that is not a Version or a
   Document.
 
@@ -514,9 +544,9 @@ Decision names it. It stores the bytes ([7](#7-content)) and then writes an
 `embedded` Event. `content` is the Version's new pointer, an `embedded` one as
 [4.3](#43-version) defines it.
 
-- The target MUST be a Version that comes before the Event, and its effective
-  pointer at the Event's position MUST NOT be `embedded`. A Version therefore
-  has at most one such Event.
+- The target MUST be a Version, and its effective pointer at the Event's
+  position MUST NOT be `embedded`. A Version therefore has at most one such
+  Event.
 - The pointer's `digest` MUST be that of the Version's own `content`. A cell
   that can no longer get these bytes cannot embed the Version.
 - The pointer's `ocfl_object` MUST be `urn:uuid:` + the target's `document_id`.
@@ -599,14 +629,18 @@ the Tombstone's `recorded_at`, and it MUST be later than the `created_at` of
 every export the cell wrote before it destroyed the content
 ([3.5](#35-the-record-tree)).
 
-The target MUST come before the Tombstone ([3.5](#35-the-record-tree)).
-
-The rules below use effective labels at the Tombstone's position
-([3.4](#34-labels)): a record's `labels` with the changes of the `relabeled`
-Events that come before the Tombstone.
+The rules below use the effective labels ([3.4](#34-labels)) and the effective
+pointer ([4.3](#43-version)) at the Tombstone's position: those that the Events
+before the Tombstone give.
 
 For every Tombstone:
 
+- The target's effective pointer MUST be `embedded`. A cell cannot destroy
+  content that it does not have, so no Tombstone says that a customer deleted a
+  file in the source system.
+- Another Tombstone with the same `method` for the same Version MUST NOT come
+  before it. A cell that deleted the key MAY remove the stored bytes later, and
+  then writes a second Tombstone.
 - The target Version and its Document MUST NOT have a `hold` label. A hold
   blocks destruction under a retention policy and under a deletion request
   alike.
@@ -615,10 +649,8 @@ When `policy.kind` is `retention`:
 
 - The target MUST have a `retention` label.
 - `reference` is required and MUST equal the `policy` of that label.
-- If that label has a `delete_after`, the Tombstone's `recorded_at` MUST NOT
-  be earlier than it. `recorded_at` is the cell's own clock. It never
-  decreases as `seq` rises ([3.5](#35-the-record-tree)), and in an export it
-  is never later than the export's `created_at` ([6.2](#62-manifestjson)).
+- If that label has a `delete_after`, the Tombstone's `occurred_at` MUST NOT
+  be earlier than it.
 
 When `policy.kind` is `deletion_request`, `reference` MAY give the request's
 identifier. A deletion request can destroy content before `delete_after`.
@@ -728,7 +760,7 @@ holds. Its schema is `manifest.schema.json`.
 | `export_id` | yes | UUID | The export's identifier, a version 7 UUID |
 | `cell_id` | yes | UUID | The cell the records come from. Every record in the export has this `cell_id`. |
 | `created_at` | yes | timestamp | When the cell wrote the export. No record in the export has a `recorded_at` later than it. |
-| `actor_id` | no | UUID | The Person who ran the export |
+| `actor_id` | no | UUID | The Person who ran the export. The cell wrote that record before the export, so its `seq` is lower than `tree.size`. |
 | `scope` | yes | object | Which records and content the export holds ([6.3](#63-scope)) |
 | `record_counts` | yes | object | For each of the eight record types, the number of records in its file |
 | `tree` | yes | object | The cell's record tree at `created_at`, below |
@@ -747,7 +779,7 @@ holds. Its schema is `manifest.schema.json`.
 
 | Field | Values | Meaning |
 |---|---|---|
-| `range` | `full` | The export covers the cell from its first record. |
+| `range` | `full` | The export covers the cell from its first record. `previous_export_id` is not allowed. |
 | | `incremental` | The export adds to the export named by `previous_export_id`, which is required. |
 | `content` | `included` | `data/ocfl/` holds the content of every embedded Version whose pointer record ([4.3](#43-version)) is in the export. Not allowed with a `filter`, below. |
 | | `omitted` | The export holds records only. This is a metadata-only export. |
@@ -982,7 +1014,7 @@ it that an earlier one has only a fingerprint of.
 |---|---|
 | *corrupt* | The pointer is `embedded`, `data/ocfl/` holds bytes for the Version, and their digest does not match. A Tombstone does not excuse this. |
 | *missing* | The pointer is `embedded`, the export that holds the pointer record has `scope.content` of `included` and holds no Tombstone that targets the Version, and `data/ocfl/` holds no bytes for it. A Tombstone in a later export does not excuse this. |
-| *intentionally destroyed* | A Tombstone targets the Version, in the series so far or in a later export of the series that the reader holds. This holds whatever the pointer's kind, and whether or not bytes are present. A reader does not need to fetch the bytes of a `referenced` pointer here. |
+| *intentionally destroyed* | A Tombstone targets the Version, in the series so far or in a later export of the series that the reader holds. This holds whether or not bytes are present. |
 | *fingerprint only* | The pointer is `fingerprint`. There is nothing to check. |
 | *unverified external* | The pointer is `referenced`, and the reader did not or could not fetch the bytes. |
 | *corrupt* | The pointer is `referenced`, the reader fetched the bytes, and their digest does not match. |
@@ -1203,7 +1235,7 @@ Windows and BagIt tools all accept:
   U+2000 to U+200A, U+202F, U+205F or U+3000;
 - not `CON`, `PRN`, `AUX`, `NUL`, `CONIN$` or `CONOUT$`, nor `COM` or `LPT`
   with one of `1` to `9`, `¹`, `²` or `³` after it, in any letter case, alone
-  or followed by a `.` and more.
+  or followed by a `.` and more, also with spaces before the `.`.
 
 All three systems accept a `%`. It is excluded because a BagIt manifest
 writes it as `%25` (RFC 8493, section 2.1.3), and not every BagIt tool does:
@@ -1367,7 +1399,7 @@ in the run.
 
 | Check | Fails when | Section |
 |---|---|---|
-| `bag-valid` | The directory is not a complete BagIt 1.0 bag: a tag file is missing or malformed, a manifest lists a file that is not there, or a file under `data/` is in no manifest. | [6](#6-export) |
+| `bag-valid` | The directory is not a complete BagIt 1.0 bag: a tag file is missing or malformed, a manifest lists a file that is not there, a file under `data/` is in no manifest, or `bag-info.txt` has a `Payload-Oxum` that is not right. | [6](#6-export), [6.5](#65-bag-infotxt) |
 | `bag-checksum` | A file does not have the checksum that a manifest gives it. | [6.1](#61-layout) |
 | `bag-files` | A file of the layout is missing, there is a file that section 6.1 forbids, `tagmanifest-sha512.txt` does not list the three other tag files, or something in the bag is neither a regular file nor a directory. | [6.1](#61-layout) |
 | `bag-context` | `data/context.jsonld` is not the same bytes as this spec version's file. | [6.1](#61-layout) |
@@ -1414,6 +1446,7 @@ the record can have.
 |---|---|---|
 | `reference-found` | In an unfiltered export, a field names a record that is not in the series so far. | [6.3](#63-scope) |
 | `reference-type` | The record a field names has a type the table does not give. | [4](#4-record-types) |
+| `reference-order` | A record names a record that does not come before it, or `manifest.json` names one whose `seq` is not lower than `tree.size`. Not made on a run in which `tree-seq` failed. | [3.5](#35-the-record-tree), [6.2](#62-manifestjson) |
 | `filter-parent` | In a filtered export, a Version's Document, a Document's Source or the target of an `embedded` Event is not in the series so far. | [6.3](#63-scope) |
 
 **The record tree.** These checks are the reader's check of
@@ -1437,19 +1470,19 @@ failed, and `tree-root` is not made on one in which `tree-lines` failed.
 
 **Labels, later embedding and Tombstones.** `relabel-target`, `embed-target`,
 `tombstone-target`, `tombstone-hold`, `tombstone-policy` and `tombstone-early`
-use the order of the records, so they are not made on a run in which `tree-seq`
-failed.
+follow the records in their order, so they are not made on a run in which
+`tree-seq` failed.
 
 | Check | Fails when | Section |
 |---|---|---|
 | `relabel-names` | A label name is in both `set` and `unset`. | [4.5](#45-event) |
-| `relabel-target` | A `relabeled` Event does not come after its target, or gives a `hold` label to a record that is not a Version or a Document. | [4.5](#45-event) |
-| `embed-target` | An `embedded` Event does not come after its target, its target already has an `embedded` pointer there, or a Tombstone that targets the same Version comes before the Event. | [4.5](#45-event) |
+| `relabel-target` | A `relabeled` Event gives a `hold` label to a record that is not a Version or a Document. | [4.5](#45-event) |
+| `embed-target` | The target of an `embedded` Event already has an `embedded` pointer at the Event's position, or a Tombstone that targets the same Version comes before the Event. | [4.5](#45-event) |
 | `tombstone-time` | A Tombstone's `occurred_at` is later than its `recorded_at`. | [4.8](#48-tombstone) |
-| `tombstone-target` | A Tombstone does not come after its target. | [4.8](#48-tombstone) |
+| `tombstone-target` | The target of a Tombstone does not have an `embedded` pointer at the Tombstone's position, or a Tombstone with the same `method` for the same Version comes before it. | [4.8](#48-tombstone) |
 | `tombstone-hold` | The target Version or its Document has a `hold` label at the Tombstone's position. | [4.8](#48-tombstone) |
-| `tombstone-policy` | `policy.kind` is `retention`, and the target has no `retention` label there or the label's `policy` is not the `reference`. | [4.8](#48-tombstone) |
-| `tombstone-early` | `policy.kind` is `retention`, and the Tombstone's `recorded_at` is earlier than the label's `delete_after`. | [4.8](#48-tombstone) |
+| `tombstone-policy` | `policy.kind` is `retention`, and the target has no `retention` label at the Tombstone's position or the label's `policy` is not the `reference`. | [4.8](#48-tombstone) |
+| `tombstone-early` | `policy.kind` is `retention`, and the Tombstone's `occurred_at` is earlier than the label's `delete_after`. | [4.8](#48-tombstone) |
 
 **The series.**
 
@@ -1482,9 +1515,9 @@ result is therefore *incomplete* or *invalid*, never *valid*:
 
 - `tree-base`, `series-cell`, `series-scope` and `series-time`, for the first
   export of the run against the one before it;
-- `reference-found`, `reference-type` and `filter-parent`, for a field that
-  names a record the run does not hold. The record can be in an export the
-  reader does not have;
+- `reference-found`, `reference-type`, `reference-order` and `filter-parent`,
+  for a field that names a record the run does not hold. The record can be in an
+  export the reader does not have;
 - `record-id-unique`, against the exports the reader does not have;
 - `tree-time`, against the records of those exports;
 - the checks on labels, later embedding and Tombstones, for a target or a
@@ -1591,11 +1624,18 @@ v0.1 leaves these parts open:
    many records it left out, the position of each, between which times it was
    written, and its identifier if a record in the export refers to it
    ([6.4](#64-the-record-tree-in-an-export)).
-2. **Sources and Persons that change.** v0.1 cannot record that a connector was
-   upgraded ([4.1](#41-source)) or that a person's display name changed
-   ([4.6](#46-person)). A record is never rewritten, and the identifier of a
-   second record for the same account or person would be that of the first. An
-   Event could carry the new values, as a `relabeled` one does for labels.
+2. **Things that change.** v0.1 cannot record these changes:
+   - A connector was upgraded ([4.1](#41-source)).
+   - A person's display name changed ([4.6](#46-person)).
+   - A file was renamed or moved, or its access list changed, and the source made
+     no new version ([4.3](#43-version)). A `shared_link` Event says that a file
+     was shared, and does not give the new access list.
+   - A file was deleted in the source.
+   - A new version of a rule finds another `similarity` ([4.4](#44-edge)).
+
+   A record is never rewritten, and the identifier of a second record for the
+   same thing would be that of the first. An Event could carry the new values, as
+   a `relabeled` one does for labels.
 3. **The same person in two Sources.** Two Sources produce two Person records
    for one human. v0.1 has no record that links them.
 4. **Signed checkpoints.** A checkpoint shows nothing about who made it or

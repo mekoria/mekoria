@@ -34,7 +34,7 @@ from pydantic import (
 from pydantic_core import core_schema
 
 from mekoria.errors import LimitReached
-from mekoria.rules import broken_rules
+from mekoria.rules import broken_rules, references
 from mekoria.tree import leaf_hash, to_text
 from mekoria.values import (
     MAX_INTEGER,
@@ -82,7 +82,7 @@ _CUSTOM_LABEL = re.compile("x-[a-z0-9][a-z0-9_-]*")
 _BAD_FILE_NAME = re.compile(
     r'[\x00-\x1f\x7f\x85\u2028\u2029"*/:<>?\\|%]'
     r"|[ .\xa0\u1680\u2000-\u200a\u202f\u205f\u3000]\Z"
-    r"|\A(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?:\.|\Z)",
+    r"|\A(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|\Z)",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -93,7 +93,7 @@ def _text(value: str) -> str:
 
 
 def _timestamp(value: str) -> str:
-    if not is_real_date(value):
+    if value.startswith("0000") or not is_real_date(value):
         raise ValueError("it names a date that does not exist")
     return value
 
@@ -459,7 +459,11 @@ class Record(_Object):
     def _check_rules(self) -> Self:
         if self.labels.hold and not self._can_be_held:
             raise ValueError("only a Version or a Document can have a hold label")
-        broken = [message for _, message in broken_rules(self.to_dict())]
+        record = self.to_dict()
+        broken = [message for _, message in broken_rules(record)]
+        for path, target in references(record):
+            if target == self.id:
+                broken.append(f"its {path} names the record itself")
         if broken:
             raise ValueError("; ".join(broken))
         return self
@@ -542,6 +546,8 @@ class AccessEntry(_Object):
     def _check_principal(self) -> Self:
         if (self.principal is None) != (self.principal_kind == "anyone"):
             raise ValueError("it has a principal unless its kind is anyone")
+        if self.person_id is not None and self.principal_kind != "user":
+            raise ValueError("it has a person_id only if its kind is user")
         return self
 
 
@@ -644,8 +650,6 @@ class Event(Record):
     def _check_action(self) -> Self:
         if (self.changes is None) != (self.action != "relabeled"):
             raise ValueError("it has changes only if it is relabeled")
-        if self.changes and self.target_id == self.id:
-            raise ValueError("it targets itself")
         if (self.content is None) != (self.action != "embedded"):
             raise ValueError("it has content only if it is embedded")
         if self.content and self.source_id is not None:

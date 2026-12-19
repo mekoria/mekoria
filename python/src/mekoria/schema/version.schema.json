@@ -69,8 +69,8 @@
                 "pattern": "[ .\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]$"
               },
               {
-                "description": "A Windows device name, alone or before a dot.",
-                "pattern": "^([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Nn][Ii][Nn]\\$|[Cc][Oo][Nn][Oo][Uu][Tt]\\$|[Cc][Oo][Mm][1-9¹²³]|[Ll][Pp][Tt][1-9¹²³])(\\.|$)"
+                "description": "A Windows device name, alone or before a dot, also with spaces before the dot.",
+                "pattern": "^([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Nn][Ii][Nn]\\$|[Cc][Oo][Nn][Oo][Uu][Tt]\\$|[Cc][Oo][Mm][1-9¹²³]|[Ll][Pp][Tt][1-9¹²³]) *(\\.|$)"
               }
             ]
           }
@@ -126,7 +126,7 @@
           "$ref": "common.schema.json#/$defs/text"
         },
         "person_id": {
-          "description": "The Person record for a user principal, when the cell has one.",
+          "description": "The Person record for a user, when the cell has one. Absent for the other kinds.",
           "$ref": "common.schema.json#/$defs/uuid"
         }
       },
@@ -140,6 +140,16 @@
       "else": {
         "required": ["principal"]
       },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "principal_kind": { "const": "user" } }
+          },
+          "else": {
+            "not": { "required": ["person_id"] }
+          }
+        }
+      ],
       "additionalProperties": false
     }
   }

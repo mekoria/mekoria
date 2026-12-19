@@ -345,7 +345,7 @@ def test_inspect_counts_what_tombstones_destroyed(tmp_path, capsys):
     source = cell.source()
     person = cell.person(source, "a@example.com")
     document = cell.document(source, "1")
-    cell.destroy(person, cell.version(document, "1", kind="fingerprint"))
+    cell.destroy(person, cell.version(document, "1"))
     old = cell.version(document, "2")
     full = cell.export()
     cell.destroy(person, old)

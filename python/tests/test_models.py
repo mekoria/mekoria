@@ -39,7 +39,7 @@ from mekoria.models import (
     read_record,
     record_from_dict,
 )
-from mekoria.rules import broken_rules, id_name, uuid5
+from mekoria.rules import broken_rules, id_name, references, uuid5
 from mekoria.values import Limits, canonical, instant, parse
 
 MODELS = {name: getattr(models, name.capitalize()) for name in RECORD_TYPES}
@@ -79,8 +79,9 @@ def follows_the_rules(record: dict) -> bool:
     if record["cell_id"][14] != "7" or list(broken_rules(record)):
         return False
     if record["type"] == "tombstone":
-        return instant(record["occurred_at"]) <= instant(record["recorded_at"])
-    return "changes" not in record or record["target_id"] != record["id"]
+        if instant(record["occurred_at"]) > instant(record["recorded_at"]):
+            return False
+    return all(named != record["id"] for _, named in references(record))
 
 
 def follows_the_schema(record: dict) -> bool:
@@ -152,6 +153,13 @@ def record_forms() -> list[dict]:
         {**example("document"), "labels": labels},
         {**example("version"), "labels": labels},
         {**example("version"), "access": [{"principal_kind": "anyone"}]},
+        *(
+            {
+                **example("version"),
+                "access": [{"principal_kind": kind, "principal": "x"} | more],
+            }
+            for kind, more in (("user", {"person_id": UUID_V5}), ("group", {}))
+        ),
         {**event_relabeled(), "changes": changes, "labels": {"x-a": [None]}},
         {
             **example("edge"),
@@ -209,6 +217,7 @@ def version_with(**content) -> dict:
             "CONIN$",
             "conın$",
         ),
+        *("nul .txt", "Lpt²  .a.b", "nul a.txt", " nul.txt", "conin$ .", "nul\u3000.a"),
         *("conout$.x", "", ".", "..", "a.", "a ", "a/b", "a\\b", "a%b", "a:b", "a?"),
         *("a\n", "\x7f", "a\x00", "x" * 255, "x" * 256, "a\u0085", "\u00a0", "prn "),
         *("\u0085a", "a\u2028b", "a\u2029b", "a\u200b", "\u3000a", "a\u3000b"),
@@ -265,12 +274,7 @@ def test_uris_agree_with_the_schema(uri):
     ],
 )
 def test_timestamps_agree_with_the_schema(time):
-    record = {**example("document"), "occurred_at": time}
-    if time.startswith("0000"):
-        # The checker of jsonschema's tests has no year 0. RFC 3339 has.
-        assert accepts(record)
-    else:
-        check_agreement(record)
+    check_agreement({**example("document"), "occurred_at": time})
 
 
 def test_text_is_i_json():
@@ -317,7 +321,7 @@ def test_label_names(name):
 
 
 # Written out here, so that the answers do not come from mekoria.rules.
-PERSON_DECIDED = {"kind": "person", "person_id": UUID_V5}
+PERSON_DECIDED = {"kind": "person", "person_id": example("person")["id"]}
 DELETION = {"kind": "deletion_request"}
 
 
@@ -686,10 +690,6 @@ def test_record_cannot_change():
         (version_with(ocfl_object=f"urn:uuid:{UUID_V5}"), "does not name its Document"),
         ({**example("person"), "labels": {"hold": ["LH-1"]}}, "hold label"),
         (
-            {**event_relabeled(), "target_id": event_relabeled()["id"]},
-            "it targets itself",
-        ),
-        (
             {
                 **event_relabeled(),
                 "changes": {"set": {"x-a": 1, "x-b": 1}, "unset": ["x-a"]},
@@ -717,6 +717,77 @@ def test_rule_for_one_record_is_kept(record, message):
     assert not check_agreement(record)
     with pytest.raises(ValidationError, match=message):
         record_from_dict(record)
+
+
+def naming_itself(record: dict, *path: str | int) -> dict:
+    """Return the record with its own id at a place in it."""
+    record = copy.deepcopy(record)
+    place = record
+    for step in path[:-1]:
+        place = place[step]
+    place[path[-1]] = record["id"]
+    return record
+
+
+INFERRED = {
+    **example("decision"),
+    "reason": {
+        "kind": "inferred",
+        "text": "x",
+        "evidence": [{"description": "x"}, {"record_id": UUID_V5}],
+        "confidence": "low",
+    },
+}
+DECIDED_BY_PERSON = {
+    **example("edge"),
+    "id": UUID_V7,
+    "decided_by": {"kind": "person", "person_id": UUID_V5},
+}
+
+
+@pytest.mark.parametrize(
+    ("record", "path"),
+    [
+        (event_relabeled(), ("target_id",)),
+        (example("event"), ("target_id",)),
+        (example("event"), ("actor_id",)),
+        ({**example("event"), "recipients": [UUID_V5, UUID_V7]}, ("recipients", 1)),
+        (DECIDED_BY_PERSON, ("subject_id",)),
+        (DECIDED_BY_PERSON, ("object_id",)),
+        (DECIDED_BY_PERSON, ("decided_by", "person_id")),
+        (
+            {**DECIDED_BY_PERSON, "evidence": [{"record_id": UUID_V5}]},
+            ("evidence", 0, "record_id"),
+        ),
+        (example("decision"), ("subject_id",)),
+        (example("decision"), ("reason", "stated_by")),
+        (INFERRED, ("reason", "evidence", 1, "record_id")),
+        (example("tombstone"), ("target_id",)),
+        (example("tombstone"), ("actor_id",)),
+    ],
+)
+def test_a_record_does_not_name_itself(record, path):
+    assert check_agreement(record)
+    changed = naming_itself(record, *path)
+    assert not check_agreement(changed)
+    with pytest.raises(ValidationError, match=f"{path[-1]}|{path[0]}") as error:
+        record_from_dict(changed)
+    assert "names the record itself" in str(error.value)
+
+
+def test_a_text_can_be_the_id_of_its_record():
+    record = example("decision")
+    assert check_agreement({**record, "statement": record["id"]})
+
+
+@pytest.mark.parametrize("kind", ["user", "group", "domain", "anyone"])
+def test_only_an_access_entry_for_a_user_has_a_person(kind):
+    entry = {"principal_kind": kind, "person_id": UUID_V5}
+    if kind != "anyone":
+        entry["principal"] = "x"
+    assert check_agreement({**example("version"), "access": [entry]}) == (
+        kind == "user"
+    )
 
 
 @pytest.mark.parametrize(

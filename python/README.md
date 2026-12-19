@@ -128,7 +128,7 @@ of each source, and the number of versions with each kind of content pointer:
   content     included
   records     3 source, 6 document, 9 version, 2 edge, 7 event, 4 person, 2 decision, 1 tombstone
   tree size   34
-  tree root   sha512:a73c52dd…
+  tree root   sha512:161ca174…
 
 Sources:
   git "https://git.example.co.jp/sales/quote-tools.git": 1 document, 1 version
@@ -414,8 +414,9 @@ with open(records / "version.jsonl", "rb") as lines:
   `source_id(cell_id, kind, account)`, `document_id(source_id, native_id)`,
   `version_id(document_id, native_id)`, `person_id`, `event_id`, `edge_id` and
   `tombstone_id` for the records that software makes, and `uuid7()` for those
-  that a person makes. An `embedded` Event always has the id that
-  `embedded_id(cell_id, target_id)` makes.
+  that a person makes. `edge_id(cell_id, relation, subject_id, object_id, rule)`
+  takes the name of the rule that decided the Edge. An `embedded` Event always
+  has the id that `embedded_id(cell_id, target_id)` makes.
 - `mekoria.values.timestamp(time.time_ns())` writes a timestamp in UTC, and
   `timestamp(nanoseconds, 540)` one with the offset `+09:00`. It keeps every
   nanosecond.

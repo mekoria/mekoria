@@ -25,6 +25,7 @@ CHECKS = (
     "edge-ends",
     "reference-found",
     "reference-type",
+    "reference-order",
     "filter-parent",
     "tree-schema",
     "tree-seq",

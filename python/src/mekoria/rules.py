@@ -7,6 +7,57 @@ schema accepts.
 from collections.abc import Iterator
 
 from mekoria.ids import id_name, uuid5
+from mekoria.schema import RECORD_TYPES
+
+REFERENCES: dict[str, dict[str, tuple[str, ...]]] = {
+    "document": {"source_id": ("source",)},
+    "version": {"document_id": ("document",), "access[].person_id": ("person",)},
+    "edge": {
+        "subject_id": ("version",),
+        "object_id": ("version",),
+        "decided_by.person_id": ("person",),
+        "evidence[].record_id": RECORD_TYPES,
+    },
+    "event": {
+        "source_id": ("source",),
+        "actor_id": ("person",),
+        "recipients[]": ("person",),
+        # The validator knows the other ones of a relabeled or an embedded Event.
+        "target_id": ("version", "document"),
+    },
+    "person": {"source_id": ("source",)},
+    "decision": {
+        "subject_id": ("version", "document", "event"),
+        "reason.stated_by": ("person",),
+        "reason.evidence[].record_id": RECORD_TYPES,
+    },
+    "tombstone": {"target_id": ("version",), "actor_id": ("person",)},
+    "manifest": {"actor_id": ("person",)},
+}
+"""The reference table of section 8.3: the types that a field can name."""
+
+
+def references(record: dict) -> Iterator[tuple[str, str]]:
+    """Yield the path and the value of each field that names a record.
+
+    A path is written as in `REFERENCES`. A manifest can be given with the type
+    `manifest`.
+    """
+    for path in REFERENCES.get(record["type"], {}):
+        for target in _values(record, path.split(".")):
+            yield path, target
+
+
+def _values(node: dict, path: list[str]) -> Iterator[str]:
+    """Yield the values that a path such as `access[].person_id` leads to."""
+    name, rest = path[0].removesuffix("[]"), path[1:]
+    if name not in node:
+        return
+    for item in node[name] if path[0].endswith("[]") else [node[name]]:
+        if rest:
+            yield from _values(item, rest)
+        else:
+            yield item
 
 
 def broken_rules(record: dict) -> Iterator[tuple[str, str]]:

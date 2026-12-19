@@ -104,16 +104,29 @@ actor_that_does_not_exist
     reference-found 0 event
 event_names_a_later_version
     reference-found 0 event
+    reference-order 0 event
 event_in_a_later_export_names_nothing
     reference-found 1 event
 actor_is_a_document
     reference-type 0 event
 event_approves_a_person
     reference-type 0 event
+manifest_names_a_later_person
+    reference-found 0 data/manifest.json
+    reference-order 0 data/manifest.json
+manifest_of_a_filtered_export_names_a_later_person
+    reference-order 0 data/manifest.json
+event_before_its_actor
+    reference-order 0 sent
+event_before_its_actor_in_a_filtered_export
+    reference-order 0 sent
+decision_cites_itself
+    reference-order 0 decision
 filter_leaves_out_a_document
     filter-parent 0 prices_1
 document_in_a_later_export_than_its_version
     filter-parent 0 prices_1
+    reference-order 0 prices_1
 tree_line_with_another_member
     tree-schema 0 data/tree.jsonl:2
 two_records_with_one_seq
@@ -173,12 +186,24 @@ label_set_and_unset
     relabel-names 0 event
 relabel_gives_a_person_a_hold
     relabel-target 0 event
+relabel_targets_itself
+    reference-order 0 relabeled
 relabel_targets_a_later_record
-    relabel-target 0 event
+    reference-order 0 event
 tombstone_occurred_after_it_was_recorded
     tombstone-time 0 tombstone
 tombstone_before_its_target
+    reference-order 0 tombstone
+tombstone_for_a_fingerprint
     tombstone-target 0 tombstone
+tombstone_for_a_file_in_the_source_system
+    tombstone-target 0 tombstone
+two_tombstones_with_one_method
+    tombstone-target 0 second
+two_tombstones_with_one_method_for_a_version_left_out
+    tombstone-target 0 second
+second_tombstone_with_one_method_in_a_later_export
+    tombstone-target 1 second
 content_destroyed_under_a_hold
     tombstone-hold 0 tombstone
 content_destroyed_under_a_hold_and_another_label
@@ -188,6 +213,8 @@ tombstone_names_another_policy
 tombstone_for_a_version_with_no_policy
     tombstone-policy 0 tombstone
 content_destroyed_too_early
+    tombstone-early 0 tombstone
+content_destroyed_too_early_and_recorded_in_time
     tombstone-early 0 tombstone
 two_exports_with_one_id
     series-links 1 data/manifest.json
@@ -454,11 +481,13 @@ filter_hides_a_tombstone
 filter_hides_an_embedded_event
     cell-filter-kept 1 data/tree.jsonl:1
 embedded_event_before_its_target
-    embed-target 0 embedded
+    reference-order 0 embedded
 embedded_event_after_a_tombstone
     embed-target 0 embedded
+    tombstone-target 0 tombstone
 embedded_event_in_a_later_export_than_a_tombstone
     embed-target 1 embedded
+    tombstone-target 0 tombstone
 embedded_event_for_a_version_that_was_embedded
     embed-target 0 embedded
 two_embedded_events_for_one_version

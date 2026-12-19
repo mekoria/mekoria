@@ -31,9 +31,9 @@ def named(namespace: str, name: str) -> str:
         (ids.event_id(OTHER, "shared", "item-7"), OTHER, "event:shared:item-7"),
         (ids.embedded_id(CELL, OTHER), CELL, f"event:embedded:{OTHER}"),
         (
-            ids.edge_id(CELL, "derived_from", OTHER, CELL),
+            ids.edge_id(CELL, "derived_from", OTHER, CELL, "same:order"),
             CELL,
-            f"edge:derived_from:{OTHER}:{CELL}",
+            f"edge:derived_from:{OTHER}:{CELL}:same:order",
         ),
         (
             ids.tombstone_id(CELL, "key_deleted", OTHER),
@@ -62,8 +62,8 @@ def test_ids_are_those_of_the_golden_bag():
             case Event(action="embedded"):
                 expected = ids.embedded_id(record.cell_id, record.target_id)
             case Edge() if record.decided_by.kind == "rule":
-                ends = record.subject_id, record.object_id
-                expected = ids.edge_id(record.cell_id, record.relation, *ends)
+                last = record.subject_id, record.object_id, record.decided_by.rule
+                expected = ids.edge_id(record.cell_id, record.relation, *last)
             case Tombstone() if record.policy.kind == "retention":
                 target = record.target_id
                 expected = ids.tombstone_id(record.cell_id, record.method, target)

@@ -8,6 +8,7 @@ from itertools import pairwise
 from typing import NamedTuple
 
 from mekoria.bag import MANIFEST
+from mekoria.rules import REFERENCES, references
 from mekoria.schema import RECORD_TYPES
 from mekoria.tree import roots, to_text
 from mekoria.validate.checkpoint import Checkpoint, disagreements
@@ -15,32 +16,6 @@ from mekoria.validate.export import UNREADABLE, Export
 from mekoria.validate.report import CHECKS, Recorder
 from mekoria.values import instant
 
-# The reference table of section 8.3: the types that a field can name.
-REFERENCES: dict[str, dict[str, tuple[str, ...]]] = {
-    "document": {"source_id": ("source",)},
-    "version": {"document_id": ("document",), "access[].person_id": ("person",)},
-    "edge": {
-        "subject_id": ("version",),
-        "object_id": ("version",),
-        "decided_by.person_id": ("person",),
-        "evidence[].record_id": RECORD_TYPES,
-    },
-    "event": {
-        "source_id": ("source",),
-        "actor_id": ("person",),
-        "recipients[]": ("person",),
-        # Other ones for a relabeled or an embedded Event: see _types.
-        "target_id": ("version", "document"),
-    },
-    "person": {"source_id": ("source",)},
-    "decision": {
-        "subject_id": ("version", "document", "event"),
-        "reason.stated_by": ("person",),
-        "reason.evidence[].record_id": RECORD_TYPES,
-    },
-    "tombstone": {"target_id": ("version",), "actor_id": ("person",)},
-    "manifest": {"actor_id": ("person",)},
-}
 PARENTS = {"version": "document_id", "document": "source_id"}
 _TREE_CHECKS = tuple(name for name in CHECKS if name.startswith("tree-"))
 _TOMBSTONE_CHECKS = (
@@ -145,18 +120,6 @@ class Run:
         return None if self.is_whole else self.not_whole
 
 
-def _values(node: dict, path: list[str]) -> Iterator[str]:
-    """Yield the values that a path such as `access[].person_id` leads to."""
-    name, rest = path[0].removesuffix("[]"), path[1:]
-    if name not in node:
-        return
-    for item in node[name] if path[0].endswith("[]") else [node[name]]:
-        if rest:
-            yield from _values(item, rest)
-        else:
-            yield item
-
-
 def _types(record: dict, path: str) -> tuple[str, ...]:
     """Return the types of record that a field of this record can name."""
     if path == "target_id" and record.get("action") == "relabeled":
@@ -183,11 +146,11 @@ def check_run(
     run = Run(exports)
     _index(run, report)
     _check_series(run, report)
+    _check_order(run, report)
     for position, export in enumerate(exports):
         _check_references(run, position, export, report)
     _check_pointers(run, report)
     _check_version_numbers(run, report)
-    _check_order(run, report)
     _check_checkpoints(run, checkpoints, report)
     run.has_right_tree = all(
         export.pieces is not None
@@ -255,31 +218,40 @@ def _check_series(run: Run, report: Recorder) -> None:
 def _check_references(
     run: Run, position: int, export: Export, report: Recorder
 ) -> None:
+    """Make the checks of the fields that name a record. It needs _check_order."""
     unknown = run.why_unknown()
+    in_order = not _has_wrong_order(run, report)
+    if not in_order:
+        report.skip("reference-order", export.path, "it needs tree-seq")
     for record in (export.run_manifest | {"type": "manifest"}, *export.records):
         where = record.get("id", MANIFEST)
-        for path in REFERENCES.get(record["type"], {}):
-            for target in _values(record, path.split(".")):
-                found = run.held.get(target)
-                if found is None and export.is_filtered:
-                    if run.is_complete:
-                        message = f"{path} names {target}, which is not in this export"
-                        report.note("reference-omitted", export.path, where, message)
-                    if unknown:
-                        report.skip("reference-type", export.path, unknown)
-                elif found is None and unknown:
-                    checks = ("reference-found", "reference-type")
+        # The manifest comes after every record that the export covers.
+        seq = record.get("seq", export.size)
+        for path, target in references(record):
+            found = run.held.get(target)
+            if found is None and export.is_filtered:
+                if run.is_complete:
+                    message = f"{path} names {target}, which is not in this export"
+                    report.note("reference-omitted", export.path, where, message)
+                if unknown:
+                    checks = ("reference-type", "reference-order")
                     report.skip(checks, export.path, unknown)
-                elif found is None:
-                    message = f"{path} names {target}, and no record has this id"
+            elif found is None and unknown:
+                checks = ("reference-found", "reference-type", "reference-order")
+                report.skip(checks, export.path, unknown)
+            elif found is None:
+                message = f"{path} names {target}, and no record has this id"
+                report.fail("reference-found", export.path, where, message)
+            else:
+                if run.place[target] > position and not export.is_filtered:
+                    message = f"{path} names {target}, which a later export has"
                     report.fail("reference-found", export.path, where, message)
-                else:
-                    if run.place[target] > position and not export.is_filtered:
-                        message = f"{path} names {target}, which a later export has"
-                        report.fail("reference-found", export.path, where, message)
-                    if found["type"] not in _types(record, path):
-                        message = f"{path} names a record of type {found['type']}"
-                        report.fail("reference-type", export.path, where, message)
+                if found["type"] not in _types(record, path):
+                    message = f"{path} names a record of type {found['type']}"
+                    report.fail("reference-type", export.path, where, message)
+                if in_order and found["seq"] >= seq:
+                    message = f"{path} names {target}, which does not come before"
+                    report.fail("reference-order", export.path, where, message)
         parent = _parent(record)
         if export.is_filtered and parent:
             if run.place.get(record[parent], position + 1) > position:
@@ -289,8 +261,8 @@ def _check_references(
                     message = f"{parent} names a record left out"
                     report.fail("filter-parent", export.path, where, message)
     if not export.complete:
-        checks = ("reference-found", "reference-type", "filter-parent")
-        report.skip(checks, export.path, UNREADABLE)
+        checks = ("reference-found", "reference-type", "reference-order")
+        report.skip((*checks, "filter-parent"), export.path, UNREADABLE)
 
 
 def _check_pointers(run: Run, report: Recorder) -> None:
@@ -455,17 +427,16 @@ def _check_changes(run: Run, report: Recorder) -> None:
     changed: dict[str, dict] = {}
     embedded: set[str] = set()
     """The targets of the `embedded` Events so far."""
-    destroyed: set[str] = set()
-    """The targets of the Tombstones so far."""
+    destroyed: dict[str, set[str]] = defaultdict(set)
+    """The methods of the Tombstones so far, by their target."""
 
     def labels(record: dict) -> dict:
         return changed.get(record["id"], record["labels"])
 
     for export, record in run.in_order:
         if record["type"] == "tombstone":
-            target = run.held.get(record["target_id"])
-            _check_tombstone(run, export, record, target, labels, report)
-            destroyed.add(record["target_id"])
+            _check_tombstone(run, export, record, labels, embedded, destroyed, report)
+            destroyed[record["target_id"]].add(record["method"])
         elif record.get("action") == "embedded":
             _check_embedded(run, export, record, embedded, destroyed, report)
             embedded.add(record["target_id"])
@@ -485,19 +456,13 @@ def _check_changes(run: Run, report: Recorder) -> None:
 def _check_relabel(
     run: Run, export: Export, event: dict, target: dict | None, report: Recorder
 ) -> None:
-    def fail(message: str) -> None:
-        report.fail("relabel-target", export.path, event["id"], message)
-
     if target is None:
         _skip_absent(run, export, "relabel-target", report)
         return
-    if target["id"] == event["id"]:
-        fail("it targets itself")
-    elif target["seq"] > event["seq"]:
-        fail("its target comes after it")
     holds = "hold" in event["changes"].get("set", {})
     if holds and target["type"] not in ("version", "document"):
-        fail(f"it gives a hold to a record of type {target['type']}")
+        message = f"it gives a hold to a record of type {target['type']}"
+        report.fail("relabel-target", export.path, event["id"], message)
 
 
 def _check_embedded(
@@ -505,11 +470,11 @@ def _check_embedded(
     export: Export,
     event: dict,
     embedded: set[str],
-    destroyed: set[str],
+    destroyed: dict[str, set[str]],
     report: Recorder,
 ) -> None:
-    """Make the check embed-target. The two sets have the targets of the `embedded`
-    Events and of the Tombstones before this Event."""
+    """Make the check embed-target. embedded and destroyed have the targets of the
+    `embedded` Events and of the Tombstones before this Event."""
 
     def fail(message: str) -> None:
         report.fail("embed-target", export.path, event["id"], message)
@@ -521,10 +486,7 @@ def _check_embedded(
         fail("another embedded Event for its target comes before it")
     if target is None:
         _skip_absent(run, export, "embed-target", report)
-        return
-    if target["seq"] >= event["seq"]:
-        fail("it does not come after its target")
-    if target["type"] != "version":
+    elif target["type"] != "version":
         report.skip("embed-target", export.path, "it needs reference-type")
     elif target["content"]["kind"] == "embedded":
         fail("its target was written with an embedded pointer")
@@ -534,21 +496,31 @@ def _check_tombstone(
     run: Run,
     export: Export,
     tombstone: dict,
-    target: dict | None,
     labels,
+    embedded: set[str],
+    destroyed: dict[str, set[str]],
     report: Recorder,
 ) -> None:
+    """Make the checks of a Tombstone's target. labels gives the effective labels of
+    a record. embedded and destroyed are those of _check_embedded, and destroyed
+    also has the methods."""
+
     def fail(check: str, message: str) -> None:
         report.fail(check, export.path, tombstone["id"], message)
 
+    target_id = tombstone["target_id"]
+    if tombstone["method"] in destroyed.get(target_id, ()):
+        message = "another Tombstone for its target with its method comes before it"
+        fail("tombstone-target", message)
+    target = run.held.get(target_id)
     if target is None:
         _skip_absent(run, export, _TOMBSTONE_CHECKS, report)
         return
-    if target["seq"] >= tombstone["seq"]:
-        fail("tombstone-target", "it does not come after its target")
     if target["type"] != "version":
-        report.skip(_TOMBSTONE_CHECKS[1:], export.path, "it needs reference-type")
+        report.skip(_TOMBSTONE_CHECKS, export.path, "it needs reference-type")
         return
+    if target["content"]["kind"] != "embedded" and target_id not in embedded:
+        fail("tombstone-target", "the cell had not embedded its target")
     document = run.held.get(target["document_id"])
     if document is None:
         _skip_absent(run, export, "tombstone-hold", report)
@@ -566,5 +538,5 @@ def _check_tombstone(
         message = "its reference is not the policy of the target's retention label"
         fail("tombstone-policy", message)
     until = retention.get("delete_after")
-    if until and instant(tombstone["recorded_at"]) < instant(until):
+    if until and instant(tombstone["occurred_at"]) < instant(until):
         fail("tombstone-early", f"the target's delete_after is {until}")

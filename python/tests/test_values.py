@@ -114,6 +114,9 @@ def test_i_json():
 
     assert read(text) == {"a": [2**53 - 1, -0.5, "\U0001f600", None, True]}
     assert read("0.12345678901234567") == 0.12345678901234567
+    # Zeros at the start and at the end are not significant digits.
+    assert read("0.00012345678901234567000") == 0.00012345678901234567
+    assert read("0.000e-999") == 0
     # The limit is on the value as a double, and this one is 2^53 - 1.
     assert read("9007199254740991.4") == 2**53 - 1
 

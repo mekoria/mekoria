@@ -557,11 +557,13 @@ def test_an_error_of_the_disk_is_not_remembered(name, bag):
 
 @pytest.mark.parametrize("kind", ["embedded", "fingerprint", "referenced"])
 def test_tombstone_counts_for_every_kind_of_content(kind, tmp_path):
+    """Only the first kind is valid, but the reader does not check that."""
     s = scene(tmp_path)
     version = s.cell.version(s.quote, "2", b"", kind=kind)
     s.cell.destroy(s.sato, version)
     export = s.cell.export()
-    assert validate([export.path]).result == "valid"
+    failed = {finding.name for finding in validate([export.path]).failed}
+    assert failed == (set() if kind == "embedded" else {"tombstone-target"})
     states = states_of_the_reader(export.path)
     assert states[version["id"]] is ContentState.DESTROYED
 

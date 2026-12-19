@@ -398,7 +398,10 @@ def write_records() -> tuple[Cell, dict]:
     )
     cell.write(
         "edge",
-        uuid5(cell.id, f"edge:derived_from:{quote_2['id']}:{quote_1['id']}"),
+        uuid5(
+            cell.id,
+            f"edge:derived_from:{quote_2['id']}:{quote_1['id']}:source-version-order",
+        ),
         made,
         relation="derived_from",
         subject_id=quote_2["id"],
@@ -448,7 +451,10 @@ def write_records() -> tuple[Cell, dict]:
     )
     cell.write(
         "edge",
-        uuid5(cell.id, f"edge:duplicate_of:{attachment_1['id']}:{quote_2['id']}"),
+        uuid5(
+            cell.id,
+            f"edge:duplicate_of:{attachment_1['id']}:{quote_2['id']}:same-digest",
+        ),
         sent,
         relation="duplicate_of",
         subject_id=attachment_1["id"],

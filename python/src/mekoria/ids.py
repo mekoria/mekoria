@@ -65,8 +65,10 @@ def _embedded(cell_id: str, target_id: str) -> _Name:
     return cell_id, f"event:embedded:{target_id}"
 
 
-def _edge(cell_id: str, relation: str, subject_id: str, object_id: str) -> _Name:
-    return cell_id, f"edge:{relation}:{subject_id}:{object_id}"
+def _edge(
+    cell_id: str, relation: str, subject_id: str, object_id: str, rule: str
+) -> _Name:
+    return cell_id, f"edge:{relation}:{subject_id}:{object_id}:{rule}"
 
 
 def _tombstone(cell_id: str, method: str, target_id: str) -> _Name:
@@ -107,9 +109,11 @@ def embedded_id(cell_id: str, target_id: str) -> str:
     return uuid5(*_embedded(cell_id, target_id))
 
 
-def edge_id(cell_id: str, relation: str, subject_id: str, object_id: str) -> str:
-    """Return the id of an Edge that a rule decided."""
-    return uuid5(*_edge(cell_id, relation, subject_id, object_id))
+def edge_id(
+    cell_id: str, relation: str, subject_id: str, object_id: str, rule: str
+) -> str:
+    """Return the id of an Edge that a rule decided. rule is the name of the rule."""
+    return uuid5(*_edge(cell_id, relation, subject_id, object_id, rule))
 
 
 def tombstone_id(cell_id: str, method: str, target_id: str) -> str:
@@ -139,7 +143,8 @@ def id_name(record: dict) -> tuple[str, str] | None:
             return _embedded(record["cell_id"], record["target_id"])
         case "edge" if record["decided_by"]["kind"] == "rule":
             ends = record["subject_id"], record["object_id"]
-            return _edge(record["cell_id"], record["relation"], *ends)
+            rule = record["decided_by"]["rule"]
+            return _edge(record["cell_id"], record["relation"], *ends, rule)
         case "tombstone" if (
             record["policy"]["kind"] == "retention" and record["id"][14] == "5"
         ):

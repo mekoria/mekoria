@@ -194,16 +194,16 @@ class HonestCell:
             content=self.store(version["document_id"], path, data),
         )
 
-    def edge(self, subject: dict, target: dict) -> dict:
+    def edge(self, subject: dict, target: dict, rule: str = "order") -> dict:
         ends = f"{subject['id']}:{target['id']}"
         return self.write(
             "edge",
-            self.uuid5(self.id, f"edge:derived_from:{ends}"),
+            self.uuid5(self.id, f"edge:derived_from:{ends}:{rule}"),
             relation="derived_from",
             subject_id=subject["id"],
             object_id=target["id"],
             evidence=[{"record_id": target["id"]}],
-            decided_by={"kind": "rule", "rule": "order"},
+            decided_by={"kind": "rule", "rule": rule},
         )
 
     def decision(self, subject: dict, person: dict) -> dict:
@@ -268,25 +268,25 @@ class HonestCell:
         version: dict,
         retention: bool = False,
         labels: dict | None = None,
+        method: str = "key_deleted",
     ) -> dict:
         assert not self.is_held(version)
         occurred = max(self.clock, self.cut + 1)
-        not_before = occurred
         policy = {"kind": "deletion_request", "reference": "REQ-1"}
         record_id = self.uuid7()
         if retention:
             name = self.labels[version["id"]]["retention"]["policy"]
             policy = {"kind": "retention", "reference": name}
-            record_id = self.uuid5(self.id, f"tombstone:key_deleted:{version['id']}")
-            not_before = max(occurred, self.until.get(name, 0))
+            record_id = self.uuid5(self.id, f"tombstone:{method}:{version['id']}")
+            occurred = max(occurred, self.until.get(name, 0))
         return self.write(
             "tombstone",
             record_id,
             occurred=occurred,
-            not_before=not_before,
+            not_before=occurred,
             labels=labels,
             target_id=version["id"],
-            method="key_deleted",
+            method=method,
             actor_id=actor["id"],
             policy=policy,
         )

@@ -18,9 +18,9 @@ from test_validate_faults import change_lines
 from mekoria import schema
 from mekoria.cli import main
 from mekoria.export import Export
+from mekoria.rules import REFERENCES
 from mekoria.validate import CHECKS, NOTES, Limits, UnsupportedVersion, validate
 from mekoria.validate.report import MOST, Recorder
-from mekoria.validate.run import REFERENCES
 
 
 def names(findings) -> set[str]:
@@ -317,24 +317,58 @@ def test_exports_that_name_each_other(tmp_path):
         assert {finding.export for finding in found} == set(map(str, paths[:2]))
 
 
-def test_a_run_that_is_not_whole_says_what_is_missing(tmp_path):
+@pytest.mark.parametrize("keep", [None, lambda record: True])
+def test_a_run_that_is_not_whole_says_what_is_missing(keep, tmp_path):
     cell = HonestCell(tmp_path)
     source = cell.source()
-    first = cell.export()
+    first = cell.export(keep=keep)
     cell.clock += DAY
     cell.document(source, "x")
 
-    report = validate([cell.export(first).path])
+    report = validate([cell.export(first, keep=keep).path])
 
     assert report.result == "incomplete"
-    missing = {"tree-base", "series-time", "reference-found", "record-id-unique"}
+    missing = {"tree-base", "series-time", "record-id-unique"}
+    missing |= {"reference-type", "reference-order"}
+    missing.add("filter-parent" if keep else "reference-found")
     assert missing <= names(report.not_made)
     assert all(first.id in skipped.reason for skipped in report.not_made)
 
 
-LABEL_CHECKS = {
+@pytest.mark.parametrize("keep", [None, lambda record: True])
+def test_a_manifest_can_name_the_last_record_before_the_export(keep, tmp_path):
+    cell = HonestCell(tmp_path)
+    export = cell.export(keep=keep, actor=cell.person(cell.source(), "a"))
+
+    assert validate([export.path]).result == "valid"
+
+
+def test_a_cell_can_delete_the_key_and_then_the_bytes(tmp_path):
+    cell = HonestCell(tmp_path)
+    source = cell.source()
+    person = cell.person(source, "a")
+    labels = cell.retention("p", DAY)
+    version = cell.version(cell.document(source, "x"), "1", labels=labels)
+    for method in ("key_deleted", "content_purged"):
+        cell.destroy(person, version, retention=True, method=method)
+
+    assert validate([cell.export().path]).result == "valid"
+
+
+def test_two_rules_make_two_edges(tmp_path):
+    cell = HonestCell(tmp_path)
+    document = cell.document(cell.source(), "x")
+    first, second = (cell.version(document, number) for number in "12")
+    edges = [cell.edge(second, first, rule) for rule in ("order", "names")]
+
+    assert edges[0]["id"] != edges[1]["id"]
+    assert validate([cell.export().path]).result == "valid"
+
+
+# The checks that follow the records in their order.
+ORDER_CHECKS = {
     *("relabel-target", "embed-target", "tombstone-target", "tombstone-hold"),
-    *("tombstone-policy", "tombstone-early"),
+    *("tombstone-policy", "tombstone-early", "reference-order"),
 }
 
 
@@ -383,7 +417,7 @@ def spoil_a_record(bag):
         (
             repeat_a_seq,
             {"tree-seq", "tree-omitted"},
-            {"tree-lines", "tree-root", "tree-time", *LABEL_CHECKS},
+            {"tree-lines", "tree-root", "tree-time", *ORDER_CHECKS},
         ),
         (change_a_salt, {"tree-root"}, set()),
         (
@@ -394,7 +428,7 @@ def spoil_a_record(bag):
                 *("id-name", "version-pointer", "version-numbers", "edge-ends"),
                 *("reference-found", "reference-type", "filter-parent"),
                 *("tree-seq", "tree-omitted", "tree-lines", "tree-root"),
-                *("tree-time", "relabel-names", "tombstone-time", *LABEL_CHECKS),
+                *("tree-time", "relabel-names", "tombstone-time", *ORDER_CHECKS),
                 *("content-missing", "content-corrupt", "cell-destroyed"),
             },
         ),
@@ -421,6 +455,20 @@ def test_each_check_that_is_not_made_is_reported(spoil, failed, not_made, tmp_pa
         report = validate(paths, limits=limits)
         assert names(report.not_made) == not_made | more
         assert {one.export for one in report.not_made} == {str(bad)}
+
+
+def test_the_references_of_a_record_that_cannot_be_read_are_not_checked(tmp_path):
+    """No other record names it, so only the record itself is not checked."""
+    cell = HonestCell(tmp_path)
+    cell.source()
+    bag = cell.export().path
+    change_lines(bag, "records/source.jsonl", lambda lines: lines[0].update(x=1))
+
+    report = validate([bag])
+
+    assert names(report.failed) == {"record-schema"}
+    checks = {"reference-found", "reference-type", "reference-order", "filter-parent"}
+    assert checks <= names(report.not_made)
 
 
 def test_whole_numbers_can_be_written_with_a_fraction(tmp_path):

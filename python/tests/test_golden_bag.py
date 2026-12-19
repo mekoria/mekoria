@@ -241,7 +241,7 @@ def test_identifiers_follow_section_3_1():
         assert r["id"] == uuid5(r["source_id"], name)
     for r in RECORDS["edge"]:
         name = f"edge:{r['relation']}:{r['subject_id']}:{r['object_id']}"
-        assert r["id"] == uuid5(cell, name)
+        assert r["id"] == uuid5(cell, f"{name}:{r['decided_by']['rule']}")
     for r in RECORDS["tombstone"]:
         assert r["id"] == uuid5(cell, f"tombstone:{r['method']}:{r['target_id']}")
     for r in RECORDS["event"]:

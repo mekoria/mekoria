@@ -19,7 +19,7 @@
       "$ref": "common.schema.json#/$defs/timestamp"
     },
     "actor_id": {
-      "description": "The Person who ran the export.",
+      "description": "The Person who ran the export. The cell wrote that record before the export.",
       "$ref": "common.schema.json#/$defs/uuid"
     },
     "scope": {

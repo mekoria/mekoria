@@ -282,6 +282,7 @@ def test_id_must_be_a_lowercase_uuid_of_version_5_or_7(bad_id):
         "2026-11-04T10:12:60Z",  # second 60
         "2026-11-04T10:12:00+24:00",  # offset hour 24
         "2026-11-04T10:12:00+09:60",  # offset minute 60
+        "0000-11-04T10:12:00Z",  # year 0
     ],
 )
 def test_timestamp_pattern_rejects_a_malformed_or_out_of_range_time(bad_time):
@@ -297,6 +298,11 @@ def test_timestamp_pattern_rejects_a_malformed_or_out_of_range_time(bad_time):
 def test_format_check_rejects_a_day_the_month_does_not_have():
     assert errors(changed("document", occurred_at="2026-02-30T10:12:00Z"))
     assert errors(changed("document", occurred_at="2027-02-29T10:12:00Z"))
+
+
+def test_the_first_year_is_0001():
+    assert errors(changed("document", occurred_at="0001-01-01T00:00:00Z")) == []
+    assert errors(changed("document", occurred_at="0000-12-31T23:59:59Z"))
 
 
 @pytest.mark.parametrize(
@@ -514,6 +520,8 @@ def test_embedded_pointer_rejects_a_padded_or_malformed_ocfl_version(name):
         "CONIN",
         "conout.txt",
         "console$.txt",
+        "nul a.txt",  # Windows reserves a name with only spaces before the dot
+        " nul.txt",
         "x" * 255,
     ],
 )
@@ -566,7 +574,8 @@ def test_embedded_pointer_takes_the_names_that_bagit_python_reads():
     ["CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9"]
     + ["CON.txt", "nul.tar.gz", "Com3.log", "lpt1.x"]
     + ["COM¹", "com²", "COM³.txt", "LPT¹", "lpt².txt", "Lpt³.log"]
-    + ["CONIN$", "conin$.txt", "ConOut$", "CONOUT$.log"],
+    + ["CONIN$", "conin$.txt", "ConOut$", "CONOUT$.log"]
+    + ["nul .txt", "Con  .tar.gz", "COM¹ .txt", "conin$ .x"],
 )
 def test_embedded_pointer_rejects_a_windows_device_name(path):
     assert errors(embedded(path=path))
@@ -585,6 +594,17 @@ def test_access_entry_needs_a_principal_unless_it_is_anyone():
     assert errors(
         changed("version", access=[{"principal_kind": "robot", "principal": "x"}])
     )
+
+
+def test_only_an_access_entry_for_a_user_has_a_person():
+    def entry(kind, **more):
+        return changed("version", access=[{"principal_kind": kind, **more}])
+
+    assert errors(entry("user", principal="x", person_id=UUID_V5)) == []
+    for kind in ("group", "domain"):
+        assert errors(entry(kind, principal="x")) == []
+        assert errors(entry(kind, principal="x", person_id=UUID_V5))
+    assert errors(entry("anyone", person_id=UUID_V5))
 
 
 def test_source_kind_and_identifier_scheme_are_lowercase_names():
@@ -767,7 +787,9 @@ def test_examples_follow_the_identifier_rules_of_spec_section_3_1():
             source_id, f"person:{identifier['scheme']}:{identifier['value']}"
         ),
         "edge": uuid.uuid5(
-            cell, f"edge:{edge['relation']}:{edge['subject_id']}:{edge['object_id']}"
+            cell,
+            f"edge:{edge['relation']}:{edge['subject_id']}:{edge['object_id']}"
+            f":{edge['decided_by']['rule']}",
         ),
     }
 

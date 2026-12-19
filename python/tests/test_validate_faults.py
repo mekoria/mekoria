@@ -552,7 +552,7 @@ def actor_that_does_not_exist(s):
     return [s.cell.export().path]
 
 
-@fault("reference-found")
+@fault("reference-found", "reference-order")
 def event_names_a_later_version(s):
     version_id = s.cell.uuid5(s.quote["id"], "version:2")
     s.cell.event(s.tanaka, {"id": version_id})
@@ -567,6 +567,25 @@ def event_in_a_later_export_names_nothing(s):
     return [first.path, s.cell.export(first).path]
 
 
+def series_whose_first_actor_comes_later(s: SimpleNamespace, keep=None) -> list[Path]:
+    """The manifest of the first export names a Person of the second one."""
+    late = s.cell.uuid5(s.source["id"], "person:email:late@example.com")
+    first = s.cell.export(keep=keep, actor={"id": late})
+    s.cell.clock += DAY
+    assert s.cell.person(s.source, "late@example.com")["id"] == late
+    return [first.path, s.cell.export(first, keep=keep).path]
+
+
+@fault("reference-found", "reference-order")
+def manifest_names_a_later_person(s):
+    return series_whose_first_actor_comes_later(s)
+
+
+@fault("reference-order")
+def manifest_of_a_filtered_export_names_a_later_person(s):
+    return series_whose_first_actor_comes_later(s, keep=lambda record: True)
+
+
 @fault("reference-type")
 def actor_is_a_document(s):
     s.cell.event(s.quote, s.quote_1)
@@ -579,6 +598,34 @@ def event_approves_a_person(s):
     return [s.cell.export().path]
 
 
+def write_an_event_before_its_actor(s: SimpleNamespace) -> None:
+    actor = s.cell.person(s.source, "suzuki@example.com")
+    s.sent = s.cell.event(actor, s.quote_1)
+    s.cell.records[actor["id"]] = s.cell.records.pop(actor["id"])
+    s.cell.renumber()
+
+
+@fault("reference-order")
+def event_before_its_actor(s):
+    write_an_event_before_its_actor(s)
+    return [s.cell.export().path]
+
+
+@fault("reference-order")
+def event_before_its_actor_in_a_filtered_export(s):
+    write_an_event_before_its_actor(s)
+    return [s.cell.export(keep=lambda record: record["type"] != "document").path]
+
+
+@fault("reference-order")
+def decision_cites_itself(s):
+    s.decision = s.cell.decision(s.quote_1, s.sato)
+    evidence = [{"record_id": s.decision["id"]}]
+    reason = {"kind": "inferred", "text": "x", "evidence": evidence}
+    s.decision["reason"] = reason | {"confidence": "low"}
+    return [s.cell.export().path]
+
+
 @fault("filter-parent")
 def filter_leaves_out_a_document(s):
     path = s.cell.export(keep=lambda record: True).path
@@ -586,7 +633,7 @@ def filter_leaves_out_a_document(s):
     return [path]
 
 
-@fault("filter-parent")
+@fault("filter-parent", "reference-order")
 def document_in_a_later_export_than_its_version(s):
     s.cell.is_orphan = lambda record, held: False
     document = s.cell.records.pop(s.prices["id"])
@@ -802,7 +849,14 @@ def relabel_gives_a_person_a_hold(s):
     return [s.cell.export().path]
 
 
-@fault("relabel-target")
+@fault("reference-order")
+def relabel_targets_itself(s):
+    s.relabeled = s.cell.relabel(s.sato, s.quote_1, {"x-team": "営業"})
+    s.relabeled["target_id"] = s.relabeled["id"]
+    return [s.cell.export().path]
+
+
+@fault("reference-order")
 def relabel_targets_a_later_record(s):
     wanted = HonestCell(s.cell.directory)
     wanted.random.setstate(s.cell.random.getstate())
@@ -828,7 +882,7 @@ def embed(s: SimpleNamespace, version: dict | None = None) -> dict:
     return s.embedded
 
 
-@fault("embed-target")
+@fault("reference-order")
 def embedded_event_before_its_target(s):
     embed(s)
     s.cell.records[s.draft["id"]] = s.cell.records.pop(s.draft["id"])
@@ -836,7 +890,7 @@ def embedded_event_before_its_target(s):
     return [s.cell.export().path]
 
 
-@fault("embed-target")
+@fault("embed-target", "tombstone-target")
 def embedded_event_after_a_tombstone(s):
     s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
     s.cell.destroy(s.sato, s.draft)
@@ -844,7 +898,7 @@ def embedded_event_after_a_tombstone(s):
     return [s.cell.export().path]
 
 
-@fault("embed-target")
+@fault("embed-target", "tombstone-target")
 def embedded_event_in_a_later_export_than_a_tombstone(s):
     s.draft = s.cell.version(s.quote, "draft", b"draft", kind="referenced")
     s.cell.destroy(s.sato, s.draft)
@@ -1001,12 +1055,45 @@ def tombstone_occurred_after_it_was_recorded(s):
     return [s.cell.export().path]
 
 
-@fault("tombstone-target")
+@fault("reference-order")
 def tombstone_before_its_target(s):
-    s.cell.destroy(s.sato, s.quote_1)
-    s.cell.records[s.quote_1["id"]] = s.cell.records.pop(s.quote_1["id"])
+    draft = s.cell.version(s.quote, "draft", b"draft")
+    s.cell.destroy(s.sato, draft)
+    s.cell.records[draft["id"]] = s.cell.records.pop(draft["id"])
     s.cell.renumber()
     return [s.cell.export().path]
+
+
+@fault("tombstone-target")
+def tombstone_for_a_fingerprint(s):
+    s.cell.destroy(s.sato, s.cell.version(s.quote, "2", b"", kind="fingerprint"))
+    return [s.cell.export().path]
+
+
+@fault("tombstone-target")
+def tombstone_for_a_file_in_the_source_system(s):
+    s.cell.destroy(s.sato, s.cell.version(s.quote, "2", b"", kind="referenced"))
+    return [s.cell.export().path]
+
+
+@fault("tombstone-target")
+def two_tombstones_with_one_method(s):
+    s.first = s.cell.destroy(s.sato, s.quote_1)
+    s.second = s.cell.destroy(s.sato, s.quote_1)
+    return [s.cell.export().path]
+
+
+@fault("tombstone-target")
+def two_tombstones_with_one_method_for_a_version_left_out(s):
+    two_tombstones_with_one_method(s)
+    kinds = ("version", "document")
+    return [s.cell.export(keep=lambda record: record["type"] not in kinds).path]
+
+
+@fault("tombstone-target")
+def second_tombstone_with_one_method_in_a_later_export(s):
+    s.first = s.cell.destroy(s.sato, s.quote_1)
+    return series(s, lambda: setattr(s, "second", s.cell.destroy(s.sato, s.quote_1)))
 
 
 @fault("tombstone-hold")
@@ -1048,6 +1135,15 @@ def tombstone_for_a_version_with_no_policy(s):
 def content_destroyed_too_early(s):
     s.cell.until.clear()
     s.cell.destroy(s.sato, s.prices_1, retention=True)
+    return [s.cell.export().path]
+
+
+@fault("tombstone-early")
+def content_destroyed_too_early_and_recorded_in_time(s):
+    tombstone = s.cell.destroy(s.sato, s.prices_1, retention=True)
+    until = s.cell.until["lists-30d"]
+    assert tombstone["occurred_at"] == tombstone["recorded_at"] == timestamp(until)
+    tombstone["occurred_at"] = timestamp(until - 1)
     return [s.cell.export().path]
 
 
@@ -1999,6 +2095,31 @@ def test_checks_not_made_on_an_embedded_event_for_another_type(tmp_path):
 
     skipped = {one.name for one in report.not_made if "reference-type" in one.reason}
     assert {"embed-target", "version-pointer"} <= skipped
+
+
+def test_the_order_is_not_checked_if_two_exports_have_one_seq(tmp_path):
+    """Neither export is in a wrong order alone."""
+    paths = later_export_starts_too_early(scene(tmp_path))
+
+    skipped = [one for one in validate(paths).not_made if one.name == "reference-order"]
+
+    assert {(one.export, one.reason) for one in skipped} == {
+        (str(path), "it needs tree-seq") for path in paths
+    }
+
+
+def test_checks_not_made_on_a_tombstone_for_another_type(tmp_path):
+    s = scene(tmp_path)
+    tombstone = s.cell.destroy(s.sato, s.quote_1)
+    tombstone["target_id"] = s.quote["id"]
+
+    report = validate([s.cell.export().path])
+
+    assert "reference-type" in {one.name for one in report.failed}
+    skipped = {one.name for one in report.not_made if "reference-type" in one.reason}
+    assert {name for name in CHECKS if name.startswith("tombstone-")} == (
+        skipped | {"tombstone-time"}
+    )
 
 
 def test_checks_not_made_on_an_object_under_another_one(tmp_path):
