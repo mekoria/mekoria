@@ -4,7 +4,7 @@ The Mekoria open format as code: models for each record type, validators,
 export reading and writing, a connector SDK and a command-line tool.
 
 **Status:** alpha. Everything described here works. The package follows version
-0.1 of the [spec](https://github.com/mekoria/mekoria/tree/main/spec). The next
+0.1 of the [spec](https://github.com/mekoria/mekoria/tree/spec-v0.1/spec). The next
 versions can still change the format and the API in ways that are not
 compatible.
 
@@ -27,7 +27,7 @@ mekoria validate path/to/export
 ```
 
 This makes the checks that section 8 of the
-[spec](https://github.com/mekoria/mekoria/blob/main/spec/spec.md) names. A
+[spec](https://github.com/mekoria/mekoria/blob/spec-v0.1/spec/spec.md) names. A
 **cell** is one Mekoria installation and the data it holds. If you have several
 exports of one cell, give them all in one command, so that each is checked
 against the others. With a filter, an export can have one hash for
