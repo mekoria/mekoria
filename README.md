@@ -5,9 +5,9 @@ the customer's own environment and stores what it captures in an open format.
 
 **Status:** alpha. The [`mekoria` Python package](python/) works: it validates,
 reads and writes exports, and has an SDK for connectors. It follows version 0.1
-of the [spec](spec/), which is a draft, so the format and the API can still
-change. The system itself, which is the store engine, the connectors and the
-deployment, is not implemented yet.
+of the [spec](spec/). The next versions can still change the format and the API
+in ways that are not compatible. The system itself, which is the store engine,
+the connectors and the deployment, is not implemented yet.
 
 ## They exploit it. We can't.
 

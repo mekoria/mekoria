@@ -1,8 +1,10 @@
 # Mekoria spec v0.1
 
-**Status:** draft. This document covers the records (metadata), the export
-(BagIt), the content (OCFL) and how an export is validated. Two kinds of
-encryption are not specified; see [Not yet specified](#not-yet-specified).
+**Status:** published with the tag `spec-v0.1`. This document covers the records
+(metadata), the export (BagIt), the content (OCFL) and how an export is
+validated. Two kinds of encryption are not specified; see
+[Not yet specified](#not-yet-specified). [CHANGELOG.md](CHANGELOG.md) lists what
+each version changes.
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 

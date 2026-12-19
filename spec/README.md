@@ -1,8 +1,7 @@
 # Mekoria spec
 
-The open format. Version 0.1 is a draft. It defines the record types, the
-export, the content layer and the checks a validator makes. Encryption is not
-specified.
+The open format. Version 0.1 defines the record types, the export, the content
+layer and the checks a validator makes. Encryption is not specified.
 
 | File | Contents |
 |---|---|
@@ -20,7 +19,9 @@ examples, and the validation tables of `spec.md` against the schemas.
 
 The spec has its own version, separate from software releases.
 
-- Spec versions are tagged `spec-vMAJOR.MINOR`, for example `spec-v0.1`.
+- Spec versions are tagged `spec-vMAJOR.MINOR`, for example `spec-v0.1`. The
+  files under a tag do not change, so a correction gets a new version.
+- Before version 1.0, files that follow one version may not conform to the next.
 - [CHANGELOG.md](CHANGELOG.md) lists what changed in each spec version.
 - Every record carries a `spec_version` field, so a reader knows which version
   of the spec a record follows.

@@ -4,8 +4,9 @@ The Mekoria open format as code: models for each record type, validators,
 export reading and writing, a connector SDK and a command-line tool.
 
 **Status:** alpha. Everything described here works. The package follows version
-0.1 of the [spec](https://github.com/mekoria/mekoria/tree/main/spec), which is a
-draft, so the format and the API can still change.
+0.1 of the [spec](https://github.com/mekoria/mekoria/tree/main/spec). The next
+versions can still change the format and the API in ways that are not
+compatible.
 
 The format changed after `0.1.0a1`. This version reports an export that `0.1.0a1`
 wrote as `invalid`, and a connector cannot continue a directory of such exports:
