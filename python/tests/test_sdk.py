@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 from honest_cell import DAY, HonestCell
 
+import mekoria.export.directory
 import mekoria.sdk.connector
 import mekoria.sdk.found
 import mekoria.sdk.fs
@@ -692,7 +693,7 @@ def test_an_error_of_the_lock_that_is_not_another_run(tmp_path, monkeypatch):
         def no_locks(file, number=number):
             raise OSError(number, "No locks available")
 
-        monkeypatch.setattr(mekoria.sdk.connector, "_lock", no_locks)
+        monkeypatch.setattr(mekoria.export.directory, "_lock", no_locks)
         with pytest.raises(OSError, match="No locks available") as error:
             Fixed().run(tmp_path)
         assert not isinstance(error.value, BlockingIOError)
@@ -701,7 +702,7 @@ def test_an_error_of_the_lock_that_is_not_another_run(tmp_path, monkeypatch):
         def held(file, number=number):
             raise OSError(number, "held")
 
-        monkeypatch.setattr(mekoria.sdk.connector, "_lock", held)
+        monkeypatch.setattr(mekoria.export.directory, "_lock", held)
         with pytest.raises(BlockingIOError, match="another run works on"):
             Fixed().run(tmp_path)
 

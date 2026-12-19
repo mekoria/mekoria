@@ -1,23 +1,20 @@
 """The base class of a connector, which reads one account of a source system."""
 
-import errno
 import json
 import os
-import shutil
-import sys
 import time
 import unicodedata
 from abc import ABC, abstractmethod
-from collections.abc import Generator, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, BinaryIO, ClassVar
+from typing import Any, ClassVar
 
 from mekoria import ids
-from mekoria.export import Export, Series, write_export
+from mekoria.export import Export, Series, series_in, write_export
+from mekoria.export.directory import SPOOL
 from mekoria.models import (
     Document,
     Embedded,
@@ -39,11 +36,6 @@ from mekoria.values import Limits, instant, timestamp
 
 _UNIX_EPOCH = instant("1970-01-01T00:00:00Z")
 _FALLBACK_PATH = "content"
-_LOCK = ".lock"
-_SPOOL = ".spool-"
-_LEFT = (_SPOOL, ".mekoria-")
-"""How the names start of what a killed run leaves: its copies of the content,
-and the directory that `write_export` works in."""
 _CURSORS = ".cursors"
 
 
@@ -133,8 +125,9 @@ class Connector(ABC):
         exports are read with, and no record over them is written.
 
         One run at a time works on a directory. A run holds a lock of the
-        operating system on the file `.lock` in it, which the system releases
-        when the process ends, also if it is killed. The file itself stays.
+        operating system on the file `.lock` in it. If the process is killed,
+        the system releases the lock, but not before every process that it made
+        with fork has ended too. The file itself stays.
 
         The names that start with a dot in the directory are the run's own:
         `.lock`, `.cursors` and, while a run works, two directories whose
@@ -151,13 +144,11 @@ class Connector(ABC):
         `write_export` raise.
         """
         directory = Path(directory).absolute()
-        directory.mkdir(parents=True, exist_ok=True)
         limits = Limits() if limits is None else limits
         with (
-            _locked(directory),
-            TemporaryDirectory(prefix=_SPOOL, dir=directory) as spool,
+            series_in(directory, limits) as series,
+            TemporaryDirectory(prefix=SPOOL, dir=directory) as spool,
         ):
-            series = _series(directory, limits)
             if series is None:
                 cell_id = ids.uuid7() if cell_id is None else cell_id
             elif cell_id is not None and cell_id != series.cell_id:
@@ -325,74 +316,6 @@ class _Writing:
                 pass
         # The Version's filename still has the name.
         return pointer(_FALLBACK_PATH)
-
-
-def _lock(file: BinaryIO) -> None:
-    """Lock an open file for this process, or raise OSError if it is locked."""
-    if sys.platform == "win32":
-        import msvcrt
-
-        file.seek(0)
-        msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def _unlock(file: BinaryIO) -> None:
-    # Not left to the closing of the file: a process that sync started can
-    # have a copy of the descriptor, and the lock would last as long as it.
-    if sys.platform == "win32":
-        import msvcrt
-
-        file.seek(0)
-        msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(file.fileno(), fcntl.LOCK_UN)
-
-
-_HELD = {errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES}
-"""What a lock that another process holds gives. Windows gives the last one."""
-
-
-@contextmanager
-def _locked(directory: Path) -> Generator[None]:
-    """Keep other runs off a directory, and delete what a killed run left."""
-    with open(directory / _LOCK, "ab") as file:
-        try:
-            _lock(file)
-        except OSError as error:
-            if error.errno not in _HELD:
-                # Such as a file system that has no locks.
-                raise
-            message = f"another run works on {directory}"
-            raise BlockingIOError(message) from None
-        owner = os.getpid()
-        try:
-            for prefix in _LEFT:
-                for left in directory.glob(f"{prefix}*"):
-                    shutil.rmtree(left)
-            yield
-        finally:
-            # A process that sync made with fork, and that leaves through here,
-            # shares the open file: its unlock would free the run's lock.
-            if os.getpid() == owner:
-                _unlock(file)
-
-
-def _series(directory: Path, limits: Limits) -> Series | None:
-    """Return the series of the exports in a directory, or None if it has none."""
-    # The names of the directories that are not exports start with a dot: the
-    # writer's own while it works, the copies of the content and the cursors.
-    paths = [
-        entry
-        for entry in sorted(directory.iterdir())
-        if entry.is_dir() and not entry.name.startswith(".")
-    ]
-    return Series(paths, limits) if paths else None
 
 
 def cursor_text(cursor: Any) -> str:

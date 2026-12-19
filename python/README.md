@@ -323,6 +323,10 @@ write_export(
   works, the files are in a directory beside the path whose name starts with
   `.mekoria-`. If the process is killed, that directory can stay, and you can
   delete it.
+- If you keep the exports of a series in one directory, write each one inside
+  `with series_in(directory) as series:`. This gives the series, or `None` if there
+  is no export yet. It also keeps other writers that use it off the directory, and
+  deletes what a killed one left.
 
 ### Leave records out
 
@@ -464,10 +468,11 @@ print(result.export, result.skipped)
   can share it.
 - One run at a time works on a directory. A run holds a lock of the operating
   system on the file `.lock` in it, and another run raises a `BlockingIOError`
-  meanwhile. The system releases the lock when the process ends, also if it is
-  killed, and the file itself stays. The names in the directory that start with
-  a dot are the run's own: do not change them. A run deletes the `.spool-` and
-  `.mekoria-` directories that a killed run left.
+  meanwhile. If the process is killed, the system releases the lock, but not
+  before every process that it made with fork has ended too. The file itself
+  stays. The names in the directory that start with a dot are the run's own: do
+  not change them. A run deletes the `.spool-` and `.mekoria-` directories that a
+  killed run left.
 - `run` makes the records: a Source for the account, a Document for each
   document and a Version for each version, with the identifiers of section 3.1
   of the spec, the next `seq` of the cell and a new `salt`. A connector makes no

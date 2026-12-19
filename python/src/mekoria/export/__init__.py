@@ -9,7 +9,8 @@
 
 `Series` reads a full export and the incremental exports after it as one.
 `write_export` writes a full export, or the next one of a `Series`. With a
-`RecordFilter`, it leaves records out.
+`RecordFilter`, it leaves records out. `series_in` gives the series in a directory,
+and keeps other writers off it meanwhile.
 
 To know whether an export follows the spec, validate it with `mekoria.validate`.
 """
@@ -20,6 +21,7 @@ from mekoria.errors import (
     LimitReached,
     UnsupportedVersion,
 )
+from mekoria.export.directory import series_in
 from mekoria.export.manifest import (
     Checkpoint,
     Filter,
@@ -49,5 +51,6 @@ __all__ = [
     "Series",
     "Tree",
     "UnsupportedVersion",
+    "series_in",
     "write_export",
 ]

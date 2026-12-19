@@ -23,6 +23,7 @@ from mekoria.export import (
     Limits,
     Series,
     UnsupportedVersion,
+    series_in,
 )
 from mekoria.models import Document, Event, Person, Tombstone, Version
 from mekoria.validate import validate
@@ -400,6 +401,39 @@ def test_an_embedded_event_whose_target_is_in_an_export_that_is_not_given(tmp_pa
     assert s.draft["id"] in {
         one.where for one in report.failed if one.name == "content-corrupt"
     }
+
+
+# A directory with a series
+
+
+def test_the_series_in_a_directory(tmp_path):
+    directory = tmp_path / "new" / "exports"
+    with series_in(directory) as found:
+        assert found is None
+        with pytest.raises(BlockingIOError), series_in(directory):
+            pass
+    for path, name in zip(series(scene(tmp_path)), ("b", "a"), strict=True):
+        path.rename(directory / name)
+    (directory / "notes.txt").write_text("not an export")
+    for name in (".spool-left", ".mekoria-left", ".other"):
+        (directory / name).mkdir()
+
+    with series_in(str(directory), Limits(model_items=1000)) as found:
+        assert [export.path.name for export in found.exports] == ["b", "a"]
+        assert found.limits == Limits(model_items=1000)
+    names = {path.name for path in directory.iterdir()}
+    assert names == {"a", "b", "notes.txt", ".lock", ".other"}
+
+    shutil.rmtree(directory / "b")
+    with pytest.raises(ValueError, match="no full export was given"):
+        with series_in(directory):
+            pass
+    # An error does not keep the lock.
+    shutil.rmtree(directory / "a")
+    with pytest.raises(KeyError), series_in(directory):
+        raise KeyError
+    with series_in(directory) as found:
+        assert found is None
 
 
 # What does not make a series
