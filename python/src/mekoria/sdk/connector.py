@@ -350,6 +350,8 @@ def _read_cursor(saved: Path, series: Series | None) -> Any:
 
 
 def _write_cursor(saved: Path, export_id: str, cursor: str) -> None:
+    # Not flushed to the disk, unlike the export before it: if a power loss damages
+    # the cursor, the next run reads the source from the start.
     text = f'{{"export_id":{json.dumps(export_id)},"cursor":{cursor}}}\n'
     saved.parent.mkdir(exist_ok=True)
     partial = saved.with_name(f"{saved.name}.partial")

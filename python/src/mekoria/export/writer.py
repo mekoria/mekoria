@@ -31,6 +31,7 @@ from mekoria.bag import (
     object_directory,
 )
 from mekoria.errors import ExportError
+from mekoria.export.disk import flush_directory, flush_tree
 from mekoria.export.manifest import Filter, Manifest, RecordCounts, Scope, Tree
 from mekoria.export.reader import Export
 from mekoria.export.series import Relabels, Series
@@ -151,7 +152,15 @@ def write_export(
 
     The files are written in a directory beside path whose name starts with
     `.mekoria-`, and which is renamed when all is done. If this raises an error,
-    there is nothing at path. If the process is killed, that directory can stay.
+    there is nothing at path. The exception is a disk that fails after the rename, if
+    the export cannot be renamed back: then a complete export stays at path. If the
+    process is killed, the directory can stay.
+
+    Every file is flushed to the disk before the export gets its name. So a power loss
+    does not leave a part of an export at path, if the disk and the file system keep
+    what they were told to flush. The name is flushed before this returns, but not on
+    Windows, and not if this process cannot read the directory that the export is in.
+    The whole export can then be gone after a power loss.
 
     Raises FileExistsError if there is something at path, ValueError if the
     records or the arguments cannot make an export, ExportError if the export is
@@ -189,10 +198,13 @@ def write_export(
             report = validate([*paths, bag], limits=limits)
             if report.result != "valid":
                 raise ExportError(_problem(report, str(bag)))
+        flush_tree(bag)
         _check_free(target)
         os.rename(bag, target)
         try:
-            return Export(target, limits)
+            export = Export(target, limits)
+            flush_directory(target.parent)
+            return export
         except BaseException:
             # Back to the directory that is deleted.
             os.rename(target, bag)

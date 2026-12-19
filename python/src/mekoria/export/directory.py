@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
+from mekoria.export.disk import make_directory
 from mekoria.export.series import Series
 from mekoria.values import Limits
 
@@ -46,7 +47,7 @@ def series_in(
     file system cannot lock a file, and what `Series` raises.
     """
     directory = Path(directory).absolute()
-    directory.mkdir(parents=True, exist_ok=True)
+    make_directory(directory)
     with _locked(directory):
         yield _read(directory, limits)
 

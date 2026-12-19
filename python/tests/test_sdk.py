@@ -819,8 +819,9 @@ def test_a_cursor_of_other_exports_is_not_used(tmp_path):
     run(connector, tmp_path / "b", cell_id=CELL)
     assert connector.cursors == [None, None]
     assert [v.native_id for v in read(tmp_path / "b").records(Version)] == ["1"]
-    # A file that is not a saved cursor.
+    # A file that is not a saved cursor, such as one that a power loss damaged.
     broken = ["", "[]", '{"export_id": 1}', "{", '{"export_id": [], "cursor": 1}']
+    broken += [good[:-3].decode(), "\0" * len(good)]
     for text in broken:
         saved.write_text(text)
         run(connector, tmp_path / "a")
