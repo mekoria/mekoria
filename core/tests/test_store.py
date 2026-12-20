@@ -1,6 +1,8 @@
 """Records go into the store once, in an order with no gap, and stay as they are."""
 
+import os
 import random
+import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -177,23 +179,60 @@ def test_the_connection_is_lost_before_the_end(store, owner, app, monkeypatch):
         assert other.append(drafts) == []
 
 
-def test_the_store_is_closed_before_the_end(store, app, monkeypatch):
-    """As another thread can do. The driver gives no error then."""
+@pytest.mark.parametrize(
+    ("close", "message"),
+    [
+        (Store.close, "The store was closed"),
+        # The driver gives no error then.
+        (lambda store: store._connection.close(), "the last write may have failed"),
+    ],
+)
+def test_the_store_is_closed_before_the_end(close, message, store, app, monkeypatch):
     insert = Store._insert
 
     def insert_and_close(self, records):
         insert(self, records)
-        self.close()
+        close(self)
 
     monkeypatch.setattr(Store, "_insert", insert_and_close)
     drafts = scene()
-    with pytest.raises(psycopg.OperationalError, match="the connection is closed"):
+    with pytest.raises(psycopg.OperationalError, match=message):
         store.append(drafts)
+    assert store._connection.closed
     monkeypatch.undo()
 
     with Store(app) as other:
         assert other.size() == 0
         assert len(other.append(drafts)) == 4
+
+
+def test_the_number_of_the_socket_is_that_of_another_file(store, monkeypatch):
+    """The method can close the connection while another thread closes the store."""
+    one, other = socket.socketpair()
+    number, dup = store._connection.fileno(), os.dup
+
+    def late(wanted: int) -> int:
+        store._connection.close()
+        os.dup2(one.fileno(), wanted)
+        return dup(wanted)
+
+    with one, other:
+        monkeypatch.setattr(os, "dup", late)
+        store._hang_up()
+        monkeypatch.undo()
+        os.close(number)
+        one.sendall(b"still open")
+        assert other.recv(100) == b"still open"
+    store._hang_up()
+
+
+def test_an_interrupt_between_two_records(store):
+    store.append(scene())
+    records = store.records()
+    next(records)
+    with pytest.raises(KeyboardInterrupt):
+        records.throw(KeyboardInterrupt)
+    assert store.size() == 4
 
 
 @pytest.mark.parametrize("is_busy", [False, True])

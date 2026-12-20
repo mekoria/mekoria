@@ -149,11 +149,14 @@ class Vault:
         finally:
             try:
                 self._connection.execute(f"SELECT {unlock}(%s)", [_IN_USE])
-            except psycopg.Error:
+            except BaseException as error:
                 # The lock ends with the connection. If it stayed, every destruction
                 # would wait for it. What was done is done, such as an export, and the
-                # next use of the connection raises an error.
+                # next use of the connection raises an error. But a handler of a signal
+                # can raise any error here, and its caller has to get that one.
                 self._connection.close()
+                if not isinstance(error, psycopg.Error):
+                    raise
 
     # Keeping a content
 

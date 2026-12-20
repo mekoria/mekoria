@@ -5,9 +5,10 @@ Sections named here are those of the spec, in `spec/spec.md`.
 
 import json
 import os
+import socket
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import wraps
 from importlib.resources import files
@@ -184,7 +185,8 @@ class RunResult:
 def _closing[**P, T](
     method: Callable[Concatenate[Store, P], T],
 ) -> Callable[Concatenate[Store, P], T]:
-    """Let a method close its store if Ctrl-C or the like stops it.
+    """Let a method close its store when it ends, if `Store.close` was called meanwhile
+    or if Ctrl-C or the like stops the method.
 
     An interrupt can come at any moment, also while a `with` statement begins or ends.
     What it would release then stays taken as long as the program keeps the exception,
@@ -193,12 +195,28 @@ def _closing[**P, T](
 
     @wraps(method)
     def call(store: Store, *arguments: P.args, **options: P.kwargs) -> T:
+        this = object()
         try:
-            return method(store, *arguments, **options)
+            # First the note that a method runs, and then the look at `_is_ending`.
+            # `close` does the same the other way round, so one of the two sees the
+            # other, also if they run at the same time.
+            store._running.add(this)
+            if store._is_ending:
+                raise psycopg.OperationalError("the connection is closed")
+            result = method(store, *arguments, **options)
+            store._running.discard(this)
         except BaseException as error:
+            store._running.discard(this)
             if not isinstance(error, Exception):
-                store.close()
+                store._is_ending = True
+            elif store._is_ending and not store._running:
+                # The driver can say that the server has closed the connection.
+                error.add_note("The store was closed, before this or meanwhile.")
             raise
+        finally:
+            if store._is_ending:
+                store.close()
+        return result
 
     return call
 
@@ -216,7 +234,7 @@ class Store:
 
     A store has one connection. Use it in one thread at a time and in the process that
     opened it, and close it, or use it in a `with` statement. A store that is closed
-    raises psycopg.OperationalError.
+    raises psycopg.OperationalError. Only `close` can be called at any time.
 
     A method that ends with KeyboardInterrupt or the like closes the store, so open a
     new one then. The method can have done its work before that.
@@ -257,6 +275,9 @@ class Store:
         if (content is None) != (keys is None):
             raise ValueError("give both content and keys, or none of them")
         self._process = os.getpid()
+        self._running: set[object] = set()
+        """One object for each method that runs now: see `_closing`."""
+        self._is_ending = False
         self._vault: Vault | None = None
         self._connection = _connect(conninfo, autocommit=True)
         # With another level, a transaction that waited for the lock would not see
@@ -307,16 +328,42 @@ class Store:
 
     def close(self) -> None:
         """Close the connection, which undoes a transaction that is still open, and
-        release the locks of this thread. This can be done again.
+        release the locks. This can be done again.
+
+        Another method can be running: in another thread, or in this one if a handler
+        of a signal calls this, or something that the method calls. The method still
+        needs its locks then, so this ends its conversation with the database only. The
+        method raises psycopg.OperationalError when it needs the database again, and
+        closes the store when it ends. That can be after this returns, for example if
+        the method waits for the lock of the files that another store has.
 
         In a child process made with fork, this does nothing: the connection and the
         locks are those of the parent.
         """
         if os.getpid() != self._process:
             return
+        self._is_ending = True
+        if self._running:
+            self._hang_up()
+            return
         self._connection.close()
         if self._vault is not None:
             self._vault.files.close()
+
+    def _hang_up(self) -> None:
+        """End the conversation with the server, also if a method waits for an answer.
+
+        The driver must not close its socket during such a wait. The next connection can
+        get the same number for its own, and the two would mix up their answers.
+        """
+        with (
+            suppress(psycopg.Error, OSError),
+            socket.socket(fileno=os.dup(self._connection.fileno())) as line,
+        ):
+            # If the method has closed the connection meanwhile, the number can be that
+            # of another file already.
+            if not self._connection.closed:
+                line.shutdown(socket.SHUT_RDWR)
 
     def _one(self, query: LiteralString) -> tuple[Any, ...]:
         row = self._connection.execute(query).fetchone()
@@ -334,35 +381,34 @@ class Store:
         """Yield the records from position start up to stop, in the order of `seq`.
 
         Without stop, these are the records that the cell has when the first one
-        is asked for. Records can be added meanwhile, also with this store.
+        is asked for. Records can be added meanwhile, also with this store. This reads
+        up to 1,000 of them at a time, and Ctrl-C between two reads leaves the store
+        open.
 
         Raises ValueError if start is negative.
         """
         if start < 0:
             raise ValueError(f"start is {start}, and the first position is 0")
-        try:
-            stop = self.size() if stop is None else stop
-            for [body] in self._rows("SELECT body FROM mekoria.record", start, stop):
-                yield read_record(body.encode("utf-8"))
-        except BaseException as error:
-            # As in `_closing`. GeneratorExit says that the caller needs no more.
-            if not isinstance(error, (Exception, GeneratorExit)):
-                self.close()
-            raise
+        stop = self.size() if stop is None else stop
+        for [body] in self._rows("SELECT body FROM mekoria.record", start, stop):
+            yield read_record(body.encode("utf-8"))
 
     def _rows(
         self, query: LiteralString, start: int, stop: int
     ) -> Iterator[tuple[Any, ...]]:
         """Yield what a query gives for the records from start up to stop."""
-        while start < stop:
-            rows = self._connection.execute(
-                query + " WHERE seq >= %s AND seq < %s ORDER BY seq LIMIT %s",
-                [start, stop, _PAGE],
-            ).fetchall()
-            if not rows:
-                return
+        while start < stop and (rows := self._page(query, start, stop)):
             yield from rows
             start += len(rows)
+
+    @_closing
+    def _page(
+        self, query: LiteralString, start: int, stop: int
+    ) -> list[tuple[Any, ...]]:
+        return self._connection.execute(
+            query + " WHERE seq >= %s AND seq < %s ORDER BY seq LIMIT %s",
+            [start, stop, _PAGE],
+        ).fetchall()
 
     @contextmanager
     def _writing(self) -> Generator[int]:
@@ -378,9 +424,9 @@ class Store:
         in it, and be undone when the store closes, while the old master key of a
         destruction stays destroyed.
         """
-        if not self._is_idle():
-            # The store is closed, or a second interrupt came before it was. Do not wait
-            # for the lock of the files: who has it can wait for this transaction.
+        if self._is_ending or not self._is_idle():
+            # Do not wait for the lock of the files: if a transaction is still open, who
+            # has the lock can wait for it.
             self._connection.close()
             message = "the connection is closed: open the store again"
             raise psycopg.OperationalError(message)
@@ -410,8 +456,8 @@ class Store:
                 if not is_begun or not self._is_idle():
                     self._connection.close()
             if not self._is_idle():
-                # Another thread has closed the store. If that was before the commit,
-                # the driver leaves the transaction without an error.
+                # If the connection was closed before the commit, the driver leaves the
+                # transaction without an error.
                 message = "the connection is closed: the last write may have failed"
                 raise psycopg.OperationalError(message)
             if vault:

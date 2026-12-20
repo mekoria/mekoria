@@ -211,6 +211,27 @@ def test_two_exports_into_one_directory(store, app, tmp_path):
     read(tmp_path)
 
 
+def test_the_store_is_closed_while_it_exports(store, app, tmp_path, monkeypatch):
+    """One method runs in another one then, and only one of them says it."""
+    store.append(scene())
+    intact = Store._intact
+
+    def close_first(self, start: int, stop: int):
+        self.close()
+        return intact(self, start, stop)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "_intact", close_first)
+        with pytest.raises(errors.OperationalError) as caught:
+            store.export(tmp_path)
+    note = "The store was closed, before this or meanwhile."
+    assert caught.value.__notes__ == [note]
+    assert exports_in(tmp_path) == []
+    with Store(app) as other:
+        other.export(tmp_path)
+    read(tmp_path)
+
+
 # What it refuses
 
 

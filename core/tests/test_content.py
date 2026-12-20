@@ -1653,6 +1653,22 @@ def test_a_child_process_that_leaves_through_a_store(keeping, tmp_path):
             os._exit(0)
 
 
+class Using(threading.Thread):
+    """Uses a store that is closed meanwhile, and keeps the error that this raises."""
+
+    def __init__(self, work: Callable[[], object]) -> None:
+        super().__init__(daemon=True)
+        self.work, self.error = work, None
+        self.start()
+
+    def run(self) -> None:
+        try:
+            self.work()
+        except psycopg.OperationalError as error:
+            self.error = error
+
+
+@pytest.mark.parametrize("by", ["another thread", "a signal"])
 @pytest.mark.parametrize(
     ("work", "moment", "locks"),
     [
@@ -1660,41 +1676,49 @@ def test_a_child_process_that_leaves_through_a_store(keeping, tmp_path):
         ("destroy", (KeyDirectory, "destroy_others"), [".lock", "cell.json"]),
     ],
 )
-def test_a_store_is_closed_while_a_thread_uses_it(
-    work, moment, locks, keeping, opened, tmp_path, monkeypatch
+def test_a_store_is_closed_while_it_works(
+    work, moment, locks, by, keeping, opened, tmp_path, monkeypatch
 ):
-    """As the main thread does after Ctrl-C. The other thread can still move files, or
-    remove each master key but one, so it has its locks until it ends."""
+    """The method can still move files, or remove each master key but one, so it has its
+    locks until it ends. A handler of a signal runs in the middle of it, in the same
+    thread, and it goes on after that."""
     one, two = keep(keeping, b"one", b"two")
     is_there, can_go_on = threading.Event(), threading.Event()
-    real, errors = getattr(*moment), []
+    real, free = getattr(*moment), []
 
-    def wait(*arguments):
+    def look(*arguments):
+        if by == "a signal":
+            signal.raise_signal(signal.SIGTERM)
         is_there.set()
         assert can_go_on.wait(30)
+        free.extend(name for name in locks if is_free(tmp_path / "content" / name))
         return real(*arguments)
 
     def use() -> None:
-        try:
-            if work == "keep":
-                keep(keeping, b"three")
-            else:
-                keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
-        except psycopg.OperationalError as error:
-            errors.append(error)
+        if work == "keep":
+            keep(keeping, b"three")
+        else:
+            keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
 
-    thread = threading.Thread(target=use, daemon=True)
-    with monkeypatch.context() as patch:
-        patch.setattr(*moment, wait)
-        thread.start()
-        assert is_there.wait(30)
-        keeping.close()
-        free = [name for name in locks if is_free(tmp_path / "content" / name)]
-        can_go_on.set()
-        # It must not wait for a lock that it has itself.
-        thread.join(30)
-    assert (free, thread.is_alive(), len(errors)) == ([], False, 1)
-    keeping.close()
+    monkeypatch.setattr(*moment, look)
+    before = signal.signal(signal.SIGTERM, lambda *_: keeping.close())
+    try:
+        if by == "a signal":
+            can_go_on.set()
+            with pytest.raises(psycopg.OperationalError, match="The store was closed"):
+                use()
+        else:
+            thread = Using(use)
+            assert is_there.wait(30)
+            keeping.close()
+            can_go_on.set()
+            thread.join(30)
+            assert "The store was closed" in thread.error.__notes__[0]
+    finally:
+        signal.signal(signal.SIGTERM, before)
+        monkeypatch.undo()
+    assert free == []
+    assert all(is_free(tmp_path / "content" / name) for name in locks)
     assert list((tmp_path / "content" / "work").iterdir()) == []
 
     last = opened()
@@ -1703,6 +1727,92 @@ def test_a_store_is_closed_while_a_thread_uses_it(
     if work == "destroy":
         del expected[one.id]
     assert check_content(last, tmp_path) == expected
+
+
+def test_a_store_is_closed_while_it_waits_for_the_database(
+    keeping, owner, opened, tmp_path
+):
+    """The next store can get the number of its socket. Then the first one took the
+    answers that were for the next one, and both waited for ever."""
+    [one] = keep(keeping, b"one")
+    writing = int.from_bytes(b"mekoria")
+    owner.execute("SELECT pg_advisory_lock(%s)", [writing])
+    first = Using(partial(keeping.append, [FILE]))
+    waiting = "SELECT count(*) FROM pg_locks WHERE NOT granted"
+    while owner.execute(waiting).fetchone() == (0,):
+        assert first.is_alive()
+        time.sleep(0.01)
+    keeping.close()
+    last = opened()
+    owner.execute("SELECT pg_advisory_unlock(%s)", [writing])
+    first.join(10)
+    assert "The store was closed" in first.error.__notes__[0]
+    second = Using(partial(last.append, [FILE]))
+    second.join(10)
+    assert (second.is_alive(), second.error) == (False, None)
+    assert check_content(last, tmp_path) == {one.id: b"one"}
+
+
+@pytest.mark.parametrize(
+    "moment", ["before it begins", "it begins", "it ends", "after it ended"]
+)
+def test_a_store_is_closed_right_when_a_method_begins_or_ends(
+    moment, keeping, tmp_path, monkeypatch
+):
+    """Another thread can do it. One of the two has to close everything."""
+    [one] = keep(keeping, b"one")
+    find, found = Vault.find, []
+
+    class Running(set):
+        def add(self, this: object) -> None:
+            self.close_at("before it begins")
+            super().add(this)
+            self.close_at("it begins")
+
+        def discard(self, this: object) -> None:
+            self.close_at("it ends")
+            super().discard(this)
+            self.close_at("after it ended")
+
+        def close_at(self, now: str) -> None:
+            if now == moment:
+                keeping.close()
+
+    def look(vault: Vault, id: str):
+        found.append(id)
+        return find(vault, id)
+
+    monkeypatch.setattr(Vault, "find", look)
+    keeping._running = Running()
+    if "begins" in moment:
+        with pytest.raises(psycopg.OperationalError, match="the connection is closed"):
+            keeping.read_content(one.id)
+        assert found == []
+    else:
+        assert keeping.read_content(one.id) == b"one"
+    assert keeping._connection.closed
+    assert list((tmp_path / "content" / "work").iterdir()) == []
+
+
+def test_a_method_begins_right_when_the_store_is_closed(keeping, tmp_path):
+    """`close` has seen that no method runs, and goes on to close the connection."""
+    errors = []
+
+    class Running(set):
+        def __len__(self) -> int:
+            length = super().__len__()
+            if not errors:
+                errors.append(None)
+                try:
+                    keeping.append([FILE])
+                except psycopg.OperationalError as error:
+                    errors.append(str(error))
+            return length
+
+    keeping._running = Running()
+    keeping.close()
+    assert errors == [None, "the connection is closed"]
+    assert keeping._connection.closed
 
 
 def failing(connection: psycopg.Connection, statement: str, error: BaseException):
@@ -1720,7 +1830,11 @@ def failing(connection: psycopg.Connection, statement: str, error: BaseException
     return run
 
 
-def test_a_lock_that_cannot_be_given_back(keeping, opened, tmp_path, monkeypatch):
+# A handler of a signal can raise any error, such as TimeoutError after `signal.alarm`.
+@pytest.mark.parametrize("error", [KeyboardInterrupt, TimeoutError])
+def test_a_lock_that_cannot_be_given_back(
+    error, keeping, opened, tmp_path, monkeypatch
+):
     """The database still has it, so the connection ends. What was done is done."""
     one, two = keep(keeping, b"one", b"two")
     unlock = "pg_advisory_unlock_shared"
@@ -1733,9 +1847,9 @@ def test_a_lock_that_cannot_be_given_back(keeping, opened, tmp_path, monkeypatch
         with pytest.raises(psycopg.OperationalError, match="the connection is closed"):
             other.size()
     with opened() as other:
-        run = failing(other._connection, unlock, KeyboardInterrupt())
+        run = failing(other._connection, unlock, error())
         monkeypatch.setattr(other._connection, "execute", run)
-        with pytest.raises(KeyboardInterrupt):
+        with pytest.raises(error):
             other.read_content(one.id)
         keeping._connection.execute("SET lock_timeout = '10s'")
         keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
@@ -2002,23 +2116,22 @@ def test_an_interrupt_right_before_a_commit(
     assert len(master_keys(tmp_path)) == 1
 
 
-def test_a_store_whose_transaction_is_still_open_does_not_wait(keeping, tmp_path):
-    """As after two interrupts. Another store that writes has the lock of the files,
-    and waits for the one of the database, which this transaction can have."""
-    errors = []
+@pytest.mark.parametrize("state", ["its transaction is open", "it was closed"])
+def test_a_store_that_cannot_write_does_not_wait(state, keeping, opened):
+    """Another store that writes has the lock of the files. It can wait for the lock of
+    the database, which a transaction that stayed open can have."""
 
-    def write() -> None:
-        try:
-            keeping.append([FILE])
-        except psycopg.OperationalError as error:
-            errors.append(str(error))
+    def drafts() -> Iterator[Draft]:
+        if state == "it was closed":
+            keeping.close()
+        yield FILE
 
-    keeping._connection.execute("BEGIN")
-    with keeping._vault.files.locked():
-        writer = threading.Thread(target=write, daemon=True)
-        writer.start()
+    if state == "its transaction is open":
+        keeping._connection.execute("BEGIN")
+    with opened()._vault.files.locked():
+        writer = Using(lambda: keeping.append(drafts()))
         writer.join(10)
-        assert errors == ["the connection is closed: open the store again"]
+        assert str(writer.error) == "the connection is closed: open the store again"
     assert keeping._connection.closed
 
 

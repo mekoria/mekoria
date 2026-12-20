@@ -26,7 +26,6 @@ import hashlib
 import json
 import os
 import shutil
-import threading
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -93,9 +92,8 @@ class ContentStore:
         self._own: Path | None = None
         """The directory in `work/` that this object made."""
         self._own_lock: BinaryIO | None = None
-        self._held: dict[BinaryIO, int] = {}
-        """The files whose locks `locked` and `in_use` have now, with the thread that
-        took each."""
+        self._held: set[BinaryIO] = set()
+        """The files whose locks `locked` and `in_use` have now."""
         self._process = os.getpid()
 
     @contextmanager
@@ -130,14 +128,14 @@ class ContentStore:
                 self._unlock(file)
 
     def _lock(self, file: BinaryIO, operation: int) -> None:
-        self._held[file] = threading.get_ident()
+        self._held.add(file)
         fcntl.flock(file.fileno(), operation)
 
     def _unlock(self, file: BinaryIO) -> None:
         # To close it is not enough: a child process can have the open file too.
         if not file.closed:
             fcntl.flock(file.fileno(), fcntl.LOCK_UN)
-        self._held.pop(file, None)
+        self._held.discard(file)
 
     def create(self, cell_id: str) -> str:
         """Make the directory for a cell, or finish one that was begun for it, and
@@ -195,21 +193,21 @@ class ContentStore:
         return value["directory_id"]
 
     def close(self) -> None:
-        """Release the locks that this thread took, and remove what was staged and is in
-        no object."""
+        """Release the locks, and remove what was staged and is in no object.
+
+        No method of the store may run meanwhile: it can be moving files, or destroying
+        master keys.
+        """
         # An interrupt can come while a `with` statement begins or ends, and then
-        # `locked` or `in_use` does not release its lock. But another thread can still
-        # be moving files, or destroying master keys. It releases its locks after that.
-        for file, thread in list(self._held.items()):
-            if thread == threading.get_ident():
-                self._unlock(file)
-        if self._held:
-            # The other thread can be storing what is staged. If this is not called
-            # again, a later store removes what is left: see `_remove_what_was_left`.
-            return
-        if self._own is not None and self._own_lock is not None:
-            shutil.rmtree(self._own, ignore_errors=True)
-            self._own_lock.close()
+        # `locked` or `in_use` does not release its lock.
+        for file in list(self._held):
+            self._unlock(file)
+        # Two threads can be here at once: one that closes the store, and one whose
+        # method has just ended.
+        own, lock = self._own, self._own_lock
+        if own is not None and lock is not None:
+            shutil.rmtree(own, ignore_errors=True)
+            lock.close()
             self._own = self._own_lock = None
 
     # Staging, which needs no lock
