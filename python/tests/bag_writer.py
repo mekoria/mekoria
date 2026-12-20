@@ -5,9 +5,10 @@ The golden bag and the random exports of the tests are written with this.
 
 import hashlib
 import json
+import unicodedata
 from pathlib import Path
 
-from spec_support import RECORD_TYPES, SPEC
+from spec_support import RECORD_TYPES, SPEC, is_content_file
 
 LAYOUT = "0007-n-tuple-omit-prefix-storage-layout"
 
@@ -50,10 +51,18 @@ def embeds(record: dict) -> str | None:
     return record["target_id"] if record["type"] == "event" else record["id"]
 
 
+def content_file(version: dict) -> str:
+    """Return the name of the file that has the bytes of a Version (section 7.3)."""
+    name = version.get("filename", "")
+    allowed = is_content_file(name) and unicodedata.is_normalized("NFC", name)
+    return name if allowed else "content"
+
+
 def write_object(
     root: Path,
     document: str,
     pointer_records: list[dict],
+    files: dict[str, str],
     new: set[str],
     empty: set[str],
     content: dict[str, bytes],
@@ -61,8 +70,9 @@ def write_object(
     """Write what an export adds to the OCFL object of one Document.
 
     pointer_records has that of every embedded Version of the Document so far, in
-    order. new and empty have the ids of the Versions that are new in the object, and
-    of those that a Tombstone made empty.
+    order. files has the name of the file of each Version, by its id. new and empty
+    have the ids of the Versions that are new in the object, and of those that a
+    Tombstone made empty.
     """
     directory = object_directory(root, document)
     inventory = {
@@ -75,9 +85,9 @@ def write_object(
     }
     write(directory / "0=ocfl_object_1.1", "ocfl_object_1.1\n")
     last = [id for id in map(embeds, pointer_records) if id in new][-1]
-    for record in pointer_records:
+    for number, record in enumerate(pointer_records, start=1):
         pointer, version = record["content"], embeds(record)
-        name, path = pointer["version"], pointer["path"]
+        name, path = f"v{number}", files[version]
         state = {}
         if version not in empty:
             digest = pointer["digest"].removeprefix("sha512:")
@@ -104,7 +114,7 @@ def write_root_files(root: Path) -> None:
     write(root / "0=ocfl_1.1", "ocfl_1.1\n")
     write(
         root / "ocfl_layout.json",
-        json_file({"extension": LAYOUT, "description": "Mekoria spec v0.1, 7.1"}),
+        json_file({"extension": LAYOUT, "description": "Mekoria spec v0.2, 7.1"}),
     )
     write(
         root / "extensions" / LAYOUT / "config.json",
@@ -176,15 +186,18 @@ def write_bag(
         write_root_files(root)
         destroyed = {r["target_id"] for r in records if r["type"] == "tombstone"}
         new = set(filter(None, map(embeds, records)))
+        so_far = sorted([*earlier, *records], key=lambda record: record["seq"])
+        versions = {r["id"]: r for r in so_far if r["type"] == "version"}
+        files = {id: content_file(version) for id, version in versions.items()}
         objects: dict[str, list[dict]] = {}
-        for record in [*earlier, *records]:
-            if embeds(record):
-                document = record["content"]["ocfl_object"].removeprefix("urn:uuid:")
+        for record in so_far:
+            if version := embeds(record):
+                document = versions[version]["document_id"]
                 objects.setdefault(document, []).append(record)
         gone = empty | (destroyed & new)
         for document, found in objects.items():
             if any(embeds(record) in new for record in found):
-                write_object(root, document, found, new, gone, content)
+                write_object(root, document, found, files, new, gone, content)
 
     label = scope["range"]
     label += ", metadata-only" if scope["content"] == "omitted" else ""
@@ -194,7 +207,7 @@ def write_bag(
         bag / "bag-info.txt",
         f"Bagging-Date: {manifest['created_at'][:10]}\n"
         f"External-Identifier: urn:uuid:{manifest['export_id']}\n"
-        "Mekoria-Spec-Version: 0.1\n"
+        "Mekoria-Spec-Version: 0.2\n"
         f"Mekoria-Cell-Id: {manifest['cell_id']}\n"
         f"Mekoria-Created-At: {manifest['created_at']}\n"
         f"Mekoria-Export-Scope: {label}\n",

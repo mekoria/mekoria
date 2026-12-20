@@ -1,5 +1,5 @@
 {
-  "spec_version": "0.1",
+  "spec_version": "0.2",
   "export_id": "01a278f7-7b00-7271-a70f-7d66ad65e210",
   "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
   "created_at": "2026-12-15T10:00:00+09:00",
@@ -23,6 +23,6 @@
   "tree": {
     "base": 0,
     "size": 15,
-    "root": "sha512:4f7819f25425fa4b346e8fb9bd9755fe6cb7f20555302490f2db85862b4476f592d78a9c8fd4f6412cac1f23b2a5a99eb12f8c0535046da540e74e5ff4fccd90"
+    "root": "sha512:185996a8b8c44cf6bcf0a60c10349e81a9deb80a76e620ff3c8656f149eb59c37b63b8c4bca15cfc1bc8fb95a06294362bee179b062dcf7da0a6372bd05d4bfe"
   }
 }

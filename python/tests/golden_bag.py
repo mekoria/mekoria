@@ -1,4 +1,4 @@
-"""Builds the golden example bag, spec/examples/golden-bag, as spec v0.1 says.
+"""Builds the golden example bag, spec/examples/golden-bag, as spec v0.2 says.
 
 Every build gives the same bytes. Run this after a change to the spec that
 changes the bag, from python/:
@@ -193,7 +193,7 @@ class Cell:
         record = {
             "id": record_id,
             "type": record_type,
-            "spec_version": "0.1",
+            "spec_version": "0.2",
             "cell_id": self.id,
             "occurred_at": times[0],
             "recorded_at": times[1],
@@ -245,22 +245,11 @@ class Cell:
             **fields,
         )
 
-    def embedded(self, document: dict, path: str, data: bytes) -> dict:
-        """Store bytes as the document's next OCFL version and return the pointer."""
-        name = f"urn:uuid:{document['id']}"
-        # A pointer is in a Version or in an `embedded` Event.
-        before = [
-            r for r in self.records if r.get("content", {}).get("ocfl_object") == name
-        ]
+    def embedded(self, data: bytes) -> dict:
+        """Store bytes and return the pointer to them."""
         digest = f"sha512:{sha512(data)}"
         self.content[digest] = data
-        return {
-            "kind": "embedded",
-            "ocfl_object": name,
-            "version": f"v{len(before) + 1}",
-            "path": path,
-            "digest": digest,
-        }
+        return {"kind": "embedded", "digest": digest}
 
     def event(self, source: dict, action: str, key: str, times, **fields) -> dict:
         return self.write(
@@ -280,7 +269,7 @@ def write_records() -> tuple[Cell, dict]:
     drive = cell.source("onedrive", ONEDRIVE, start)
     mail = cell.source("m365_mail", MAILBOX, start)
     git = cell.source("git", REPOSITORY, start)
-    # Two Sources give two Person records for one human (spec open question 4).
+    # Two Sources give two Person records for one human (spec open question 3).
     tanaka = cell.person(drive, "田中 花子", MAILBOX, start)
     sato = cell.person(drive, "佐藤 健", "sato@example.co.jp", start)
     mail_tanaka = cell.person(mail, "田中 花子", MAILBOX, start)
@@ -303,9 +292,7 @@ def write_records() -> tuple[Cell, dict]:
         location="/営業/顧客",
         filename="顧客名簿.csv",
         content=cell.embedded(
-            customers,
-            "顧客名簿.csv",
-            "会社名,担当者\r\n架空商事,山田 太郎\r\n".encode("shift_jis"),
+            "会社名,担当者\r\n架空商事,山田 太郎\r\n".encode("shift_jis")
         ),
     )
 
@@ -340,7 +327,7 @@ def write_records() -> tuple[Cell, dict]:
         labels=confidential,
         location=folder,
         filename=name,
-        content=cell.embedded(quotes, name, quote(120_000, 6)),
+        content=cell.embedded(quote(120_000, 6)),
     )
     cell.event(
         drive,
@@ -362,7 +349,7 @@ def write_records() -> tuple[Cell, dict]:
         "1",
         came,
         location="受信トレイ",
-        content=cell.embedded(message, "message.eml", email()),
+        content=cell.embedded(email()),
     )
     cell.event(
         mail,
@@ -382,7 +369,7 @@ def write_records() -> tuple[Cell, dict]:
         labels=confidential,
         location=folder,
         filename=name,
-        content=cell.embedded(quotes, name, quote(128_000, 4)),
+        content=cell.embedded(quote(128_000, 4)),
         access=[
             {"principal_kind": "user", "principal": MAILBOX, "person_id": tanaka["id"]},
             {"principal_kind": "group", "principal": "sales-managers@example.co.jp"},
@@ -437,7 +424,7 @@ def write_records() -> tuple[Cell, dict]:
         labels=confidential,
         location="送信済みアイテム",
         filename=name,
-        content=cell.embedded(attachment, name, quote(128_000, 4)),
+        content=cell.embedded(quote(128_000, 4)),
     )
     cell.event(
         mail,
@@ -520,7 +507,7 @@ def write_records() -> tuple[Cell, dict]:
     ]:
         content = {"kind": "fingerprint", "digest": f"sha512:{sha512(data)}"}
         if native_id == "3.0":
-            content = cell.embedded(terms, name, data)
+            content = cell.embedded(data)
         version = cell.version(
             terms,
             native_id,
@@ -531,6 +518,44 @@ def write_records() -> tuple[Cell, dict]:
         )
         if native_id == "2.0":
             terms_2 = version
+
+    # A rule takes the Word file for one made from the quote, because both are in one
+    # folder. Tanaka sees the mistake the next day, withdraws the Edge and says why.
+    wrong = cell.write(
+        "edge",
+        uuid5(
+            cell.id,
+            f"edge:derived_from:{version['id']}:{quote_2['id']}:same-folder-order",
+        ),
+        times,
+        relation="derived_from",
+        subject_id=version["id"],
+        object_id=quote_2["id"],
+        evidence=[{"description": "The next file that was written in the folder."}],
+        decided_by={"kind": "rule", "rule": "same-folder-order", "rule_version": "1"},
+    )
+    seen = ("2026-11-12T14:00:00+09:00", "2026-11-12T14:00:01+09:00")
+    withdrawal = cell.write(
+        "event",
+        uuid7(seen[1], "golden withdrawal"),
+        seen,
+        action="relabeled",
+        actor_id=tanaka["id"],
+        target_id=wrong["id"],
+        changes={"set": {"withdrawn": True}},
+    )
+    cell.write(
+        "decision",
+        uuid7("2026-11-12T14:02:00+09:00", "golden withdrawal reason"),
+        (seen[0], "2026-11-12T14:02:00+09:00"),
+        subject_id=withdrawal["id"],
+        statement="取引条件が見積書から作られたという関係を取り下げる。",
+        reason={
+            "kind": "stated",
+            "text": "同じフォルダーにあるだけで、見積書をもとに作ったものではない。",
+            "stated_by": tanaka["id"],
+        },
+    )
 
     # Sato places a hold on the quote, and has the cell copy the second version of
     # the Word file from OneDrive, which no longer has the first one. Later a
@@ -553,7 +578,7 @@ def write_records() -> tuple[Cell, dict]:
         action="embedded",
         actor_id=sato["id"],
         target_id=terms_2["id"],
-        content=cell.embedded(terms, name, second),
+        content=cell.embedded(second),
     )
     cell.write(
         "tombstone",
@@ -573,7 +598,7 @@ def build(bag: Path) -> None:
     created = "2026-12-01T09:00:00+09:00"
     counts = Counter(record["type"] for record in cell.records)
     manifest = {
-        "spec_version": "0.1",
+        "spec_version": "0.2",
         "export_id": uuid7(created, "golden export"),
         "cell_id": cell.id,
         "created_at": created,

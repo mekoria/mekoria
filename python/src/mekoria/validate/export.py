@@ -4,7 +4,7 @@ import os
 from bisect import bisect_right
 from collections.abc import Iterator
 from functools import cached_property
-from itertools import accumulate, zip_longest
+from itertools import zip_longest
 
 from mekoria.bag import MANIFEST, TREE, Bag
 from mekoria.errors import LimitReached, NotIJson, UnsupportedVersion
@@ -42,7 +42,7 @@ class Export:
         """The targets of its Tombstones. Use this when all records are read."""
         return {r["target_id"] for r in self.records if r["type"] == "tombstone"}
 
-    # These three are in the order of seq, and are used when all records are read.
+    # These two are in the order of seq, and are used when all records are read.
 
     @cached_property
     def in_order(self) -> list[dict]:
@@ -54,20 +54,6 @@ class Export:
         """The seq of each record."""
         # JSON has one kind of number, and the schema takes 1.0 for an integer.
         return [int(record["seq"]) for record in self.in_order]
-
-    @cached_property
-    def latest(self) -> list[dict]:
-        """For each record, the first one with the latest recorded_at up to it."""
-        return list(accumulate(self.in_order, lambda *two: max(two, key=_recorded)))
-
-    @cached_property
-    def earliest(self) -> list[dict]:
-        """For each record, the first one with the earliest recorded_at from it on."""
-
-        def earlier(after: dict, record: dict) -> dict:
-            return min(record, after, key=_recorded)
-
-        return list(accumulate(self.in_order[::-1], earlier))[::-1]
 
     def place_of(self, position: int) -> str:
         """Return where the export has the piece that covers a position."""
@@ -92,6 +78,7 @@ class Export:
 
     @cached_property
     def created(self) -> int:
+        """What the cell's clock said. It orders nothing (section 3.5)."""
         return instant(self.run_manifest["created_at"])
 
     @property
@@ -141,10 +128,6 @@ def read_export(path: str | os.PathLike, limits: Limits, report: Recorder) -> Ex
     _read_tree(export, report)
     _check_tree(export, report)
     return export
-
-
-def _recorded(record: dict) -> int:
-    return instant(record["recorded_at"])
 
 
 def _read_manifest(export: Export, report: Recorder) -> None:
@@ -258,7 +241,7 @@ def _check_records(export: Export, report: Recorder) -> None:
 
     manifest = export.manifest
     if manifest is None:
-        checks = ("record-count", "record-cell", "record-time")
+        checks = ("record-count", "record-cell")
         report.skip(checks, export.path, NEEDS_MANIFEST)
         report.skip("id-version", export.path, "export_id: " + NEEDS_MANIFEST)
     else:
@@ -267,19 +250,13 @@ def _check_records(export: Export, report: Recorder) -> None:
                 message = f"{field} is not a version 7 UUID"
                 report.fail("id-version", export.path, MANIFEST, message)
     if not export.complete:
-        checks = (
-            *("record-cell", "record-time", "id-version", "id-name"),
-            *("version-pointer", "edge-ends", "relabel-names"),
-        )
+        checks = ("record-cell", "id-version", "id-name", "edge-ends", "relabel-names")
         report.skip(checks, export.path, UNREADABLE)
 
     for record in export.records:
         if manifest:
             if record["cell_id"] != manifest["cell_id"]:
                 fail("record-cell", record, "its cell_id is not that of the export")
-            if instant(record["recorded_at"]) > export.created:
-                message = "its recorded_at is later than the export's created_at"
-                fail("record-time", record, message)
         for check, message in broken_rules(record):
             fail(check, record, message)
         # The cell_id of the manifest is reported once, above.

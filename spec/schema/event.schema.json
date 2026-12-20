@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/event.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/event.schema.json",
   "title": "Event",
   "description": "Something a person did to a Document or Version, a change to a record's labels, or the copying of a Version's bytes after its record was written. A prov:Activity.",
   "allOf": [

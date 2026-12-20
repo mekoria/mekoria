@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/decision.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/decision.schema.json",
   "title": "Decision",
   "description": "What was decided about a record, and why. A Mekoria extension with no PROV equivalent.",
   "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],

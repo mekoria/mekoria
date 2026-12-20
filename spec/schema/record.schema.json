@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/record.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/record.schema.json",
   "title": "Record",
-  "description": "Any record of spec v0.1. Validates a line of a JSON Lines file without knowing its type in advance.",
+  "description": "Any record of spec v0.2. Validates a line of a JSON Lines file without knowing its type in advance.",
   "type": "object",
   "required": ["type"],
   "oneOf": [

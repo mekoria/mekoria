@@ -1,5 +1,5 @@
 {
-  "spec_version": "0.1",
+  "spec_version": "0.2",
   "export_id": "01a22ee6-b000-7d86-8910-da1ef7180101",
   "cell_id": "01a0f4c2-c400-75dc-8d3a-e7fc39d307e2",
   "created_at": "2026-12-01T09:00:00+09:00",
@@ -12,15 +12,15 @@
     "source": 3,
     "document": 6,
     "version": 9,
-    "edge": 2,
-    "event": 7,
+    "edge": 3,
+    "event": 8,
     "person": 4,
-    "decision": 2,
+    "decision": 3,
     "tombstone": 1
   },
   "tree": {
     "base": 0,
-    "size": 34,
-    "root": "sha512:161ca1741ec92b51663317e1c08d2ed97b162d8ced84625accdd3c364a06a6e49ebe3ab7b4c9962c8a9d6483e22705bf0902d51f3180c0d8ab6c2a46cef3d2aa"
+    "size": 37,
+    "root": "sha512:6ede55f86a836410ebe0193b5daa128dd3db642b4d50de3c7f27285e47f47b33f3f7591068f15b9df8b4c7e518a2b6671cbef3c04d8f0d4780f93eb465410a2a"
   }
 }

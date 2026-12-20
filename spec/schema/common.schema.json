@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/common.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/common.schema.json",
   "title": "Mekoria common definitions",
-  "description": "Definitions shared by every record type in spec v0.1.",
+  "description": "Definitions shared by every record type in spec v0.2.",
   "$defs": {
     "uuid": {
       "description": "A UUID in lowercase canonical form. Version 5 for records made by software, version 7 for records made by a person.",
@@ -39,13 +39,34 @@
     "label_name": {
       "description": "The name of a label: a defined label, or x- followed by lowercase letters, digits, hyphens or underscores.",
       "type": "string",
-      "pattern": "^(confidentiality|retention|hold|x-[a-z0-9][a-z0-9_-]*)$",
+      "pattern": "^(confidentiality|retention|hold|withdrawn|x-[a-z0-9][a-z0-9_-]*)$",
       "not": { "pattern": "\\n" }
     },
     "text": {
       "description": "A string with at least one character, kept as the source gives it (spec section 2).",
       "type": "string",
       "minLength": 1
+    },
+    "content_file": {
+      "description": "The name of a content file in an export (spec section 7.3): one that Linux, macOS, Windows and BagIt tools accept. No field of a record or of manifest.json has this form. The limit of 255 bytes in UTF-8 is checked here as 255 characters only.",
+      "$ref": "#/$defs/text",
+      "maxLength": 255,
+      "not": {
+        "anyOf": [
+          {
+            "description": "A control character, a line separator, a character that a file system reserves, or %, which BagIt tools do not write alike.",
+            "pattern": "[\u0000-\u001f\u007f\u0085\u2028\u2029\"*/:<>?\\\\|%]"
+          },
+          {
+            "description": "A space of any width or a dot at the end. This also excludes . and ..",
+            "pattern": "[ .\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]$"
+          },
+          {
+            "description": "A Windows device name, alone or before a dot, also with spaces before the dot.",
+            "pattern": "^([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Nn][Ii][Nn]\\$|[Cc][Oo][Nn][Oo][Uu][Tt]\\$|[Cc][Oo][Mm][1-9¹²³]|[Ll][Pp][Tt][1-9¹²³]) *(\\.|$)"
+          }
+        ]
+      }
     },
     "labels": {
       "description": "Labels that policy acts on. Custom labels start with x-.",
@@ -76,6 +97,10 @@
           "items": { "$ref": "#/$defs/text" },
           "minItems": 1,
           "uniqueItems": true
+        },
+        "withdrawn": {
+          "description": "The claim of the record is wrong. Only a relabeled event sets it, on an Edge, a Decision or another Event. A record never has it in its own labels.",
+          "const": true
         }
       },
       "patternProperties": {
@@ -120,14 +145,14 @@
             "tombstone"
           ]
         },
-        "spec_version": { "const": "0.1" },
+        "spec_version": { "const": "0.2" },
         "cell_id": { "$ref": "#/$defs/uuid" },
         "occurred_at": {
           "description": "When the thing the record describes happened or came to exist, as the source reports it. If the source does not, the latest time that it can be.",
           "$ref": "#/$defs/timestamp"
         },
         "recorded_at": {
-          "description": "When the cell wrote the record.",
+          "description": "When the cell wrote the record, as its clock said. It does not give the order of the records.",
           "$ref": "#/$defs/timestamp"
         },
         "seq": {
@@ -136,7 +161,11 @@
           "minimum": 0
         },
         "salt": { "$ref": "#/$defs/salt" },
-        "labels": { "$ref": "#/$defs/labels" }
+        "labels": {
+          "description": "The labels the record was written with. The withdrawn label is not allowed here.",
+          "$ref": "#/$defs/labels",
+          "not": { "required": ["withdrawn"] }
+        }
       },
       "required": [
         "id",

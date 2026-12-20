@@ -101,9 +101,9 @@ def _add_validate(commands) -> None:
         "validate",
         help="check one or more exports against the spec",
         description=(
-            "Check one or more exports against spec v0.1. Give all the exports "
-            "you have of one cell together, so that each can be checked against "
-            "the others."
+            f"Check one or more exports against spec v{schema.SPEC_VERSION}. Give all "
+            "the exports you have of one cell together, so that each can be checked "
+            "against the others."
         ),
         epilog=(
             "Exit status: 0 if the exports are valid, 1 if a check failed, 3 if no "

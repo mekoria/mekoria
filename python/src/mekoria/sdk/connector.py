@@ -14,27 +14,17 @@ from typing import Any, ClassVar
 from mekoria import ids
 from mekoria.export import Export, Series, series_in, write_export
 from mekoria.export.directory import SPOOL
-from mekoria.models import (
-    Document,
-    Embedded,
-    Event,
-    Record,
-    Source,
-    Version,
-    read_record,
-)
+from mekoria.models import Document, Embedded, Record, Source, Version, read_record
 from mekoria.sdk.found import Content as Content  # Version 0.1.0a2 has it here.
 from mekoria.sdk.found import (
     Draft,
     FoundVersion,
     Skipped,
-    embedded_pointer,
     make_drafts,
     read_content,
 )
-from mekoria.values import Limits, instant, timestamp
+from mekoria.values import Limits, timestamp
 
-_UNIX_EPOCH = instant("1970-01-01T00:00:00Z")
 _CURSORS = ".cursors"
 
 
@@ -204,48 +194,17 @@ class _Writing:
         self.limits = limits
         self.known: set[str] = set()
         """The ids of the Sources, the Documents and the Versions of the cell."""
-        self.numbers: dict[str, int] = {}
-        """The number of embedded Versions of each Document that has one, without
-        those that the Events of `unread` embed."""
-        self.unread = series
-        """The series, until its Events are read."""
         self.contents: dict[str, bytes | os.PathLike] = {}
         self.skipped: list[Skipped] = []
         self.seq = 0
         """The position of the next record in the cell's record tree."""
-        now = time.time_ns()
         if series is not None:
             self.seq = series.next_seq
-            # Later than the last export, also if the clock went back
-            # (section 3.5).
-            now = max(now, instant(series.cut) - _UNIX_EPOCH + 1)
             for kind in (Source, Document, Version):
-                for record in series.records(kind):
-                    self._add(record)
-        self.now = timestamp(now)
+                self.known.update(record.id for record in series.records(kind))
+        # What the clock says, also if it is before the last export (section 3.5).
+        self.now = timestamp(time.time_ns())
         """The recorded_at of every record, and the created_at of the export."""
-
-    def _add(self, record: Record) -> None:
-        self.known.add(record.id)
-        if isinstance(record, Version):
-            self._count(record)
-
-    def _count(self, record: Version | Event) -> None:
-        if isinstance(record.content, Embedded):
-            document = record.content.document_id
-            self.numbers[document] = self.numbers.get(document, 0) + 1
-
-    def _next_number(self, document: str) -> int:
-        """Return the number of the next OCFL version of a Document.
-
-        The first call reads the Events. A cell can have many, and a run that
-        finds nothing new does not need them.
-        """
-        if self.unread is not None:
-            for event in self.unread.records(Event):
-                self._count(event)
-            self.unread = None
-        return self.numbers.get(document, 0) + 1
 
     def content(self, version: Version) -> bytes | os.PathLike:
         return self.contents[version.id]
@@ -255,7 +214,6 @@ class _Writing:
         # The series is read with these limits in the next run.
         read_record(record.to_json().encode("utf-8"), self.limits)
         self.seq += 1
-        self._add(record)
         return record
 
     def records(self, found: Iterable[FoundVersion]) -> Iterator[Record]:
@@ -289,8 +247,7 @@ class _Writing:
         if isinstance(digest, OSError):
             return digest
         self.contents[version] = kept
-        number = self._next_number(document)
-        return embedded_pointer(document, number, one.filename, digest)
+        return Embedded(digest=digest)
 
 
 def cursor_text(cursor: Any) -> str:

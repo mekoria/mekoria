@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/tree.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/tree.schema.json",
   "title": "Tree line",
   "description": "One line of data/tree.jsonl in an export: the hash of a node of the cell's record tree that covers no record in the export.",
   "type": "object",

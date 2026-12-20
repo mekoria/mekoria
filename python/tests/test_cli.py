@@ -249,9 +249,9 @@ def test_inspect_shows_the_golden_bag(capsys):
   created at  2026-12-01T09:00:00+09:00
   range       full
   content     included
-  records     3 source, 6 document, 9 version, 2 edge, 7 event, 4 person, \
-2 decision, 1 tombstone
-  tree size   34
+  records     3 source, 6 document, 9 version, 3 edge, 8 event, 4 person, \
+3 decision, 1 tombstone
+  tree size   37
   tree root   {root}
 
 Sources:
@@ -275,7 +275,7 @@ def test_inspect_counts_what_the_exports_hold(seed, tmp_path, capsys):
             shown = found.pop("exports")
             assert [one.pop("checkpoint") for one in shown] == [
                 {
-                    "spec_version": "0.1",
+                    "spec_version": "0.2",
                     "cell_id": one.manifest["cell_id"],
                     "created_at": one.manifest["created_at"],
                     "size": len(one.cell_records),
@@ -395,27 +395,31 @@ def test_inspect_shows_a_filtered_export(tmp_path, capsys):
     version = cell.version(cell.document(source, "1"), "1")
     cell.event(person, version, {"confidentiality": "restricted"})
     cell.event(person, version)
-    export = cell.export(keep=lambda r: "confidentiality" not in r["labels"])
 
-    assert main(["inspect", str(export.path)]) == 0
-    out = capsys.readouterr().out
-    root = export.manifest["tree"]["root"]
-    assert (
-        f"""
-  content     omitted, records only
+    def is_public(record: dict) -> bool:
+        return "confidentiality" not in record["labels"]
+
+    for content, shown in ((False, "omitted, records only"), (True, "included")):
+        export = cell.export(keep=is_public, content=content)
+        assert main(["inspect", str(export.path)]) == 0
+        out = capsys.readouterr().out
+        root = export.manifest["tree"]["root"]
+        assert (
+            f"""
+  content     {shown}
   left out    1 record: "restricted records"
   records     1 source, 1 document, 1 version, 1 event, 1 person
   tree size   6
   tree root   {root}
 """
-        in out
-    )
+            in out
+        )
 
     # An incremental one counts only those that it covers.
     cell.clock += DAY
     for labels in ({"confidentiality": "restricted"}, None):
         cell.event(person, version, labels)
-    later = cell.export(export, keep=lambda r: "confidentiality" not in r["labels"])
+    later = cell.export(export, keep=is_public)
     assert main(["inspect", str(later.path)]) == 0
     out = capsys.readouterr().out
     assert '  left out    1 record: "restricted records"\n' in out

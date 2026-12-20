@@ -41,6 +41,16 @@ def validator(name: str) -> Draft202012Validator:
     )
 
 
+def is_content_file(name: str) -> bool:
+    """Spec section 7.3: tell whether an export can have a content file of this name."""
+    common = SCHEMAS["common.schema.json"]["$id"]
+    form = Draft202012Validator(
+        {"$ref": f"{common}#/$defs/content_file"}, registry=REGISTRY
+    )
+    # The schema counts characters.
+    return form.is_valid(name) and len(name.encode("utf-8")) <= 255
+
+
 def example(record_type: str) -> dict:
     path = SPEC / "examples" / f"{record_type}.json"
     return json.loads(path.read_text(encoding="utf-8"))

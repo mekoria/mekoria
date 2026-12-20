@@ -1,4 +1,4 @@
-"""The record types of spec v0.1 as Pydantic models.
+"""The record types of spec v0.2 as Pydantic models.
 
 A model takes the values that the record's JSON Schema accepts and that follow the
 rules of the spec for one record. The rules that compare records need
@@ -41,7 +41,6 @@ from mekoria.values import (
     Limits,
     canonical,
     check_i_json,
-    instant,
     is_real_date,
     parse,
 )
@@ -78,13 +77,6 @@ __all__ = [
 _UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 _UUID_V7 = _UUID.replace("[57]", "7")
 _CUSTOM_LABEL = re.compile("x-[a-z0-9][a-z0-9_-]*")
-# The names that section 7.3 forbids for a file in the content.
-_BAD_FILE_NAME = re.compile(
-    r'[\x00-\x1f\x7f\x85\u2028\u2029"*/:<>?\\|%]'
-    r"|[ .\xa0\u1680\u2000-\u200a\u202f\u205f\u3000]\Z"
-    r"|\A(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|\Z)",
-    re.IGNORECASE | re.ASCII,
-)
 
 
 def _text(value: str) -> str:
@@ -95,12 +87,6 @@ def _text(value: str) -> str:
 def _timestamp(value: str) -> str:
     if value.startswith("0000") or not is_real_date(value):
         raise ValueError("it names a date that does not exist")
-    return value
-
-
-def _file_name(value: str) -> str:
-    if _BAD_FILE_NAME.search(value):
-        raise ValueError("not every system accepts it as a file name")
     return value
 
 
@@ -151,6 +137,12 @@ def _distinct(values: tuple) -> tuple:
     return values
 
 
+def _true(value: bool) -> bool:
+    if not value:
+        raise ValueError("it can only be true")
+    return value
+
+
 def _whole(value: Any) -> Any:
     # JSON has one kind of number, and the schemas take 1.0 for an integer.
     if isinstance(value, float) and value.is_integer():
@@ -178,7 +170,8 @@ Salt = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 Name = Annotated[str, Field(pattern="^[a-z][a-z0-9_]*$")]
 Text = Annotated[str, Field(min_length=1), AfterValidator(_text)]
 LabelName = Annotated[
-    str, Field(pattern="^(confidentiality|retention|hold|x-[a-z0-9][a-z0-9_-]*)$")
+    str,
+    Field(pattern="^(confidentiality|retention|hold|withdrawn|x-[a-z0-9][a-z0-9_-]*)$"),
 ]
 Uri = Annotated[
     str,
@@ -365,6 +358,10 @@ class Labels(_Object):
     hold: (
         Annotated[tuple[Text, ...], _ARRAY, _FILLED, AfterValidator(_distinct)] | None
     ) = None
+    # Literal[True] takes the number 1 too.
+    withdrawn: Annotated[bool, AfterValidator(_true)] | None = None
+    """True if the claim of the record is wrong. Only a `relabeled` Event gives a
+    record this label, so no record is written with it."""
 
     # Pydantic's own ways to get a custom label give the value, not a copy. The value
     # can be a list or a dict, and changing it would change the record's hash.
@@ -426,7 +423,7 @@ class Record(_Object):
 
     id: Uuid
     type: str
-    spec_version: Literal["0.1"] = "0.1"
+    spec_version: Literal["0.2"] = "0.2"
     cell_id: CellId
     occurred_at: Timestamp
     recorded_at: Timestamp
@@ -459,6 +456,8 @@ class Record(_Object):
     def _check_rules(self) -> Self:
         if self.labels.hold and not self._can_be_held:
             raise ValueError("only a Version or a Document can have a hold label")
+        if self.labels.withdrawn:
+            raise ValueError("only a relabeled Event can give the label withdrawn")
         record = self.to_dict()
         broken = [message for _, message in broken_rules(record)]
         for path, target in references(record):
@@ -504,18 +503,14 @@ class Document(Record):
 
 
 class Embedded(_Object):
-    """A pointer to bytes in the cell's OCFL store (section 4.3)."""
+    """The digest of bytes that the cell keeps (section 4.3).
+
+    It does not say where they are. `content_path` of an `Export` or a `Series`
+    gives the file that an export has them in.
+    """
 
     kind: Literal["embedded"] = "embedded"
-    ocfl_object: Annotated[str, Field(pattern=f"^urn:uuid:{_UUID}$")]
-    version: Annotated[str, Field(pattern="^v[1-9][0-9]*$")]
-    path: Annotated[Text, AfterValidator(_file_name)]
     digest: Digest
-
-    @property
-    def document_id(self) -> str:
-        """The Document whose OCFL object has the bytes."""
-        return self.ocfl_object.removeprefix("urn:uuid:")
 
 
 class Referenced(_Object):
@@ -720,12 +715,6 @@ class Tombstone(Record):
     method: Literal["key_deleted", "content_purged"]
     actor_id: Uuid
     policy: Policy
-
-    @model_validator(mode="after")
-    def _check_times(self) -> Self:
-        if instant(self.occurred_at) > instant(self.recorded_at):
-            raise ValueError("its occurred_at is later than its recorded_at")
-        return self
 
 
 MODELS: dict[Any, type[Record]] = {

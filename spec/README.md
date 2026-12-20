@@ -1,7 +1,9 @@
 # Mekoria spec
 
-The open format. Version 0.1 defines the record types, the export, the content
-layer and the checks a validator makes. Encryption is not specified.
+The open format. It defines the record types, the export, the content layer and
+the checks a validator makes. Encryption is not specified. The files here are a
+draft of version 0.2. The published version is
+[0.1](https://github.com/mekoria/mekoria/tree/spec-v0.1/spec).
 
 | File | Contents |
 |---|---|
@@ -13,7 +15,9 @@ layer and the checks a validator makes. Encryption is not specified.
 
 The tests in [`../python/tests/`](../python/tests/) whose names start with
 `test_spec_` check the schemas, the context and the vocabulary against the
-examples, and the validation tables of `spec.md` against the schemas.
+examples. They also compare `spec.md` with the schemas: the fields and the types in
+its tables of fields, the values that these tables list, the Events that it shows,
+and its rules for file names.
 
 ## Versioning
 

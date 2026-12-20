@@ -8,9 +8,9 @@ from itertools import pairwise
 from typing import NamedTuple
 
 from mekoria.bag import MANIFEST
-from mekoria.rules import references, target_types
+from mekoria.rules import can_be_withdrawn, references, target_types
 from mekoria.tree import roots, to_text
-from mekoria.validate.checkpoint import Checkpoint, disagreements
+from mekoria.validate.checkpoint import Checkpoint, disagreement
 from mekoria.validate.export import UNREADABLE, Export
 from mekoria.validate.report import CHECKS, Recorder
 from mekoria.values import instant
@@ -30,7 +30,8 @@ class Pointer(NamedTuple):
     """The effective content pointer of a Version (section 4.3)."""
 
     version_id: str
-    document_id: str
+    version: dict | None
+    """The Version. None if the run has only the `embedded` Event that targets it."""
     content: dict
     record: dict
     """The pointer record: the Version, or the `embedded` Event that targets it."""
@@ -44,6 +45,9 @@ class Run:
     has_right_tree: bool = False
     """Whether no check of the record tree failed, and those of each export alone
     were made."""
+    has_right_order: bool = False
+    """Whether tree-seq did not fail. If some records could not be read, it can still
+    not be made."""
     held: dict[str, dict] = field(default_factory=dict)
     """Every record of the run by its id."""
     place: dict[str, int] = field(default_factory=dict)
@@ -64,12 +68,11 @@ class Run:
 
     @cached_property
     def in_order(self) -> list[tuple[Export, dict]]:
-        """Each record and its export, in the order of seq. Of two with the same
-        seq, which is an error, the one with the earlier recorded_at is first."""
+        """Each record and its export, in the order of seq."""
         found = [
             (export, record) for export in self.exports for record in export.records
         ]
-        found.sort(key=lambda one: (one[1]["seq"], instant(one[1]["recorded_at"])))
+        found.sort(key=lambda one: one[1]["seq"])
         return found
 
     @cached_property
@@ -95,13 +98,10 @@ class Run:
                 record = version
                 if version["content"]["kind"] != "embedded":
                     record = self._embedded.get(version["id"], version)
-                content, document = record["content"], version["document_id"]
-                yield Pointer(version["id"], document, content, record)
+                yield Pointer(version["id"], version, record["content"], record)
         for target, event in self._embedded.items():
             if target not in self.held:
-                content = event["content"]
-                document = content["ocfl_object"].removeprefix("urn:uuid:")
-                yield Pointer(target, document, content, event)
+                yield Pointer(target, None, event["content"], event)
 
     def holder(self, pointer: Pointer) -> Export:
         """Return the export that holds the pointer record."""
@@ -111,6 +111,12 @@ class Run:
     def not_whole(self) -> str:
         first = self.exports[0]
         return f"the run is not whole: it does not have export {first.previous_id}"
+
+    def why_no_order(self) -> str | None:
+        """Say why a check that follows the records in their order is not made."""
+        if not self.has_right_order:
+            return "it needs tree-seq"
+        return None if self.is_complete else UNREADABLE
 
     def why_unknown(self) -> str | None:
         """Say why a record that the run does not hold can still exist."""
@@ -140,14 +146,12 @@ def check_run(
     for position, export in enumerate(exports):
         _check_references(run, position, export, report)
     _check_pointers(run, report)
-    _check_version_numbers(run, report)
     _check_checkpoints(run, checkpoints, report)
     run.has_right_tree = all(
         export.pieces is not None
         and not any(report.has_failed(check, export.path) for check in _TREE_CHECKS)
         for export in exports
     )
-    _check_tombstone_times(run, report)
     _check_changes(run, report)
     return run
 
@@ -169,12 +173,12 @@ def _index(run: Run, report: Recorder) -> None:
 def _check_series(run: Run, report: Recorder) -> None:
     first = run.exports[0]
     if not run.is_whole:
-        checks = ("tree-base", "series-cell", "series-scope", "series-time")
+        checks = ("tree-base", "series-cell", "series-scope")
         report.skip(checks, first.path, run.not_whole)
     for before, export in zip(run.exports, run.exports[1:], strict=False):
 
-        def fail(check: str, message: str, where: str = MANIFEST, export=export):
-            report.fail(check, export.path, where, message)
+        def fail(check: str, message: str, export=export):
+            report.fail(check, export.path, MANIFEST, message)
 
         new, old = export.run_manifest, before.run_manifest
         if export.base != before.size:
@@ -192,17 +196,6 @@ def _check_series(run: Run, report: Recorder) -> None:
             fail("series-scope", "one of it and the export before has a filter")
         if export.has_content != before.has_content:
             fail("series-scope", "its content differs from that of the export before")
-        if export.created < before.created:
-            fail("series-time", "its created_at is earlier than the export before")
-        elif export.created == before.created and export.size != before.size:
-            message = "its created_at is that of the export before, and its tree.size"
-            fail("series-time", f"{message} is not")
-        for record in export.records:
-            if instant(record["recorded_at"]) <= before.created:
-                message = "its recorded_at is not later than the export before"
-                fail("series-time", message, record["id"])
-        if not export.complete:
-            report.skip("series-time", export.path, UNREADABLE)
 
 
 def _check_references(
@@ -210,8 +203,7 @@ def _check_references(
 ) -> None:
     """Make the checks of the fields that name a record. It needs _check_order."""
     unknown = run.why_unknown()
-    in_order = not _has_wrong_order(run, report)
-    if not in_order:
+    if not run.has_right_order:
         report.skip("reference-order", export.path, "it needs tree-seq")
     for record in (export.run_manifest | {"type": "manifest"}, *export.records):
         where = record.get("id", MANIFEST)
@@ -239,7 +231,7 @@ def _check_references(
                 if found["type"] not in target_types(record, path):
                     message = f"{path} names a record of type {found['type']}"
                     report.fail("reference-type", export.path, where, message)
-                if in_order and found["seq"] >= seq:
+                if run.has_right_order and found["seq"] >= seq:
                     message = f"{path} names {target}, which does not come before"
                     report.fail("reference-order", export.path, where, message)
         parent = _parent(record)
@@ -258,73 +250,20 @@ def _check_references(
 def _check_pointers(run: Run, report: Recorder) -> None:
     """Compare the pointer of each `embedded` Event with the target."""
     for export in run.exports:
-
-        def fail(event: dict, message: str, export=export) -> None:
-            report.fail("version-pointer", export.path, event["id"], message)
-
+        if not export.complete:
+            report.skip("version-pointer", export.path, UNREADABLE)
         for event in export.records:
             if event.get("action") != "embedded":
                 continue
-            target, content = run.held.get(event["target_id"]), event["content"]
+            target = run.held.get(event["target_id"])
             if target is None:
                 _skip_absent(run, export, "version-pointer", report)
             elif target["type"] != "version":
                 reason = "it needs reference-type"
                 report.skip("version-pointer", export.path, reason)
-            else:
-                if content["ocfl_object"] != f"urn:uuid:{target['document_id']}":
-                    message = "its ocfl_object does not name the Document of its target"
-                    fail(event, message)
-                if content["digest"] != target["content"]["digest"]:
-                    fail(event, "its digest is not that of its target's content")
-
-
-def embedded_versions(run: Run) -> dict[str, list[Pointer]]:
-    """Return the pointers of the embedded Versions of each Document id, by OCFL
-    version number."""
-    found = defaultdict(list)
-    for pointer in run.pointers():
-        if pointer.content["kind"] == "embedded":
-            found[pointer.document_id].append(pointer)
-    for pointers in found.values():
-        pointers.sort(key=lambda pointer: number_of(pointer.content["version"]))
-    return found
-
-
-def number_of(name: str) -> tuple[int, str]:
-    """Return a key that sorts OCFL version names by number, of any length."""
-    return len(name), name
-
-
-def _check_version_numbers(run: Run, report: Recorder) -> None:
-    for document, pointers in embedded_versions(run).items():
-        names = [pointer.content["version"] for pointer in pointers]
-
-        def fail(pointer: Pointer, message: str) -> None:
-            export, where = run.holder(pointer), pointer.record["id"]
-            report.fail("version-numbers", export.path, where, message)
-
-        for before, pointer in pairwise(pointers):
-            if before.content["version"] == pointer.content["version"]:
-                fail(pointer, "another Version of its Document has its OCFL version")
-            elif pointer.record["seq"] < before.record["seq"]:
-                fail(pointer, "its seq is lower than that of the OCFL version before")
-        if run.is_filtered:
-            continue
-        unknown = run.why_unknown()
-        if unknown and (document not in run.held or not run.is_complete):
-            first = run.holder(pointers[0])
-            report.skip("version-numbers", first.path, unknown)
-            continue
-        for number, pointer in enumerate(pointers, start=1):
-            if names[number - 1] != f"v{number}":
-                if len(set(names)) == len(names):
-                    fail(pointer, f"its Document has no Version for v{number}")
-                break
-
-
-def _has_wrong_order(run: Run, report: Recorder) -> bool:
-    return any(report.has_failed("tree-seq", export.path) for export in run.exports)
+            elif event["content"]["digest"] != target["content"]["digest"]:
+                message = "its digest is not that of its target's content"
+                report.fail("version-pointer", export.path, event["id"], message)
 
 
 def _check_order(run: Run, report: Recorder) -> None:
@@ -334,22 +273,9 @@ def _check_order(run: Run, report: Recorder) -> None:
         if before is not export and one["seq"] == record["seq"]:
             message = f"{one['id']} of another export has its seq"
             report.fail("tree-seq", export.path, record["id"], message)
-    if _has_wrong_order(run, report):
-        for export in run.exports:
-            report.skip("tree-time", export.path, "it needs tree-seq")
-        return
-    last: dict | None = None  # The latest one so far.
-    for export, record in run.in_order:
-        if last and instant(record["recorded_at"]) < instant(last["recorded_at"]):
-            message = f"its recorded_at is earlier than that of {last['id']}"
-            report.fail("tree-time", export.path, record["id"], message)
-        else:
-            last = record
-    for export in run.exports:
-        if not export.complete:
-            report.skip("tree-time", export.path, UNREADABLE)
-    if not run.is_whole:
-        report.skip("tree-time", run.exports[0].path, run.not_whole)
+    run.has_right_order = not any(
+        report.has_failed("tree-seq", export.path) for export in run.exports
+    )
 
 
 def _check_checkpoints(
@@ -365,9 +291,9 @@ def _check_checkpoints(
         asked = {checkpoint.size for checkpoint in chosen}
         known = {} if export.pieces is None else roots(export.pieces, asked)
         for checkpoint in chosen:
-            for where, message in disagreements(export, checkpoint, known):
+            if message := disagreement(checkpoint, known):
                 message = f"{message} (its created_at is {checkpoint.created_at})"
-                report.fail("tree-checkpoint", export.path, where, message)
+                report.fail("tree-checkpoint", export.path, MANIFEST, message)
         if not export.complete:
             report.skip("tree-checkpoint", export.path, UNREADABLE)
         sizes |= asked
@@ -392,25 +318,10 @@ def _skip_absent(run: Run, export: Export, checks, report: Recorder) -> None:
     # In a whole filtered run the check counts as made (section 8.1).
 
 
-def _check_tombstone_times(run: Run, report: Recorder) -> None:
-    for export in run.exports:
-        if not export.complete:
-            report.skip("tombstone-time", export.path, UNREADABLE)
-        for record in export.records:
-            if record["type"] != "tombstone":
-                continue
-            if instant(record["occurred_at"]) > instant(record["recorded_at"]):
-                message = "its occurred_at is later than its recorded_at"
-                report.fail("tombstone-time", export.path, record["id"], message)
-
-
 def _check_changes(run: Run, report: Recorder) -> None:
     """Follow the labels, the pointers and the Tombstones in the order of seq, and
     check what depends on them."""
-    reason = None if run.is_complete else UNREADABLE
-    if _has_wrong_order(run, report):
-        reason = "it needs tree-seq"
-    if reason:
+    if reason := run.why_no_order():
         for export in run.exports:
             report.skip(_ORDER_CHECKS, export.path, reason)
         return
@@ -441,6 +352,12 @@ def _check_changes(run: Run, report: Recorder) -> None:
                 for name in record["changes"].get("unset", []):
                     now.pop(name, None)
                 now.update(record["changes"].get("set", {}))
+    # Only an Event sets this label, so `changed` has every record that has it.
+    for id, now in changed.items():
+        if "withdrawn" in now:
+            export = run.exports[run.place[id]]
+            message = f"the claim of this {run.held[id]['type']} is wrong"
+            report.note("record-withdrawn", export.path, id, message)
 
 
 def _check_relabel(
@@ -449,10 +366,16 @@ def _check_relabel(
     if target is None:
         _skip_absent(run, export, "relabel-target", report)
         return
-    holds = "hold" in event["changes"].get("set", {})
-    if holds and target["type"] not in ("version", "document"):
-        message = f"it gives a hold to a record of type {target['type']}"
+
+    def fail(message: str) -> None:
         report.fail("relabel-target", export.path, event["id"], message)
+
+    given = event["changes"].get("set", {})
+    if "hold" in given and target["type"] not in ("version", "document"):
+        fail(f"it gives a hold to a record of type {target['type']}")
+    if "withdrawn" in given and not can_be_withdrawn(target):
+        action = f" with the action {target['action']}" if "action" in target else ""
+        fail(f"it withdraws a record of type {target['type']}{action}")
 
 
 def _check_embedded(

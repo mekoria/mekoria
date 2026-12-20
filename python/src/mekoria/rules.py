@@ -57,6 +57,14 @@ def target_types(record: dict, path: str) -> tuple[str, ...]:
     return REFERENCES[record["type"]][path]
 
 
+def can_be_withdrawn(record: dict) -> bool:
+    """Tell whether a `relabeled` Event can give a record the label `withdrawn`
+    (section 3.4)."""
+    if record["type"] == "event":
+        return record["action"] not in ("relabeled", "embedded")
+    return record["type"] in ("edge", "decision")
+
+
 def _values(node: dict, path: list[str]) -> Iterator[str]:
     """Yield the values that a path such as `access[].person_id` leads to."""
     name, rest = path[0].removesuffix("[]"), path[1:]
@@ -80,15 +88,6 @@ def broken_rules(record: dict) -> Iterator[tuple[str, str]]:
     if record["type"] == "tombstone" and record["id"][14] != "7":
         if record["policy"]["kind"] == "deletion_request":
             yield "id-version", "its id is not a version 7 UUID"
-    # The content of a Version, or that of an embedded Event.
-    pointer = record.get("content", {})
-    if pointer.get("kind") == "embedded":
-        # The Document of an Event's target is not in the Event.
-        document = record.get("document_id")
-        if document and pointer["ocfl_object"] != f"urn:uuid:{document}":
-            yield "version-pointer", "its ocfl_object does not name its Document"
-        if len(pointer["path"].encode("utf-8")) > 255:
-            yield "version-pointer", "its path is longer than 255 bytes"
     if record["type"] == "edge" and record["subject_id"] == record["object_id"]:
         yield "edge-ends", "its subject_id and object_id are the same"
     if record["type"] == "event" and "changes" in record:

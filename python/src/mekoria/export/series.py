@@ -1,7 +1,7 @@
 """Reads a full export and the incremental exports that build on it as one."""
 
 import os
-from bisect import bisect_left
+from bisect import bisect_right
 from collections.abc import Iterable, Iterator
 from itertools import pairwise
 from pathlib import Path
@@ -11,7 +11,7 @@ from mekoria.bag import MANIFEST
 from mekoria.errors import ContentUnavailable, ExportError
 from mekoria.export.reader import ContentState, Export, Once, Pointer, R
 from mekoria.models import Embedded, Event, Labels, Record, Version
-from mekoria.values import Limits, instant
+from mekoria.values import Limits
 
 _REMOVED = object()
 """The value of a label that an Event removed. A label can be null."""
@@ -50,9 +50,8 @@ class Series:
 
     The labels of a record, and the pointer and the state of a Version's content,
     are those at the end of the last export given. Reading checks what `Export`
-    does, and that each record is later than the export before its own. It does not
-    check the record tree, or compare one record with another. `mekoria.validate`
-    does.
+    does. It does not check the record tree, or compare one record with another.
+    `mekoria.validate` does.
 
     Raises ValueError if the exports are not those of one whole series, and what
     `Export` raises.
@@ -67,15 +66,12 @@ class Series:
         self.exports: tuple[Export, ...] = _in_order(
             [Export(path, self._limits) for path in paths]
         )
-        """The exports, the full one first.
-
-        Each one also refuses a record that is not later than the export before.
-        """
-        self._times = [instant(one.manifest.created_at) for one in self.exports]
-        for position, (before, export) in enumerate(pairwise(self.exports)):
+        """The exports, the full one first."""
+        self._sizes = [one.manifest.tree.size for one in self.exports]
+        """The `tree.size` of each export, which is never lower than that before."""
+        for before, export in pairwise(self.exports):
             if message := export.manifest.cannot_follow(before.manifest):
                 raise ExportError(f"{export.path / MANIFEST}: {message}")
-            export._after = self._times[position]
         self._once = Once()
 
     def __repr__(self) -> str:
@@ -92,14 +88,6 @@ class Series:
     def cell_id(self) -> str:
         """The cell that wrote the exports."""
         return self.exports[0].manifest.cell_id
-
-    @property
-    def cut(self) -> str:
-        """The `created_at` of the last export.
-
-        The next export covers the records with a later `recorded_at`.
-        """
-        return self.exports[-1].manifest.created_at
 
     @property
     def next_seq(self) -> int:
@@ -127,7 +115,8 @@ class Series:
         """Yield the records of one type, such as `Version`, or all of them.
 
         A record has the labels that it was written with. `labels` gives those
-        that it has now. This raises what `Export.records` raises.
+        that it has now, and with them whether it is withdrawn. This raises what
+        `Export.records` raises.
         """
         found = [export.records(kind) for export in self.exports]
         return (record for records in found for record in records)
@@ -138,6 +127,10 @@ class Series:
         They are the labels that it was written with and the changes of every
         `relabeled` Event that targets it, in the order of their `seq`. The first
         call reads the Events.
+
+        If `withdrawn` is True, the claim of the record is wrong. Do not use the
+        record for an answer or for another claim, and if you show it, say that it
+        is withdrawn.
 
         Raises ValueError if the series does not hold the record, ExportError if
         two `relabeled` Events have the same `seq`, and what `records` raises.
@@ -164,10 +157,10 @@ class Series:
 
     def _holder(self, record: Record) -> Export:
         """Return the export that has a record."""
-        # The first one that was not written before the record. Export checks that
-        # its records are later than the export before.
-        position = bisect_left(self._times, instant(record.recorded_at))
-        if position == len(self._times) or not self.exports[position]._holds(record):
+        # The first one that covers its position. Export checks that its records are
+        # at positions that it covers.
+        position = bisect_right(self._sizes, record.seq)
+        if position == len(self._sizes) or not self.exports[position]._holds(record):
             raise ValueError(f"the series does not hold this {record.type} {record.id}")
         return self.exports[position]
 
@@ -201,7 +194,8 @@ class Series:
         """Return the file with a Version's content, or None if there is none.
 
         This does not check the bytes or the Tombstones. `content_state` does.
-        Raises what `pointer` raises.
+        Raises what `pointer` raises, and ExportError if the inventory that says
+        where the file is cannot be read.
         """
         export, pointer = self._pointer(version)
         return export._content_path(version, pointer)
@@ -220,7 +214,7 @@ class Series:
         """Return the content of a Version of the series.
 
         Raises ContentUnavailable if its state is not *verified*, and what
-        `pointer` raises.
+        `content_path` raises.
         """
         export, pointer = self._pointer(version)
         data = None

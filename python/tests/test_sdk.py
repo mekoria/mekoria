@@ -26,7 +26,7 @@ from mekoria.models import AccessEntry, Document, Labels, Record, Source, Versio
 from mekoria.sdk import Connector, FoundVersion, RunResult, Skipped
 from mekoria.sdk.fs import FsConnector, encode_name
 from mekoria.validate import validate
-from mekoria.values import instant, timestamp
+from mekoria.values import instant, sha512, timestamp
 
 CELL = "0193d5a0-0000-7000-8000-000000000001"
 EARLY = "2026-11-06T17:02:31+09:00"
@@ -88,6 +88,12 @@ def read(directory: Path) -> Series:
     return series
 
 
+def place_of(held: Export | Series, version: Version) -> str:
+    """Return the path of a content file in its OCFL object."""
+    path = held.content_path(version)
+    return path.relative_to(path.parents[2]).as_posix()
+
+
 def by_type(records) -> dict[str, list[Record]]:
     sorted_records: dict[str, list[Record]] = {}
     for record in records:
@@ -137,17 +143,12 @@ def test_the_first_run_writes_a_full_export(tmp_path):
     assert first.occurred_at == EARLY
     assert first.labels.to_dict() == {"confidentiality": "internal"}
     assert first.access == access
-    assert first.content.to_dict() == {
-        "kind": "embedded",
-        "ocfl_object": f"urn:uuid:{documents['d1'].id}",
-        "version": "v1",
-        "path": "見積書.txt",
-        "digest": first.content.digest,
-    }
+    assert first.content.to_dict() == {"kind": "embedded", "digest": sha512(b"one")}
+    assert place_of(export, first) == "v1/content/見積書.txt"
     assert export.read_content(first) == b"one"
     assert versions["7"].filename is None
     assert versions["7"].access is None
-    assert versions["7"].content.path == "content"
+    assert place_of(export, versions["7"]) == "v1/content/content"
     assert versions["7"].labels.to_dict() == {}
     assert export.read_content(versions["7"]) == b"two"
     # Every record has the time of the run, and so has the export.
@@ -197,12 +198,16 @@ def test_a_later_run_writes_what_is_new(tmp_path):
     series = read(tmp_path)
     document = ids.document_id(ids.source_id(CELL, "box", "sales"), "d1")
     contents = {
-        version.content.version: series.read_content(version)
+        place_of(series, version): series.read_content(version)
         for version in series.records(Version)
         if version.document_id == document
     }
     # The version that the cell had is as it was, and the numbers go on.
-    assert contents == {"v1": b"one", "v2": b"second", "v3": b"fourth"}
+    assert contents == {
+        "v1/content/content": b"one",
+        "v2/content/content": b"second",
+        "v3/content/content": b"fourth",
+    }
     assert run(connector, tmp_path) is None
     assert len(exports_in(tmp_path)) == 2
 
@@ -230,7 +235,8 @@ def test_the_numbers_go_on_after_a_version_that_was_embedded_later(
     export = run(connector, root)
     assert validate(exports_in(root)).result == "valid"
     [new] = export.records(Version)
-    assert (new.native_id, new.content.version) == ("2", "v2")
+    assert new.native_id == "2"
+    assert place_of(export, new) == "v2/content/content"
     series = read(root)
     assert {series.read_content(v) for v in series.records(Version)} == {
         b"one",
@@ -362,7 +368,7 @@ def test_a_name_that_cannot_be_a_path(name, tmp_path):
     export = run(connector, tmp_path, cell_id=CELL)
     [version] = export.records(Version)
     assert version.filename == (name or None)
-    assert version.content.path == "content"
+    assert place_of(export, version) == "v1/content/content"
     assert validate([export.path]).result == "valid"
 
 
@@ -370,8 +376,9 @@ def test_a_name_that_cannot_be_a_path(name, tmp_path):
 def test_a_name_that_is_a_path(name, tmp_path):
     connector = Fixed()
     connector.found = [found(filename=name)]
-    [version] = run(connector, tmp_path, cell_id=CELL).records(Version)
-    assert version.content.path == name
+    export = run(connector, tmp_path, cell_id=CELL)
+    [version] = export.records(Version)
+    assert place_of(export, version) == f"v1/content/{name}"
 
 
 def test_what_is_found_cannot_be_changed():
@@ -837,18 +844,24 @@ def test_a_cursor_of_other_exports_is_not_used(tmp_path):
 # The clock
 
 
-def test_records_are_later_than_the_last_export(tmp_path, monkeypatch):
+def test_a_clock_that_steps_back(tmp_path, monkeypatch):
+    """A run writes what the clock says, and seq gives the order (section 3.5)."""
     connector = Fixed()
     first = run(connector, tmp_path, cell_id=CELL)
-    cut = instant(first.manifest.created_at)
-    monkeypatch.setattr(time, "time_ns", lambda: 10**18)
-    for number in (1, 2):
-        connector.found = [found(version=str(number))]
+    for number in (2, 1):
+        monkeypatch.setattr(time, "time_ns", lambda now=number * 10**17: now)
+        connector.found = [found(version=str(number), content=b"%d" % number)]
         export = run(connector, tmp_path)
-        assert instant(export.manifest.created_at) == cut + number
+        created = instant(export.manifest.created_at)
+        assert created == EPOCH + number * 10**17
+        assert created < instant(first.manifest.created_at)
         times = {instant(record.recorded_at) for record in export.records()}
-        assert times == {cut + number}
-    read(tmp_path)
+        assert times == {created}
+    series = read(tmp_path)
+    assert {v.native_id: place_of(series, v) for v in series.records(Version)} == {
+        "2": "v1/content/content",
+        "1": "v2/content/content",
+    }
 
 
 # The connector for a folder
@@ -893,14 +906,14 @@ def test_a_folder(tmp_path):
         "a.txt",
     )
     assert plain.occurred_at == timestamp(day) == "2026-11-06T08:02:31Z"
-    assert plain.content.path == "a.txt"
+    assert place_of(first, plain) == "v1/content/a.txt"
     assert (quote.native_id, quote.location, quote.filename) == (
         f"{day + 123_456_700}:5",
         "/営業/2026",
         "見積書 100%25.txt",
     )
     assert quote.occurred_at == "2026-11-06T08:02:31.1234567Z"
-    assert quote.content.path == "content"
+    assert place_of(first, quote) == "v1/content/content"
     assert first.read_content(quote) == b"quote"
 
     assert run(connector, exports) is None
@@ -910,7 +923,7 @@ def test_a_folder(tmp_path):
     second = run(connector, exports)
     series = read(exports)
     changed = {
-        (document.native_id, version.native_id, version.content.version)
+        (document.native_id, version.native_id, place_of(second, version)[:2])
         for version in second.records(Version)
         for document in series.records(Document)
         if document.id == version.document_id
@@ -1156,6 +1169,6 @@ def test_a_name_that_is_not_utf_8(tmp_path):
     # Windows has half of a UTF-16 pair there, and no byte.
     expected = "report%ED%B2%80.txt" if os.name == "nt" else "report%80.txt"
     assert version.filename == expected
-    assert version.content.path == "content"
+    assert place_of(export, version) == "v1/content/content"
     assert export.read_content(version) == b"data"
     assert validate([export.path]).result == "valid"

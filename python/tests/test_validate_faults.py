@@ -14,12 +14,13 @@ from types import SimpleNamespace
 import pytest
 from bag_writer import json_file, json_line, seal, sha512, write, write_inventory
 from fault_places import PLACES
-from honest_cell import DAY, HOUR, HonestCell, timestamp
+from honest_cell import DAY, HonestCell, timestamp
 from spec_support import DIGEST, RECORD_TYPES, leaf_hash, tree_lines, tree_root
 
 from mekoria.validate import CHECKS, Limits, validate
 
 FAULTS = []
+OCFL_CHECKS = {name for name in CHECKS if name.startswith("ocfl-")}
 
 
 def fault(*checks: str):
@@ -247,7 +248,7 @@ def bag_info_disagrees(s):
 @fault("bag-info")
 def bag_info_repeats_a_label(s):
     paths = series(s)
-    line = b"Mekoria-Spec-Version: 0.1\n"
+    line = b"Mekoria-Spec-Version: 0.2\n"
     change_file(paths[0], "bag-info.txt", lambda data: data + line)
     return paths
 
@@ -259,7 +260,7 @@ def bag_info_with_a_value_on_two_lines(s):
     change_file(
         path,
         "bag-info.txt",
-        lambda data: data.replace(b"metadata-only, filt", b"metadata-only,\n filt"),
+        lambda data: data.replace(b"full, filtered", b"full,\n filtered"),
     )
     return [path]
 
@@ -333,7 +334,7 @@ def manifest_repeats_a_name(s):
     change_file(
         path,
         "data/manifest.json",
-        lambda data: data.replace(b"{", b'{"spec_version": "0.1",', 1),
+        lambda data: data.replace(b"{", b'{"spec_version": "0.2",', 1),
     )
     return [path]
 
@@ -408,17 +409,9 @@ def record_of_another_cell(s):
     return series(s, lambda: s.decision.update(cell_id=other))
 
 
-@fault("record-time")
-def record_later_than_its_export(s):
-    time = timestamp(30 * DAY)
-    return series(s, lambda: s.sent.update(recorded_at=time))
-
-
 def write_again(s, record: dict) -> None:
-    """Write a record at the next position, with the time of the last one."""
-    time = s.sent["recorded_at"]
-    again = record | {"seq": len(s.cell.records), "recorded_at": time}
-    s.cell.records["again"] = again
+    """Write a record at the next position."""
+    s.cell.records["again"] = record | {"seq": len(s.cell.records)}
 
 
 @fault("record-id-unique")
@@ -484,31 +477,18 @@ def document_with_the_name_of_another(s):
     return [s.cell.export().path]
 
 
-@fault("version-pointer")
-def pointer_to_another_object(s):
-    s.quote_1["content"]["ocfl_object"] = f"urn:uuid:{s.prices['id']}"
+@fault("record-schema")
+def pointer_with_an_ocfl_version(s):
+    """A pointer had one in version 0.1 of the spec."""
+    s.quote_1["content"]["version"] = "v1"
     return [s.cell.export(content=False).path]
 
 
-@fault("version-numbers")
-def first_version_is_v2(s):
-    s.quote_1["content"]["version"] = "v2"
-    return [s.cell.export(content=False).path]
-
-
-@fault("version-numbers")
-def two_versions_are_v1(s):
-    later(s)
-    s.quote_2["content"]["version"] = "v1"
-    return [s.cell.export(content=False).path]
-
-
-@fault("version-numbers")
-def version_numbers_go_back(s):
-    later(s)
-    s.quote_1["content"]["version"] = "v2"
-    s.quote_2["content"]["version"] = "v1"
-    return [s.cell.export(content=False).path]
+@fault("record-schema")
+def record_written_with_the_label_withdrawn(s):
+    """Only a relabeled Event can set it (section 3.4)."""
+    s.cell.decision(s.quote_1, s.sato)["labels"] = {"withdrawn": True}
+    return [s.cell.export().path]
 
 
 @fault("edge-ends")
@@ -535,12 +515,6 @@ def person_named_by_the_second_identifier(s):
         source_id=s.source["id"],
     )
     return [s.cell.export().path]
-
-
-@fault("version-pointer")
-def path_of_256_bytes(s):
-    s.cell.version(s.quote, "2", path="é" * 128)
-    return [s.cell.export(content=False).path]
 
 
 # References
@@ -683,10 +657,12 @@ def seq_after_the_last_position(s):
     return [s.cell.export().path]
 
 
-@fault("tree-seq", "tree-omitted", "version-numbers")
+@fault("tree-seq", "tree-omitted")
 def seq_before_the_base(s):
-    """It is the place of a Version in the cell, and no time is compared with it."""
-    return series(s, lambda: s.quote_2.update(seq=0))
+    first = s.cell.export(content=False)
+    later(s)
+    s.quote_2["seq"] = 0
+    return [first.path, s.cell.export(first, content=False).path]
 
 
 @fault("tree-omitted")
@@ -705,7 +681,7 @@ def record_left_out_with_no_filter(s):
     change_file(
         path,
         "bag-info.txt",
-        lambda data: data.replace(b"metadata-only, filtered", b"metadata-only"),
+        lambda data: data.replace(b"full, filtered", b"full"),
     )
     return [path]
 
@@ -801,7 +777,7 @@ def later_export_starts_too_late(s):
     return [first.path, export_from(s, first, 9)]
 
 
-@fault("tree-base", "tree-seq", "record-id-unique", "series-time")
+@fault("tree-base", "tree-seq", "record-id-unique")
 def later_export_starts_too_early(s):
     first = s.cell.export()
     s.cell.clock += DAY
@@ -813,25 +789,6 @@ def later_export_starts_too_early(s):
 def cell_changed_a_record_after_the_first_export(s):
     """Neither export is wrong alone."""
     return series(s, lambda: s.tanaka.update(display_name="田中"))
-
-
-@fault("tree-time")
-def times_go_back(s):
-    later(s)
-    s.cell.latest -= HOUR
-    s.cell.clock -= HOUR
-    s.cell.event(s.tanaka, s.quote_1)
-    s.cell.latest += HOUR
-    return [s.cell.export().path]
-
-
-@fault("tree-time")
-def two_times_before_a_later_one(s):
-    for name, hours in (("late", 10), ("early", 5), ("middle", 7)):
-        s.cell.latest = s.cell.clock = DAY + hours * HOUR
-        setattr(s, name, s.cell.event(s.tanaka, s.quote_1))
-    s.cell.clock += DAY
-    return [s.cell.export().path]
 
 
 # Labels and Tombstones
@@ -847,6 +804,31 @@ def label_set_and_unset(s):
 def relabel_gives_a_person_a_hold(s):
     s.cell.relabel(s.sato, s.tanaka, {"hold": ["LH-1"]})
     return [s.cell.export().path]
+
+
+@fault("relabel-target")
+def relabel_withdraws_a_version(s):
+    s.cell.relabel(s.sato, s.quote_1, {"withdrawn": True})
+    return [s.cell.export().path]
+
+
+@fault("relabel-target")
+def relabel_withdraws_a_relabeled_event(s):
+    """A claim that it made is taken back with another relabeled Event."""
+    event = s.cell.relabel(s.sato, s.quote_1, {"x-team": "営業"})
+    s.again = s.cell.relabel(s.sato, event, {"withdrawn": True})
+    return [s.cell.export().path]
+
+
+@fault("relabel-target")
+def relabel_withdraws_an_embedded_event(s):
+    s.again = s.cell.relabel(s.sato, embed(s), {"withdrawn": True})
+    return [s.cell.export().path]
+
+
+@fault("relabel-target")
+def relabel_withdraws_a_record_of_an_earlier_export(s):
+    return series(s, lambda: s.cell.relabel(s.sato, s.quote_1, {"withdrawn": True}))
 
 
 @fault("reference-order")
@@ -917,7 +899,6 @@ def two_embedded_events_for_one_version(s):
     embed(s)
     other = s.cell.records["again"] = copy.deepcopy(s.embedded)
     other["id"] = s.cell.uuid5(s.cell.id, "event:embedded:again")
-    other["content"]["version"] = "v3"
     s.again = other
     s.cell.renumber()
     s.cell.labels["again"] = s.cell.labels[other["id"]] = {}
@@ -933,48 +914,20 @@ def embedded_event_with_version_7(s):
 
 
 @fault("version-pointer")
-def embedded_event_points_to_another_object(s):
-    embed(s)["content"]["ocfl_object"] = f"urn:uuid:{s.prices['id']}"
-    return [s.cell.export(content=False).path]
-
-
-@fault("version-pointer")
 def embedded_event_with_another_digest(s):
     s.draft = s.cell.version(s.quote, "draft", b"another", kind="fingerprint")
     return series(s, lambda: embed(s, s.draft))
 
 
-@fault("version-pointer")
-def embedded_event_with_a_path_of_256_bytes(s):
-    embed(s)["content"]["path"] = "é" * 128
-    return [s.cell.export(content=False).path]
-
-
-@fault("version-numbers")
-def embedded_event_skips_a_number(s):
-    embed(s)["content"]["version"] = "v3"
-    return [s.cell.export(content=False).path]
-
-
-@fault("version-numbers")
-def embedded_event_with_the_number_of_a_later_version(s):
-    embed(s)
-    later(s)
-    s.embedded["content"]["version"] = "v3"
-    s.quote_2["content"]["version"] = "v2"
-    return [s.cell.export(content=False).path]
-
-
 @fault("reference-found")
 def embedded_event_names_nothing(s):
-    version_id = s.cell.uuid5(s.quote["id"], "version:other")
-    embed(s, {"id": version_id, "document_id": s.quote["id"]})
-    return [s.cell.export().path]
+    embed(s, {"id": s.cell.uuid5(s.quote["id"], "version:other")})
+    return [s.cell.export(content=False).path]
 
 
 @fault("reference-type")
 def embedded_event_for_a_document(s):
-    embed(s, {"id": s.quote["id"], "document_id": s.quote["id"]})
+    embed(s, s.quote)
     return [s.cell.export(content=False).path]
 
 
@@ -990,7 +943,7 @@ def filter_leaves_out_the_target_of_an_embedded_event(s):
 def content_embedded_later_is_gone(s):
     s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
     paths = series(s, lambda: embed(s, s.draft))
-    (object_of(paths[1], s.quote) / "v3/content/後で.txt").unlink()
+    (object_of(paths[1], s.quote) / "v3/content/見積書.txt").unlink()
     seal(paths[1])
     return paths
 
@@ -1012,7 +965,6 @@ def later_inventory_with_the_time_of_a_version_embedded_later(s):
     """The export with the Event is right, and nothing is reported on it."""
     embed(s)
     s.embedded["recorded_at"] = timestamp(s.cell.clock + 1)
-    s.cell.clock = s.cell.latest = s.cell.clock + 1
     paths = series(s)
     time = s.draft["recorded_at"]
     change_inventories(
@@ -1021,8 +973,9 @@ def later_inventory_with_the_time_of_a_version_embedded_later(s):
     return paths
 
 
-@fault("ocfl-inventory")
+@fault("ocfl-versions")
 def later_inventory_with_the_id_of_an_embedded_event(s):
+    """A reader finds the file with the first export, which is right."""
     embed(s)
     paths = series(s)
     change_inventories(
@@ -1033,9 +986,22 @@ def later_inventory_with_the_id_of_an_embedded_event(s):
     return paths
 
 
-@fault("ocfl-inventory")
+@fault("ocfl-versions", "content-missing")
+def inventory_with_another_message_and_a_run_without_the_version(s):
+    """The Event gives the id of its Version, and no inventory has it."""
+    s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
+    path = series(s, lambda: embed(s, s.draft))[1]
+    change_inventories(
+        path,
+        s.quote,
+        lambda value: value["versions"]["v3"].update(message=s.embedded["id"]),
+    )
+    return [path]
+
+
+@fault("ocfl-versions", "content-missing")
 def inventory_with_the_id_of_an_embedded_event(s):
-    """The message must be the id of the Version."""
+    """The message must be the id of the Version: a reader finds the file by it."""
     embed(s)
     path = s.cell.export().path
     change_inventories(
@@ -1044,15 +1010,6 @@ def inventory_with_the_id_of_an_embedded_event(s):
         lambda value: value["versions"]["v2"].update(message=s.embedded["id"]),
     )
     return [path]
-
-
-@fault("tombstone-time")
-def tombstone_occurred_after_it_was_recorded(s):
-    s.cell.clock += HOUR
-    tombstone = s.cell.destroy(s.sato, s.quote_1)
-    tombstone["occurred_at"] = timestamp(s.cell.clock + HOUR)
-    s.cell.clock += 2 * HOUR
-    return [s.cell.export().path]
 
 
 @fault("reference-order")
@@ -1140,8 +1097,8 @@ def content_destroyed_too_early(s):
 
 @fault("tombstone-early")
 def content_destroyed_too_early_and_recorded_in_time(s):
+    until = s.cell.clock = s.cell.until["lists-30d"]
     tombstone = s.cell.destroy(s.sato, s.prices_1, retention=True)
-    until = s.cell.until["lists-30d"]
     assert tombstone["occurred_at"] == tombstone["recorded_at"] == timestamp(until)
     tombstone["occurred_at"] = timestamp(until - 1)
     return [s.cell.export().path]
@@ -1176,22 +1133,11 @@ def content_left_out_later(s):
     return [first.path, s.cell.export(first, content=False).path]
 
 
-@fault("series-time")
-def record_not_later_than_the_export_before(s):
+@fault("series-scope")
+def filter_in_a_later_export_only(s):
     first = s.cell.export()
-    s.cell.cut = -1
-    s.cell.decision(s.quote_1, s.sato)
-    s.cell.clock += DAY
-    return [first.path, s.cell.export(first).path]
-
-
-@fault("series-time")
-def more_records_at_the_time_of_the_export_before(s):
-    """The filter left the new records out, so only tree.size shows them."""
-    first = s.cell.export(keep=lambda record: True)
     later(s)
-    s.cell.clock = s.cell.latest = first.created
-    return [first.path, s.cell.export(first, keep=lambda record: False).path]
+    return [first.path, s.cell.export(first, keep=lambda record: True).path]
 
 
 # The content
@@ -1252,13 +1198,93 @@ def inventory_with_fixity(s):
     return paths
 
 
-@fault("ocfl-inventory")
+@fault("ocfl-versions", "content-missing")
 def inventory_with_another_message(s):
     paths = series(s)
     change_inventories(
         paths[0], s.prices, lambda value: value["versions"]["v1"].update(message="x")
     )
     return paths
+
+
+def exchange(inventory: dict, *names: str) -> None:
+    """Exchange two messages of an inventory."""
+    one, other = (inventory["versions"][name] for name in names)
+    one["message"], other["message"] = other["message"], one["message"]
+
+
+@fault("ocfl-versions", "content-corrupt")
+def inventory_with_two_messages_in_the_wrong_order(s):
+    """Each names a Version of the Document, so a reader finds the other file."""
+    later(s)
+    path = s.cell.export().path
+    change_inventories(path, s.quote, lambda value: exchange(value, "v1", "v2"))
+    return [path]
+
+
+@fault("ocfl-versions", "ocfl-inventory", "ocfl-state")
+def object_with_its_versions_in_the_wrong_order(s):
+    """Each has its own message and bytes, so a reader finds the right files."""
+    later(s)
+    other = copy.deepcopy(s.cell)
+    one, two = (other.records[version["id"]] for version in (s.quote_1, s.quote_2))
+    one["seq"], two["seq"] = two["seq"], one["seq"]
+    return with_the_quote_of(s, other)
+
+
+@fault("ocfl-versions", "content-missing")
+def two_versions_with_one_message(s):
+    later(s)
+    path = s.cell.export().path
+    change_inventories(
+        path,
+        s.quote,
+        lambda value: value["versions"]["v2"].update(message=s.quote_1["id"]),
+    )
+    return [path]
+
+
+def rename(inventory: dict, version: str, name: str) -> None:
+    """Give the file of an OCFL version another name in an inventory."""
+    [digest] = inventory["versions"][version]["state"]
+    inventory["versions"][version]["state"][digest] = [name]
+    inventory["manifest"][digest] = [f"{version}/content/{name}"]
+
+
+def with_a_file_called(s, name: str) -> list[Path]:
+    """Give the content file of a Version another name in its object."""
+    path = s.cell.export().path
+    change_inventories(path, s.prices, lambda value: rename(value, "v1", name))
+    [file] = (object_of(path, s.prices) / "v1/content").iterdir()
+    file.rename(file.with_name(name))
+    seal(path)
+    return [path]
+
+
+@fault("ocfl-state")
+def content_file_with_another_name_than_the_filename(s):
+    """The name must be the filename or content (section 7.3)."""
+    return with_a_file_called(s, "other.txt")
+
+
+@fault("ocfl-state")
+def content_file_with_a_filename_that_is_not_allowed(s):
+    """BagIt writes % as %25 in a manifest, so only the name itself is wrong."""
+    s.prices_1["filename"] = "50%.txt"
+    [path] = with_a_file_called(s, "50%.txt")
+    change_tag_file(path, "manifest-sha512.txt", "/50%", "/50%25")
+    return [path]
+
+
+@fault("ocfl-inventory")
+def inventory_with_a_time_written_in_another_way(s):
+    """It is the same time, and not the same characters (section 7.2)."""
+    time = s.quote_1["recorded_at"].replace("+09:00", ".0+09:00")
+    path = s.cell.export().path
+    change_inventories(
+        path, s.quote, lambda value: value["versions"]["v1"].update(created=time)
+    )
+    return [path]
 
 
 @fault("ocfl-inventory")
@@ -1455,10 +1481,8 @@ def last_version_without_its_record(s):
     return [path]
 
 
-@fault(
-    "version-numbers", "ocfl-versions", "ocfl-layout", "ocfl-inventory", "ocfl-valid"
-)
-def wrong_inventories_before_versions_without_their_records(s):
+@fault("ocfl-versions", "ocfl-layout", "ocfl-inventory", "ocfl-valid")
+def wrong_inventories_before_a_version_without_its_record(s):
     """v1 is not the last with a record, and v4 is, but it is empty."""
     versions = [s.cell.version(s.quote, str(n), b"quote %d" % n) for n in range(2, 6)]
     s.cell.destroy(s.sato, versions[2])
@@ -1466,7 +1490,17 @@ def wrong_inventories_before_versions_without_their_records(s):
     with_inventory_of(s, path, "v1")
     without_inventory_of(s, [path], 0, "v4")
     (object_of(path, s.quote) / "v4").rmdir()
-    without_records_of(s, path, versions[0], versions[3])
+    without_records_of(s, path, versions[3])
+    return [path]
+
+
+@fault("ocfl-versions", "ocfl-layout", "ocfl-state")
+def version_without_its_record_before_another(s):
+    """The records give the number v2 to the Version that the object has as v3."""
+    s.quote_2 = s.cell.version(s.quote, "2", b"quote 2")
+    s.quote_3 = s.cell.version(s.quote, "3", b"quote 3")
+    path = s.cell.export().path
+    without_records_of(s, path, s.quote_2)
     return [path]
 
 
@@ -1510,7 +1544,7 @@ def later_export_without_the_inventory_digest(s):
     return without_object_file(s, "inventory.json.sha512")
 
 
-@fault("ocfl-layout", "ocfl-valid", "ocfl-versions")
+@fault("ocfl-layout", "ocfl-valid", "ocfl-versions", "content-missing")
 def later_export_without_the_inventory(s):
     return without_object_file(s, "inventory.json")
 
@@ -1549,7 +1583,7 @@ def earlier_export_with_the_inventory_of_the_later_one(s):
     return paths
 
 
-@fault("ocfl-layout")
+@fault("ocfl-layout", "content-missing")
 def earlier_export_with_an_inventory_before_its_last_version(s):
     later(s)
     first = s.cell.export()
@@ -1606,10 +1640,7 @@ def three_exports(s) -> list[Path]:
 
 
 def rename_content(inventory: dict) -> None:
-    """Give the file of v1 another name, in its state and in the manifest."""
-    [digest] = inventory["versions"]["v1"]["state"]
-    inventory["versions"]["v1"]["state"][digest] = ["renamed"]
-    inventory["manifest"][digest] = ["v1/content/renamed"]
+    rename(inventory, "v1", "renamed")
 
 
 @fault("ocfl-valid", "ocfl-state")
@@ -1695,18 +1726,13 @@ def two_inventories_with_different_wrong_times(s):
     return paths
 
 
-@fault("ocfl-valid", "ocfl-state", "ocfl-inventory")
+@fault("ocfl-valid", "ocfl-state", "ocfl-inventory", "content-missing")
 def two_inventories_that_rename_content_differently(s):
     paths = series(s)
     for path, name in zip(paths, ("one", "two"), strict=True):
-
-        def change(inventory, name=name):
-            rename_content(inventory)
-            [digest] = inventory["versions"]["v1"]["state"]
-            inventory["versions"]["v1"]["state"][digest] = [name]
-            inventory["manifest"][digest] = [f"v1/content/{name}"]
-
-        change_inventories(path, s.quote, change)
+        change_inventories(
+            path, s.quote, lambda own, name=name: rename(own, "v1", name)
+        )
     return paths
 
 
@@ -1724,7 +1750,7 @@ def two_inventories_that_list_different_missing_files(s):
     return paths
 
 
-@fault("ocfl-valid", "ocfl-versions", "ocfl-layout")
+@fault("ocfl-valid", "ocfl-versions", "ocfl-layout", "content-missing")
 def last_of_three_inventories_is_the_first_one(s):
     paths = three_exports(s)
     for name in ("inventory.json", "inventory.json.sha512"):
@@ -1931,15 +1957,6 @@ def filtered_run_given_first_has_another_hash(s):
     return [filtered(s, *range(12)), whole.path]
 
 
-@fault("cell-checkpoint")
-def last_record_is_gone_from_a_later_run(s):
-    s.decision = s.cell.decision(s.quote_1, s.sato)
-    first = s.cell.export()
-    del s.cell.records[s.decision["id"]]
-    s.cell.clock += DAY
-    return [first.path, s.cell.export().path]
-
-
 @fault("cell-record", "cell-tree", "cell-checkpoint")
 def record_before_the_last_is_gone_from_a_later_run(s):
     """The records after it have other positions."""
@@ -1964,23 +1981,6 @@ def tree_forks(s):
     return paths
 
 
-@fault("cell-checkpoint")
-def last_records_are_gone_from_a_later_run(s):
-    other = copy.deepcopy(s.cell)
-    later(s)
-    other.clock += 2 * DAY
-    other.random.seed(1)
-    return [s.cell.export().path, other.export().path]
-
-
-@fault("cell-checkpoint")
-def run_lacks_a_record_that_another_left_out_at_the_same_time(s):
-    event = s.cell.event(s.sato, s.quote_1)
-    path = filtered(s, event["seq"])
-    del s.cell.records[event["id"]]
-    return [path, s.cell.export(content=False).path]
-
-
 @fault("cell-filter-kept")
 def filter_hides_a_relabel(s):
     event = s.cell.relabel(s.sato, s.quote, {"confidentiality": "restricted"})
@@ -1990,33 +1990,31 @@ def filter_hides_a_relabel(s):
     return [whole.path, path]
 
 
+def filter_hides(s, record: dict, content: bool) -> list[Path]:
+    whole = s.cell.export()
+    path = s.cell.export(keep=lambda record: True, content=content).path
+    leave_out(s, path, record)
+    return [whole.path, path]
+
+
 @fault("cell-filter-kept")
 def filter_hides_a_tombstone(s):
-    tombstone = s.cell.destroy(s.sato, s.quote_1)
-    whole = s.cell.export()
-    path = s.cell.export(keep=lambda record: True).path
-    leave_out(s, path, tombstone)
-    return [whole.path, path]
+    return filter_hides(s, s.cell.destroy(s.sato, s.quote_1), content=False)
+
+
+@fault("cell-filter-kept", "content-missing", "ocfl-state")
+def filter_hides_a_tombstone_in_an_export_with_content(s):
+    return filter_hides(s, s.cell.destroy(s.sato, s.quote_1), content=True)
 
 
 @fault("cell-filter-kept")
 def filter_hides_an_embedded_event(s):
-    event = embed(s)
-    whole = s.cell.export()
-    path = s.cell.export(keep=lambda record: True).path
-    leave_out(s, path, event)
-    return [whole.path, path]
+    return filter_hides(s, embed(s), content=False)
 
 
-@fault("cell-checkpoint")
-def record_that_only_a_run_that_is_not_whole_has(s):
-    first = s.cell.export()
-    s.cell.clock += DAY
-    s.decision = s.cell.decision(s.quote_1, s.sato)
-    second = s.cell.export(first)
-    del s.cell.records[s.decision["id"]]
-    s.cell.clock += DAY
-    return [second.path, s.cell.export().path]
+@fault("cell-filter-kept", "ocfl-versions", "ocfl-layout")
+def filter_hides_an_embedded_event_in_an_export_with_content(s):
+    return filter_hides(s, embed(s), content=True)
 
 
 @fault("record-id-unique")
@@ -2027,16 +2025,6 @@ def later_event_with_the_id_of_an_earlier_one(s):
     event = s.cell.event(s.sato, s.quote_1)
     event["id"] = records_of(first.path)[7]["id"]
     return [first.path, s.cell.export().path]
-
-
-@fault("cell-destroyed")
-def content_destroyed_before_an_export_that_lacks_the_tombstone(s):
-    first = s.cell.export()
-    occurred = s.cell.clock
-    s.cell.clock += HOUR
-    tombstone = s.cell.destroy(s.sato, s.quote_1)
-    tombstone["occurred_at"] = timestamp(occurred)
-    return [first.path, s.cell.export(first).path]
 
 
 @pytest.mark.parametrize(("function", "checks"), FAULTS)
@@ -2117,9 +2105,7 @@ def test_checks_not_made_on_a_tombstone_for_another_type(tmp_path):
 
     assert "reference-type" in {one.name for one in report.failed}
     skipped = {one.name for one in report.not_made if "reference-type" in one.reason}
-    assert {name for name in CHECKS if name.startswith("tombstone-")} == (
-        skipped | {"tombstone-time"}
-    )
+    assert {name for name in CHECKS if name.startswith("tombstone-")} == skipped
 
 
 def test_checks_not_made_on_an_object_under_another_one(tmp_path):
@@ -2130,7 +2116,18 @@ def test_checks_not_made_on_an_object_under_another_one(tmp_path):
     skipped = [one for one in validate(paths).not_made if s.prices["id"] in one.reason]
 
     assert {one.export for one in skipped} == {str(paths[0])}
-    assert "ocfl-state" in {one.name for one in skipped}
+    assert {one.name for one in skipped} == OCFL_CHECKS
+
+
+def test_checks_not_made_on_content_that_a_part_of_the_run_has(tmp_path):
+    paths = content_left_out_later(scene(tmp_path))
+
+    report = validate(paths)
+
+    assert {one.reason for one in report.not_made} == {"it needs series-scope"}
+    for path in paths:
+        skipped = {one.name for one in report.not_made if one.export == str(path)}
+        assert skipped == OCFL_CHECKS
 
 
 def test_inventories_are_compared_if_a_record_cannot_be_read(tmp_path):

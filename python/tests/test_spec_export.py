@@ -91,8 +91,9 @@ def test_manifest_rejects_an_unknown_field(section):
     assert not valid("manifest", found)
 
 
-def test_manifest_spec_version_must_be_0_1():
-    assert not valid("manifest", manifest(spec_version="0.2"))
+def test_manifest_spec_version_must_be_0_2():
+    assert manifest()["spec_version"] == "0.2"
+    assert not valid("manifest", manifest(spec_version="0.1"))
 
 
 def test_incremental_export_names_the_export_it_builds_on():
@@ -164,25 +165,16 @@ def test_only_an_incremental_export_starts_after_position_0():
     assert valid("manifest", incremental)
 
 
-def test_filtered_export_holds_records_only():
-    assert "filter" in manifest()["scope"]
-    assert not valid("manifest", manifest_with("scope", content="included"))
-
-
-def test_filtered_incremental_export_holds_records_only():
-    incremental = manifest_with(
-        "scope", range="incremental", previous_export_id=UUID_V7, content="included"
-    )
-    assert not valid("manifest", incremental)
-    incremental["scope"]["content"] = "omitted"
-    assert valid("manifest", incremental)
-
-
-def test_unfiltered_incremental_export_may_include_content():
-    incremental = manifest_with(
-        "scope", range="incremental", previous_export_id=UUID_V7, content="included"
-    )
-    del incremental["scope"]["filter"]
+@pytest.mark.parametrize("content", ["included", "omitted"])
+@pytest.mark.parametrize("filtered", [True, False])
+def test_every_kind_of_export_may_include_content(content, filtered):
+    full = manifest_with("scope", content=content)
+    assert "filter" in full["scope"]
+    if not filtered:
+        del full["scope"]["filter"]
+    assert valid("manifest", full)
+    incremental = copy.deepcopy(full)
+    incremental["scope"].update(range="incremental", previous_export_id=UUID_V7)
     assert valid("manifest", incremental)
 
 
@@ -215,7 +207,7 @@ def test_tree_line_rejects_a_malformed_line(fields):
 
 
 CHECKPOINT = {
-    "spec_version": "0.1",
+    "spec_version": "0.2",
     "cell_id": UUID_V7,
     "created_at": "2026-12-15T10:00:00+09:00",
     "size": 15,
@@ -230,7 +222,7 @@ def test_checkpoint_has_exactly_its_five_fields():
         partial = {key: value for key, value in CHECKPOINT.items() if key != field}
         assert not valid("checkpoint", partial)
     for wrong in (
-        {"spec_version": "0.2"},
+        {"spec_version": "0.1"},
         {"cell_id": "cell-1"},
         {"created_at": "2026-12-15"},
         {"size": -1},

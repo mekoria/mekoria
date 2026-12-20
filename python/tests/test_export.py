@@ -153,10 +153,6 @@ def change_record(**fields):
             "version.jsonl:1: it is a record of type event",
         ),
         (change_record(cell_id=UUID_V7), "version.jsonl:1: its cell_id is not that"),
-        (
-            change_record(recorded_at="2026-12-01T09:00:00.000000001+09:00"),
-            "version.jsonl:1: its recorded_at is later than the export's created_at",
-        ),
         (change_record(filename=1), "version.jsonl:1: filename: Input should be"),
     ],
 )
@@ -183,11 +179,12 @@ def test_one_line_gives_a_short_message(bag):
     assert len(str(raised.value)) < len(str(bag)) + 500
 
 
-@pytest.mark.parametrize("at", ["2026-12-01T00:00:00Z", "2026-12-01T10:00:00+10:00"])
-def test_a_record_at_the_time_of_the_export_is_read(at, bag):
-    # The same instant in other time zones.
-    change_record(recorded_at=at)(bag / "data/records/person.jsonl")
-    assert list(Export(bag).records(Person))
+def test_a_record_that_is_later_than_the_export_is_read(bag):
+    """The clock of the cell stepped back between the two (section 3.5)."""
+    late = "2026-12-01T09:00:00.000000001+09:00"
+    assert Export(bag).manifest.created_at == "2026-12-01T09:00:00+09:00"
+    change_record(recorded_at=late)(bag / "data/records/person.jsonl")
+    assert next(Export(bag).records(Person)).recorded_at == late
 
 
 def test_many_wrong_items_do_not_take_much_memory(bag):
@@ -299,8 +296,9 @@ def test_limits_are_kept(bag):
         (b"", ExportError, "it is not JSON"),
         (b"[]", ExportError, "valid dictionary"),
         (b'{"a": 1, "a": 1}', ExportError, "two members named 'a'"),
-        (b'{"spec_version": "0.2"}', UnsupportedVersion, r"spec version '0\.2'"),
-        (b'{"spec_version": 0.1}', ExportError, r"\(and \d more\)"),
+        (b'{"spec_version": "0.1"}', UnsupportedVersion, r"spec version '0\.1'"),
+        (b'{"spec_version": "0.3"}', UnsupportedVersion, r"spec version '0\.3'"),
+        (b'{"spec_version": 0.2}', ExportError, r"\(and \d more\)"),
         (
             json_file({**MANIFEST, "actor_id": None}).encode(),
             ExportError,
@@ -376,7 +374,7 @@ LATER = {"base": 5, "size": SIZE + 5}
         (manifest_with(scope={"range": "incremental"}), False),
         (manifest_with(scope={"previous_export_id": UUID_V7}), False),
         (manifest_with(scope=FILTERED), True),
-        (manifest_with(scope={**FILTERED, "content": "included"}), False),
+        (manifest_with(scope={**FILTERED, "content": "included"}), True),
         (manifest_with(tree=LATER), False),
         (manifest_with(tree={"root": None}), False),
         (
@@ -596,16 +594,17 @@ def test_destroyed_content_is_not_returned_if_its_bytes_are_there(bag):
     [tombstone] = export.records(Tombstone)
     [version] = (v for v in export.records(Version) if v.id == tombstone.target_id)
     data = b"not destroyed"
-    pointer = version.content
-    assert isinstance(pointer, Embedded)
-    other = next(filter(None, map(export.content_path, export.records(Version))))
-    root = other.parents[5]
-    directory = root.joinpath(
-        *(version.document_id[:4], version.document_id[4:8], version.document_id),
-        *(pointer.version, "content"),
-    )
-    directory.mkdir()
-    (directory / pointer.path).write_bytes(data)
+    assert isinstance(version.content, Embedded)
+    [directory] = bag.glob(f"data/ocfl/*/*/{version.document_id}")
+    inventory = json.loads((directory / "inventory.json").read_bytes())
+    [(name, block)] = [
+        one for one in inventory["versions"].items() if one[1]["message"] == version.id
+    ]
+    assert block["state"] == {}
+    block["state"] = {sha512(data): ["content"]}
+    (directory / "inventory.json").write_text(json_file(inventory), encoding="utf-8")
+    (directory / name / "content").mkdir()
+    (directory / name / "content/content").write_bytes(data)
     export = Export(bag)
     assert export.content_state(version) is ContentState.CORRUPT
     records = lines_of(bag, "version")
@@ -661,12 +660,6 @@ def test_junctions_are_not_followed(bag, monkeypatch):
 # Against the validator
 
 
-def failed_in_one_record(report) -> set[str]:
-    """Return the checks that failed, without version-pointer where it compares an
-    `embedded` Event with its target: the reader does not compare two records."""
-    return {one.name for one in report.failed if "its target" not in one.message}
-
-
 def states_of_the_validator(path: Path) -> dict[str, ContentState]:
     report = validate([path])
     return {
@@ -691,11 +684,9 @@ def test_reader_agrees_with_the_validator_on_faults(function, checks, tmp_path):
         except (ExportError, LimitReached, UnsupportedVersion):
             assert validate([path]).result != "valid"
             continue
-        failed = failed_in_one_record(validate([path]))
-        assert not failed & {
+        assert not {finding.name for finding in validate([path]).failed} & {
             *("manifest-schema", "record-json", "record-schema", "record-count"),
-            *("record-cell", "record-time", "id-version", "id-name"),
-            "version-pointer",
+            *("record-cell", "id-version", "id-name"),
         }
         held = {version.id for version in Export(path).records(Version)}
         expected = states_of_the_validator(path)

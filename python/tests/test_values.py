@@ -170,7 +170,7 @@ def samples() -> list[tuple[str, dict]]:
         found.append(("tree", json.loads(line)))
     checkpoint = {name: manifest["tree"][name] for name in ("size", "root")}
     checkpoint |= {"cell_id": UUID_V7, "created_at": manifest["created_at"]}
-    found.append(("checkpoint", {"spec_version": "0.1", **checkpoint}))
+    found.append(("checkpoint", {"spec_version": "0.2", **checkpoint}))
     return found
 
 

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/tombstone.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/tombstone.schema.json",
   "title": "Tombstone",
   "description": "A record that a Version's content was destroyed on purpose. A Mekoria type that is also a prov:Activity which invalidated the Version.",
   "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],

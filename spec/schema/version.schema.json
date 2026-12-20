@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/version.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/version.schema.json",
   "title": "Version",
   "description": "One version of a Document. A prov:Entity that is a prov:specializationOf its Document.",
   "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],
@@ -38,46 +38,13 @@
       ]
     },
     "embedded": {
-      "description": "The bytes are copied into the cell's OCFL store.",
+      "description": "The bytes are copied into the cell's own store. An export with content holds them in the OCFL version whose message is the Version's id.",
       "type": "object",
       "properties": {
         "kind": { "const": "embedded" },
-        "ocfl_object": {
-          "description": "The OCFL object identifier: urn:uuid: followed by the Document's id.",
-          "type": "string",
-          "pattern": "^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
-          "maxLength": 45
-        },
-        "version": {
-          "description": "The OCFL version directory name: v and a number from 1, with no leading zero.",
-          "type": "string",
-          "pattern": "^v[1-9][0-9]*$",
-          "not": { "pattern": "\\n" }
-        },
-        "path": {
-          "description": "The logical path of the file in that OCFL version's state: one file name that Linux, macOS, Windows and BagIt tools accept. The limit of 255 bytes in UTF-8 is checked here as 255 characters only.",
-          "$ref": "common.schema.json#/$defs/text",
-          "maxLength": 255,
-          "not": {
-            "anyOf": [
-              {
-                "description": "A control character, a line separator, a character that a file system reserves, or %, which BagIt tools do not write alike.",
-                "pattern": "[\u0000-\u001f\u007f\u0085\u2028\u2029\"*/:<>?\\\\|%]"
-              },
-              {
-                "description": "A space of any width or a dot at the end. This also excludes . and ..",
-                "pattern": "[ .\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]$"
-              },
-              {
-                "description": "A Windows device name, alone or before a dot, also with spaces before the dot.",
-                "pattern": "^([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Nn][Ii][Nn]\\$|[Cc][Oo][Nn][Oo][Uu][Tt]\\$|[Cc][Oo][Mm][1-9¹²³]|[Ll][Pp][Tt][1-9¹²³]) *(\\.|$)"
-              }
-            ]
-          }
-        },
         "digest": { "$ref": "common.schema.json#/$defs/digest" }
       },
-      "required": ["kind", "ocfl_object", "version", "path", "digest"],
+      "required": ["kind", "digest"],
       "additionalProperties": false
     },
     "referenced": {

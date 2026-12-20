@@ -123,12 +123,10 @@ def test_tombstone_invalidated_its_target():
     assert ids(node[PROV + "wasAssociatedWith"]) == [BASE + tombstone["actor_id"]]
 
 
-def test_the_two_version_fields_get_their_own_terms():
-    """Section 5 of the spec names these two exceptions to the naming rule."""
-    content = expanded(example("version"))[MEK + "content"][0]
+def test_the_version_of_a_connector_gets_its_own_term():
+    """Section 5 of the spec names this exception to the naming rule."""
     connector = expanded(example("source"))[MEK + "connector"][0]
 
-    assert content[MEK + "ocfl_version"][0]["@value"] == "v2"
     assert connector[MEK + "connector_version"][0]["@value"] == "0.1.0"
 
 

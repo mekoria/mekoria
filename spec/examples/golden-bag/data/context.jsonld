@@ -75,8 +75,6 @@
     "content": {
       "@id": "mek:content",
       "@context": {
-        "version": "mek:ocfl_version",
-        "ocfl_object": { "@id": "mek:ocfl_object", "@type": "@id" },
         "uri": { "@id": "mek:uri", "@type": "@id" }
       }
     }

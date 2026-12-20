@@ -1,7 +1,8 @@
 """A cell that keeps every rule of the spec, to make exports for the tests.
 
-Times are whole nanoseconds after an epoch. Methods that write a record take it
-from `clock`, which a test can move forwards and backwards.
+Times are whole nanoseconds after an epoch. A record and an export get the time of
+`clock`, which a test can move forwards and backwards: the cell writes what its
+clock says (section 3.5).
 """
 
 import random
@@ -52,10 +53,6 @@ class HonestCell:
         self.random = random.Random(seed)
         self.id = self.uuid7()
         self.clock = DAY
-        self.latest = 0
-        """The latest time that the cell wrote (section 3.5)."""
-        self.cut = -1
-        """The created_at of the last export."""
         self.records: dict[str, dict] = {}
         """Every record in the order of its seq."""
         self.labels: dict[str, dict] = {}
@@ -79,20 +76,16 @@ class HonestCell:
         record_id: str,
         /,
         *,
-        occurred: int | None = None,
-        not_before: int = 0,
         labels: dict | None = None,
         **fields,
     ) -> dict:
-        """Write a record under the clock rules of section 3.5."""
-        time = max(self.clock, self.latest, self.cut + 1, not_before)
         record = {
             "id": record_id,
             "type": record_type,
-            "spec_version": "0.1",
+            "spec_version": "0.2",
             "cell_id": self.id,
-            "occurred_at": timestamp(self.clock if occurred is None else occurred),
-            "recorded_at": timestamp(time),
+            "occurred_at": timestamp(self.clock),
+            "recorded_at": timestamp(self.clock),
             "seq": len(self.records),
             "salt": f"{self.random.getrandbits(256):064x}",
             "labels": labels or {},
@@ -101,7 +94,6 @@ class HonestCell:
         assert record_id not in self.records
         self.records[record_id] = record
         self.labels[record_id] = record["labels"]
-        self.latest = time
         return record
 
     def source(self, account: str = "share") -> dict:
@@ -136,14 +128,14 @@ class HonestCell:
         document: dict,
         native_id: str,
         data: bytes = b"content",
-        path: str = "見積書.txt",
+        filename: str | None = "見積書.txt",
         *,
         labels: dict | None = None,
         kind: str = "embedded",
     ) -> dict:
         content = {"kind": kind, "digest": f"sha512:{sha512(data)}"}
         if kind == "embedded":
-            content = self.store(document["id"], path, data)
+            content = self.store(data)
         elif kind == "referenced":
             content |= {"uri": "https://git.example.com/q.git", "version_id": "3f2a"}
         return self.write(
@@ -153,33 +145,21 @@ class HonestCell:
             document_id=document["id"],
             native_id=native_id,
             location="/営業",
+            **({} if filename is None else {"filename": filename}),
             content=content,
         )
 
-    def store(self, document_id: str, path: str, data: bytes) -> dict:
-        """Keep bytes as the next OCFL version of a Document. Return the pointer."""
-        ocfl_object = f"urn:uuid:{document_id}"
-        before = [
-            record
-            for record in self.records.values()
-            if embeds(record) and record["content"]["ocfl_object"] == ocfl_object
-        ]
+    def store(self, data: bytes) -> dict:
+        """Keep the bytes of a Version, and return the pointer."""
         digest = f"sha512:{sha512(data)}"
         self.content[digest] = data
-        return {
-            "kind": "embedded",
-            "ocfl_object": ocfl_object,
-            "version": f"v{len(before) + 1}",
-            "path": path,
-            "digest": digest,
-        }
+        return {"kind": "embedded", "digest": digest}
 
     def embed(
         self,
         actor: dict,
         version: dict,
         data: bytes = b"content",
-        path: str = "後で.txt",
         *,
         labels: dict | None = None,
     ) -> dict:
@@ -191,7 +171,7 @@ class HonestCell:
             action="embedded",
             actor_id=actor["id"],
             target_id=version["id"],
-            content=self.store(version["document_id"], path, data),
+            content=self.store(data),
         )
 
     def edge(self, subject: dict, target: dict, rule: str = "order") -> dict:
@@ -270,20 +250,19 @@ class HonestCell:
         labels: dict | None = None,
         method: str = "key_deleted",
     ) -> dict:
+        """Write the Tombstone. Under a retention policy, the cell first waits until
+        the delete_after."""
         assert not self.is_held(version)
-        occurred = max(self.clock, self.cut + 1)
         policy = {"kind": "deletion_request", "reference": "REQ-1"}
         record_id = self.uuid7()
         if retention:
             name = self.labels[version["id"]]["retention"]["policy"]
             policy = {"kind": "retention", "reference": name}
             record_id = self.uuid5(self.id, f"tombstone:{method}:{version['id']}")
-            occurred = max(occurred, self.until.get(name, 0))
+            self.clock = max(self.clock, self.until.get(name, 0))
         return self.write(
             "tombstone",
             record_id,
-            occurred=occurred,
-            not_before=occurred,
             labels=labels,
             target_id=version["id"],
             method=method,
@@ -321,7 +300,6 @@ class HonestCell:
         def is_kept(record: dict) -> bool:
             return keep(record | {"labels": self.labels[record["id"]]})
 
-        created = self.cut = self.latest = max(self.clock, self.latest)
         series = before.series if before else []
         held = {record["id"] for export in series for record in export.records}
         leaves = [leaf_hash(record) for record in self.records.values()]
@@ -343,14 +321,14 @@ class HonestCell:
         scope = {"range": "full"}
         if before:
             scope = {"range": "incremental", "previous_export_id": before.id}
-        scope["content"] = "included" if content and not keep else "omitted"
+        scope["content"] = "included" if content else "omitted"
         if keep:
             scope["filter"] = {"description": "restricted records"}
         manifest = {
-            "spec_version": "0.1",
+            "spec_version": "0.2",
             "export_id": self.uuid7(),
             "cell_id": self.id,
-            "created_at": timestamp(created),
+            "created_at": timestamp(self.clock),
             "scope": scope,
             "record_counts": {
                 name: sum(record["type"] == name for record in records)
@@ -361,7 +339,7 @@ class HonestCell:
         if actor:
             manifest["actor_id"] = actor["id"]
         export = Export(self.directory / manifest["export_id"], manifest, series)
-        export.created = created
+        export.created = self.clock
         export.records = records
         export.cell_records = list(self.records.values())
         export.cell_labels = dict(self.labels)

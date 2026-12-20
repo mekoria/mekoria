@@ -15,6 +15,7 @@ from spec_support import (
     SPEC,
     UUID_V5,
     example,
+    is_content_file,
     leaf_hash,
     validator,
 )
@@ -42,7 +43,7 @@ OWN_REQUIRED_FIELDS = {
     "decision": ["subject_id", "statement", "reason"],
     "tombstone": ["target_id", "method", "actor_id", "policy"],
 }
-BASE = "https://mekoria.dev/spec/v0.1/schema/"
+BASE = "https://mekoria.dev/spec/v0.2/schema/"
 
 
 def errors(record: dict) -> list[str]:
@@ -127,11 +128,7 @@ def tombstone_by_retention() -> dict:
 # the object requires).
 NESTED_OBJECTS = [
     (lambda: example("source"), ["connector"], ["name", "version"]),
-    (
-        lambda: example("version"),
-        ["content"],
-        ["kind", "ocfl_object", "version", "path", "digest"],
-    ),
+    (lambda: example("version"), ["content"], ["kind", "digest"]),
     (version_referenced, ["content"], ["kind", "uri", "version_id", "digest"]),
     (version_fingerprint, ["content"], ["kind", "digest"]),
     (lambda: example("version"), ["access", 0], ["principal_kind", "principal"]),
@@ -148,11 +145,7 @@ NESTED_OBJECTS = [
     ),
     (decision_inferred, ["reason", "evidence", 0], ["record_id"]),
     (event_relabeled, ["changes"], []),
-    (
-        event_embedded,
-        ["content"],
-        ["kind", "ocfl_object", "version", "path", "digest"],
-    ),
+    (event_embedded, ["content"], ["kind", "digest"]),
     (lambda: example("tombstone"), ["policy"], ["kind"]),
     (tombstone_by_retention, ["policy"], ["kind", "reference"]),
 ]
@@ -183,9 +176,9 @@ def test_patterns_have_no_unicode_escape():
     # Go and PCRE2 do not compile \u in a regular expression. A schema writes
     # the character itself, or its JSON escape.
     found = [p for schema in SCHEMAS.values() for p in patterns(schema)]
-    # The path rules are the deepest patterns, in a list inside "not".
-    path = SCHEMAS["version.schema.json"]["$defs"]["embedded"]["properties"]["path"]
-    assert {rule["pattern"] for rule in path["not"]["anyOf"]} <= set(found)
+    # The rules for a content file are the deepest patterns, in a list inside "not".
+    name = SCHEMAS["common.schema.json"]["$defs"]["content_file"]
+    assert {rule["pattern"] for rule in name["not"]["anyOf"]} <= set(found)
     assert "^x-" in "".join(found)  # a patternProperties key
     assert [p for p in found if "\\u" in p] == []
 
@@ -329,10 +322,9 @@ def with_trailing_newline():
     person = example("person")
     person["identifiers"][0]["scheme"] += "\n"
     yield "scheme", person
-    for field in ("ocfl_object", "version", "digest"):
-        version = example("version")
-        version["content"][field] += "\n"
-        yield f"content.{field}", version
+    version = example("version")
+    version["content"]["digest"] += "\n"
+    yield "content.digest", version
 
 
 @pytest.mark.parametrize(
@@ -343,8 +335,9 @@ def test_trailing_newline_is_rejected(record):
     assert errors(record)
 
 
-def test_spec_version_must_be_0_1():
-    assert errors(changed("document", spec_version="0.2"))
+def test_spec_version_must_be_0_2():
+    assert example("document")["spec_version"] == "0.2"
+    assert errors(changed("document", spec_version="0.1"))
 
 
 def test_labels_accept_custom_x_labels_and_reject_other_unknown_labels():
@@ -397,6 +390,12 @@ def test_hold_label_is_allowed_only_on_a_version_or_a_document(record_type):
     assert (found == []) == (record_type in ("version", "document"))
 
 
+@pytest.mark.parametrize("record_type", RECORD_TYPES)
+def test_no_record_has_the_withdrawn_label_in_its_own_labels(record_type):
+    assert errors(changed(record_type, labels={})) == []
+    assert errors(changed(record_type, labels={"withdrawn": True}))
+
+
 def test_version_content_can_be_referenced_or_a_fingerprint():
     assert errors(version_referenced()) == []
     assert errors(version_fingerprint()) == []
@@ -414,26 +413,14 @@ def test_version_content_can_be_referenced_or_a_fingerprint():
             "digest": DIGEST,
         },
         {
-            "kind": "embedded",
-            "ocfl_object": "3c751b80-182d-5bf6-9388-5d6b35d3b992",  # no urn:uuid:
+            "kind": "embedded",  # as in v0.1
+            "ocfl_object": "urn:uuid:3c751b80-182d-5bf6-9388-5d6b35d3b992",
             "version": "v2",
             "path": "a.xlsx",
             "digest": DIGEST,
         },
-        {
-            "kind": "embedded",
-            "ocfl_object": "urn:uuid:3c751b80-182d-5bf6-9388-5d6b35d3b992",
-            "version": "2",  # not an OCFL version directory name
-            "path": "a.xlsx",
-            "digest": DIGEST,
-        },
-        {
-            "kind": "embedded",
-            "ocfl_object": "urn:uuid:3c751b80-182d-5bf6-9388-5d6b35d3b992",
-            "version": "v",  # no number
-            "path": "a.xlsx",
-            "digest": DIGEST,
-        },
+        {"kind": "embedded", "version": "v2", "digest": DIGEST},
+        {"kind": "embedded", "path": "a.xlsx", "digest": DIGEST},
         {"kind": "copied", "digest": DIGEST},
     ],
 )
@@ -481,28 +468,11 @@ def test_the_only_format_in_the_schemas_is_date_time():
     assert formats(list(SCHEMAS.values())) == {"date-time"}
 
 
-def embedded(**fields) -> dict:
-    """Return the Version example with fields changed in its content pointer."""
-    version = example("version")
-    assert version["content"]["kind"] == "embedded"
-    version["content"].update(fields)
-    return version
-
-
-@pytest.mark.parametrize("name", ["v1", "v2", "v10", "v123456"])
-def test_embedded_pointer_takes_an_ocfl_version_from_v1_up(name):
-    assert errors(embedded(version=name)) == []
+# Section 7.3: the name of a content file in an export, which no record has.
 
 
 @pytest.mark.parametrize(
-    "name", ["v0", "v01", "v002", "V2", "v2a", "v-1", "v 2", "", "xv2", "v0v2"]
-)
-def test_embedded_pointer_rejects_a_padded_or_malformed_ocfl_version(name):
-    assert errors(embedded(version=name))
-
-
-@pytest.mark.parametrize(
-    "path",
+    "name",
     [
         "見積書_v3.xlsx",
         "a",
@@ -525,36 +495,36 @@ def test_embedded_pointer_rejects_a_padded_or_malformed_ocfl_version(name):
         "x" * 255,
     ],
 )
-def test_embedded_pointer_takes_a_portable_file_name(path):
-    assert errors(embedded(path=path)) == []
+def test_content_file_takes_a_portable_name(name):
+    assert is_content_file(name)
 
 
-@pytest.mark.parametrize("path", ["", ".", "..", "...", "a/b", "/a", "a/", "/"])
-def test_embedded_pointer_rejects_a_path_that_is_not_one_element(path):
-    assert errors(embedded(path=path))
+@pytest.mark.parametrize("name", ["", ".", "..", "...", "a/b", "/a", "a/", "/"])
+def test_content_file_rejects_a_name_that_is_not_one_element(name):
+    assert not is_content_file(name)
 
 
 @pytest.mark.parametrize(
     "character", list('"*:<>?\\|%') + ["\x00", "\t", "\n", "\x1f", "\x7f"]
 )
-def test_embedded_pointer_rejects_a_reserved_or_control_character(character):
-    assert errors(embedded(path=f"a{character}b.txt"))
-    assert errors(embedded(path=f"{character}b.txt"))
-    assert errors(embedded(path=f"a{character}"))
+def test_content_file_rejects_a_reserved_or_control_character(character):
+    assert not is_content_file(f"a{character}b.txt")
+    assert not is_content_file(f"{character}b.txt")
+    assert not is_content_file(f"a{character}")
 
 
-@pytest.mark.parametrize("path", ["report.", "report ", "report.txt ", "a. ", " ."])
-def test_embedded_pointer_rejects_a_trailing_space_or_dot(path):
-    assert errors(embedded(path=path))
+@pytest.mark.parametrize("name", ["report.", "report ", "report.txt ", "a. ", " ."])
+def test_content_file_rejects_a_trailing_space_or_dot(name):
+    assert not is_content_file(name)
 
 
-def test_embedded_pointer_takes_the_names_that_bagit_python_reads():
+def test_content_file_takes_the_names_that_bagit_python_reads():
     # It splits the lines of a manifest with splitlines, and strips each of them.
     def is_read(name):
         return name.splitlines() == [name] and name.strip() == name
 
-    pointer = SCHEMAS["version.schema.json"]["$defs"]["embedded"]["properties"]
-    patterns = [re.compile(form["pattern"]) for form in pointer["path"]["not"]["anyOf"]]
+    forms = SCHEMAS["common.schema.json"]["$defs"]["content_file"]["not"]["anyOf"]
+    patterns = [re.compile(form["pattern"]) for form in forms]
     refused = {"inside": set(), "last": set()}
     for code in range(sys.maxunicode + 1):
         character = chr(code)
@@ -570,19 +540,23 @@ def test_embedded_pointer_takes_the_names_that_bagit_python_reads():
 
 
 @pytest.mark.parametrize(
-    "path",
+    "name",
     ["CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9"]
     + ["CON.txt", "nul.tar.gz", "Com3.log", "lpt1.x"]
     + ["COM¹", "com²", "COM³.txt", "LPT¹", "lpt².txt", "Lpt³.log"]
     + ["CONIN$", "conin$.txt", "ConOut$", "CONOUT$.log"]
     + ["nul .txt", "Con  .tar.gz", "COM¹ .txt", "conin$ .x"],
 )
-def test_embedded_pointer_rejects_a_windows_device_name(path):
-    assert errors(embedded(path=path))
+def test_content_file_rejects_a_windows_device_name(name):
+    assert not is_content_file(name)
 
 
-def test_embedded_pointer_rejects_a_path_longer_than_255_characters():
-    assert errors(embedded(path="x" * 256))
+def test_content_file_has_at_most_255_characters_in_the_schema_and_255_bytes():
+    form = SCHEMAS["common.schema.json"]["$defs"]["content_file"]
+    assert form["maxLength"] == 255
+    assert not is_content_file("x" * 256)
+    assert is_content_file("見" * 85)
+    assert not is_content_file("見" * 86)
 
 
 def test_access_entry_needs_a_principal_unless_it_is_anyone():
@@ -687,6 +661,14 @@ def test_relabeled_event_sets_or_unsets_labels():
     assert relabeled({"set": {"hold": ["LH-12"]}}) == []
     assert relabeled({"unset": ["confidentiality", "retention", "hold"]}) == []
     assert relabeled({"unset": ["x-consent"]}) == []
+
+
+def test_only_a_relabeled_event_sets_the_withdrawn_label_and_only_to_true():
+    """Section 3.4. The schema of one Event does not know the type of its target."""
+    assert relabeled({"set": {"withdrawn": True}}) == []
+    assert relabeled({"unset": ["withdrawn"]}) == []
+    for wrong in (False, 1, "true", None, {}, ["true"]):
+        assert relabeled({"set": {"withdrawn": wrong}})
 
 
 def test_changes_are_required_for_relabeled_and_forbidden_otherwise():
@@ -795,7 +777,6 @@ def test_examples_follow_the_identifier_rules_of_spec_section_3_1():
 
     assert document["source_id"] == source["id"] == event["source_id"]
     assert version["document_id"] == document["id"]
-    assert version["content"]["ocfl_object"] == f"urn:uuid:{document['id']}"
     assert edge["subject_id"] == version["id"] == event["target_id"]
     assert {name: example(name)["id"] for name in expected} == {
         name: str(value) for name, value in expected.items()

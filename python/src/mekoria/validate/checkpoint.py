@@ -1,10 +1,8 @@
 """Compares exports with checkpoints of their cell: spec sections 3.6 and 6.4."""
 
-from bisect import bisect_left
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from typing import Any, NamedTuple
 
-from mekoria.bag import MANIFEST
 from mekoria.errors import NotIJson
 from mekoria.tree import from_text
 from mekoria.validate.export import Export
@@ -22,6 +20,7 @@ class Checkpoint(NamedTuple):
 
     @property
     def created(self) -> int:
+        """What the cell's clock said. It orders nothing (section 3.5)."""
         return instant(self.created_at)
 
 
@@ -58,36 +57,13 @@ def _checkpoint(about: Mapping[str, Any], tree: Mapping[str, Any]) -> Checkpoint
     return Checkpoint(about["cell_id"], about["created_at"], size, root)
 
 
-def disagreements(
-    export: Export, checkpoint: Checkpoint, roots: Mapping[int, bytes]
-) -> Iterator[tuple[str, str]]:
-    """Yield the place and a message for each rule of section 6.4 that an export
-    and a checkpoint of its cell break.
+def disagreement(checkpoint: Checkpoint, roots: Mapping[int, bytes]) -> str | None:
+    """Return a message if an export and a checkpoint of its cell do not agree.
 
-    roots has the roots that the export gives, by the number of records. This
-    compares the root only if it has the one for the checkpoint's size.
+    roots has the roots that the export gives, by the number of records. If it does
+    not have the one for the checkpoint's size, the two cannot be compared.
     """
-    size, created = checkpoint.size, checkpoint.created
-    has = f"tree.size is {export.size}, and a checkpoint from"
-    if export.created == created and export.size != size:
-        yield MANIFEST, f"{has} the same time has the size {size}"
-    elif export.created < created and export.size > size:
-        yield MANIFEST, f"{has} a later time has the size {size}"
-    elif export.created > created and export.size < size:
-        yield MANIFEST, f"{has} an earlier time has the size {size}"
-
-    # The records that the checkpoint covers are those before this one.
-    number = bisect_left(export.positions, size)
-    if number:
-        last = export.latest[number - 1]
-        if instant(last["recorded_at"]) > created:
-            message = f"a checkpoint of the first {size} records covers it, and it is"
-            yield last["id"], f"{message} later than the checkpoint"
-    if number < len(export.positions):
-        first = export.earliest[number]
-        if instant(first["recorded_at"]) <= created:
-            message = f"a checkpoint of the first {size} records does not cover it, and"
-            yield first["id"], f"{message} it is not later than the checkpoint"
-
-    if size in roots and roots[size] != checkpoint.root:
-        yield MANIFEST, f"the first {size} records do not have the root of a checkpoint"
+    size = checkpoint.size
+    if roots.get(size, checkpoint.root) == checkpoint.root:
+        return None
+    return f"the first {size} records do not have the root of a checkpoint"

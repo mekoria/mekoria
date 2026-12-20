@@ -4,11 +4,11 @@ from collections import defaultdict
 
 from mekoria.bag import MANIFEST
 from mekoria.tree import Piece, Stack, roots
-from mekoria.validate.checkpoint import checkpoint_of, disagreements
+from mekoria.validate.checkpoint import checkpoint_of, disagreement
 from mekoria.validate.export import UNREADABLE, Export
 from mekoria.validate.report import Recorder
 from mekoria.validate.run import Run
-from mekoria.values import canonical, instant
+from mekoria.values import canonical
 
 
 def _exports(runs: list[Run]) -> list[Export]:
@@ -19,7 +19,6 @@ def _exports(runs: list[Run]) -> list[Export]:
 
 def check_cell(runs: list[Run], report: Recorder) -> None:
     """Make the checks of section 8.5 on all the runs of one cell."""
-    _check_destroyed(_exports(runs), report)
     if len(runs) < 2:
         return
     _check_records(runs, report)
@@ -33,24 +32,6 @@ def check_cell(runs: list[Run], report: Recorder) -> None:
     _check_checkpoints(good, report)
     _note_not_compared(good, report)
     _check_filter(good, report)
-
-
-def _check_destroyed(exports: list[Export], report: Recorder) -> None:
-    for holder in exports:
-        if not holder.complete:
-            report.skip("cell-destroyed", holder.path, UNREADABLE)
-        for record in holder.records:
-            if record["type"] != "tombstone":
-                continue
-            occurred = instant(record["occurred_at"])
-            recorded = instant(record["recorded_at"])
-            for export in exports:
-                if occurred <= export.created < recorded:
-                    message = (
-                        "its recorded_at is later than the created_at of export "
-                        f"{export.id}, and its occurred_at is not"
-                    )
-                    report.fail("cell-destroyed", holder.path, record["id"], message)
 
 
 def _check_records(runs: list[Run], report: Recorder) -> None:
@@ -117,9 +98,9 @@ def _check_checkpoints(runs: list[Run], report: Recorder) -> None:
         ]
         known = roots(export.pieces or (), {one.size for _, one in others})
         for other, checkpoint in others:
-            for where, message in disagreements(export, checkpoint, known):
+            if message := disagreement(checkpoint, known):
                 message = f"{message}, which export {other.id} gives"
-                report.fail("cell-checkpoint", export.path, where, message)
+                report.fail("cell-checkpoint", export.path, MANIFEST, message)
 
 
 def _note_not_compared(runs: list[Run], report: Recorder) -> None:

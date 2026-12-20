@@ -4,13 +4,14 @@ The Mekoria open format as code: models for each record type, validators,
 export reading and writing, a connector SDK and a command-line tool.
 
 **Status:** alpha. Everything described here works. The package follows version
-0.1 of the [spec](https://github.com/mekoria/mekoria/tree/spec-v0.1/spec). The next
+0.2 of the [spec](https://github.com/mekoria/mekoria/tree/spec-v0.2/spec). The next
 versions can still change the format and the API in ways that are not
 compatible.
 
-The format changed after `0.1.0a1`. This version reports an export that `0.1.0a1`
-wrote as `invalid`, and a connector cannot continue a directory of such exports:
-run it on a new directory.
+This version reads and writes exports of spec version 0.2 only. `0.1.0a1` and
+`0.1.0a2` wrote exports of version 0.1: to validate or read one, install the version
+that wrote it. A connector cannot continue a directory of such exports: run it on a
+new directory.
 
 ## Install
 
@@ -27,7 +28,7 @@ mekoria validate path/to/export
 ```
 
 This makes the checks that section 8 of the
-[spec](https://github.com/mekoria/mekoria/blob/spec-v0.1/spec/spec.md) names. A
+[spec](https://github.com/mekoria/mekoria/blob/spec-v0.2/spec/spec.md) names. A
 **cell** is one Mekoria installation and the data it holds. If you have several
 exports of one cell, give them all in one command, so that each is checked
 against the others. With a filter, an export can have one hash for
@@ -60,9 +61,11 @@ also write every checksum and hash of the export again.
 
 A checkpoint shows such a change. It is a JSON object of about 300 bytes (section
 3.6 of the spec) with the number of records that the cell had written at one time
-and the root hash of the tree over them. If someone changes, removes or adds one
-of those records, the root of the export is another one, and `validate` reports
-the failed check `tree-checkpoint`.
+and the root hash of the tree over them. If someone changes one of those records,
+removes one from the middle or adds one between them, the root of the export is
+another one, and `validate` reports the failed check `tree-checkpoint`. If someone
+removes the last records, the export covers fewer than the checkpoint does, and the
+result is `incomplete`.
 
 ```sh
 mekoria validate --checkpoint checkpoint.json path/to/export
@@ -127,9 +130,9 @@ of each source, and the number of versions with each kind of content pointer:
   created at  2026-12-01T09:00:00+09:00
   range       full
   content     included
-  records     3 source, 6 document, 9 version, 2 edge, 7 event, 4 person, 2 decision, 1 tombstone
-  tree size   34
-  tree root   sha512:161ca174…
+  records     3 source, 6 document, 9 version, 3 edge, 8 event, 4 person, 3 decision, 1 tombstone
+  tree size   37
+  tree root   sha512:6ede55f8…
 
 Sources:
   git "https://git.example.co.jp/sales/quote-tools.git": 1 document, 1 version
@@ -209,7 +212,9 @@ for version in export.records(Version):
 - `version.content` is the pointer that the Version was written with. A cell can
   copy the bytes later, and an `embedded` Event then has another pointer.
   `pointer(version)` gives the effective one of section 4.3 of the spec, and
-  `content_state`, `content_path` and `read_content` use it.
+  `content_state`, `content_path` and `read_content` use it. A pointer does not say
+  where the file is: these three read the inventory of the Document's OCFL object,
+  and raise an `ExportError` if it is not JSON.
 - An `Export` knows its own records only. A later export of the series can have a
   Tombstone or an `embedded` Event for a Version of this one. Asking an export for
   the content of a Version that it does not hold raises a `ValueError`. So does a
@@ -241,18 +246,17 @@ for version in series.records(Version):
   the end of the last export you gave. The record itself does not change, so it
   keeps its hash. The first call reads the Events, whose `seq` gives the order of
   the changes.
+- If `series.labels(record).withdrawn` is `True`, the claim of that Edge, Decision
+  or Event is wrong. `records()` gives the record all the same. Do not use it for an
+  answer or for another claim, and if you show it, say that it is withdrawn.
 - `pointer`, `content_state`, `content_path` and `read_content` take an `embedded`
   Event in a later export into account, and the bytes are then in that export.
 - `content_state` and `read_content` take a Tombstone in a later export into
   account. `content_path` does not.
-- `series.exports` has the exports in order. Unlike an `Export` that you open
-  yourself, each of them also raises an `ExportError` at a record that is not
-  later than the export before.
-- Three properties say where the next export starts. `cell_id` is the cell.
-  `cut` is the `created_at` of the last export: the next one covers the records
-  with a later `recorded_at`. `next_seq` is the `seq` of the first record after
-  the series. `destroyed()` gives the ids of the Versions that a Tombstone of the
-  series targets.
+- `series.exports` has the exports in order.
+- Two properties say where the next export starts. `cell_id` is the cell, and
+  `next_seq` is the `seq` of the first record after the series. `destroyed()` gives
+  the ids of the Versions that a Tombstone of the series targets.
 - As with one export, validate the series before you rely on it: `validate` takes
   all of the exports in one call.
 
@@ -289,12 +293,17 @@ write_export(
 )
 ```
 
-- Give every record that the cell wrote up to `created_at`, in any order. With
-  `previous`, give those that it wrote after the last export of that series. The
-  next record that the cell writes needs a `recorded_at` later than `created_at`
-  (section 3.5 of the spec).
+- Give every record that the cell had written when it began the export, in any
+  order. With `previous`, give those that it wrote after the last export of that
+  series.
 - The `seq` of the records are 0, 1, 2 and so on, in the order in which the cell
   wrote them, with no gap. With `previous`, they start at `previous.next_seq`.
+- `created_at` is what the clock of the cell said when the cell began the export.
+  Read the clock when you choose the records, and write no record in between.
+  Otherwise `validate` can give `time-order` notes on a correct export. The writer
+  does not compare `created_at` with the times of the records or of `previous`,
+  because a clock can step back: only `seq` gives the order (section 3.5 of the
+  spec).
 - A full export needs `cell_id`. With `previous`, the cell is that of the series.
 - `content` gives the bytes of a Version's content, a `Path` (not a string) of a
   file that has them, or an open binary file, which the writer reads to its end
@@ -314,11 +323,17 @@ write_export(
   about 3 kB for a short one.
 - `check=False` leaves this out, for example because the earlier exports are
   large: run `validate` later then. The writer still reads every record of the
-  last export of `previous`, because their hashes are a part of the tree. It also
-  reads the Versions, Events and Tombstones of every earlier export if a Document
-  gets a new embedded Version. It does not read their content. It then keeps about 400
-  bytes in memory for each record, and about 220 for each record of the last
-  export of `previous`.
+  last export of `previous`, because their hashes are a part of the tree. If an
+  `embedded` Event targets a Version of `previous`, it reads the Versions of every
+  earlier export. For each Document with a new embedded Version, it reads the
+  inventory in the last export that has one. It raises an `ExportError` if that
+  inventory is missing, does not have its digest, or is not the same as the copy
+  that the object's last version in that export has, for example because it is the
+  inventory of another export. It does not read the content of the earlier exports,
+  and it does not notice if one of them has lost the whole object. It then keeps
+  about 300 bytes in memory for each record, about 11 kB more for each Version whose
+  content it writes, and about 230 bytes for each record of the last export of
+  `previous`.
 - It never replaces anything: if there is something at the path, it raises a
   `FileExistsError`. The path cannot be inside an export of `previous`. While it
   works, the files are in a directory beside the path whose name starts with
@@ -335,9 +350,9 @@ write_export(
 
 ### Leave records out
 
-A filtered export leaves out records that its reader must not see, and it holds
-no content (section 6.3 of the spec). Give a `RecordFilter` with a description
-for the manifest and a function that says which records the export can hold:
+A filtered export leaves out records that its reader must not see (section 6.3 of
+the spec). Give a `RecordFilter` with a description for the manifest and a function
+that says which records the export can hold:
 
 ```python
 from mekoria.export import RecordFilter, write_export
@@ -351,15 +366,23 @@ write_export(
     records,
     cell_id=cell_id,
     created_at="2026-12-01T09:00:00+09:00",
-    content=None,
+    content=content,
     filter=public,
 )
 ```
 
-- The function gets each record and its effective labels at `created_at`
+- The export has the content of the Versions that it holds, and `content` is not
+  called for a Version that the filter leaves out. With `content=None`, the export
+  has the records only. The writer does not look into the content: if a file names
+  something that the reader must not see, leave its Version out.
+- The OCFL versions of a Document are numbered without a gap, so they do not show
+  that the filter left out a Version. The `seq` of the records and `tree.jsonl` show
+  how many records were left out, and where.
+- The function gets each record and its effective labels at the time of the export
   (section 3.4 of the spec). Decide on those and not on `record.labels`, which
   are the labels the record was written with: a `relabeled` Event can have
-  changed them since.
+  changed them since. A label that changes later does not take a record, or its
+  content, out of an earlier export.
 - The function returns `True` or `False`. The writer raises a `TypeError` at
   another value, so that a mistake in the function does not disclose a record.
 - An Event that the function keeps is held with all its fields. A `relabeled`
@@ -375,6 +398,10 @@ write_export(
   labels and the right pointer of every record it holds and knows which content
   was destroyed. If such an Event or Tombstone has something to hide, the filter
   does not hide it.
+- The second rule also applies to content. If the cell embeds a Version of the
+  series after an Event made it restricted, the next export has its bytes. If the
+  reader must not get them, do not continue the series: write a full export, which
+  starts a new one.
 - A record that an export left out stays out of its series. With `previous`, give
   only what the cell wrote after the last export, as without a filter.
 - Every export of a series has a filter, or none has. The filter of each export
@@ -496,10 +523,10 @@ print(result.export, result.skipped)
   version that can never be read keeps the cursor where it is: leave it out in
   `sync` once you know that.
 - `occurred_at` is a timestamp, which `mekoria.values.timestamp` makes.
-- The pointer's `path` is `filename` if section 7.3 of the spec takes it: every
-  system accepts it as a file name, and it is in Unicode Normalization Form C.
-  Otherwise it is `content`. The Version's `filename` has the name in both
-  cases.
+- The content file in the export has the name `filename` if section 7.3 of the spec
+  takes it: every system accepts it as a file name, and it is in Unicode
+  Normalization Form C. Otherwise the file is called `content`. The Version's
+  `filename` has the name in both cases.
 - `cursor` is the one that `run` saved last for the account, or `None`. It is a
   JSON value, with lists and not tuples, and it is complete when `sync` returns.
   `run` saves it under `.cursors` in the directory after the export is written.

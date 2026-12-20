@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/source.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/source.schema.json",
   "title": "Source",
   "description": "One account in one source system, read by one connector.",
   "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],

@@ -5,7 +5,7 @@
   "head": "v1",
   "manifest": {
     "94ac81f181c89e42882cab9445810941db0c829cf10620d00e5284c8a68ad543ca116ac5e66305e68cf5ae581544c1ab757d0c4a6bbe57600d3dfa3eece710c5": [
-      "v1/content/message.eml"
+      "v1/content/content"
     ]
   },
   "versions": {
@@ -14,7 +14,7 @@
       "message": "c9c1f4ca-8738-5508-a01b-0919ddb5479f",
       "state": {
         "94ac81f181c89e42882cab9445810941db0c829cf10620d00e5284c8a68ad543ca116ac5e66305e68cf5ae581544c1ab757d0c4a6bbe57600d3dfa3eece710c5": [
-          "message.eml"
+          "content"
         ]
       }
     }

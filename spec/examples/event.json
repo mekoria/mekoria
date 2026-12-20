@@ -1,7 +1,7 @@
 {
   "id": "5b2ecb01-8ff9-5f31-bc35-ea1a65258d36",
   "type": "event",
-  "spec_version": "0.1",
+  "spec_version": "0.2",
   "cell_id": "01a27850-45b9-7415-8a64-422f7fa0b122",
   "occurred_at": "2026-11-06T17:02:31+09:00",
   "recorded_at": "2026-11-06T17:05:00+09:00",

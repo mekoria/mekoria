@@ -11,8 +11,8 @@ cell. `mekoria.sdk.fs` has an example that reads a folder.
 
 Software that keeps the records of a cell in another way than `Connector.run`,
 such as in a database, calls `sync` itself. `make_drafts` then makes the records
-of what it found, `read_content` reads a content, and `embedded_pointer` makes the
-pointer to a content that the software keeps.
+of what it found, and `read_content` reads a content and gives the digest for its
+pointer.
 """
 
 from mekoria.sdk.connector import Connector, RunResult, cursor_text
@@ -21,7 +21,6 @@ from mekoria.sdk.found import (
     Draft,
     FoundVersion,
     Skipped,
-    embedded_pointer,
     make_drafts,
     read_content,
 )
@@ -34,7 +33,6 @@ __all__ = [
     "RunResult",
     "Skipped",
     "cursor_text",
-    "embedded_pointer",
     "make_drafts",
     "read_content",
 ]

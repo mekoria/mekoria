@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/document.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/document.schema.json",
   "title": "Document",
   "description": "The logical thing that exists across versions, in one Source. A prov:Entity.",
   "allOf": [{ "$ref": "common.schema.json#/$defs/record" }],

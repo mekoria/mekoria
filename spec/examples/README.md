@@ -17,7 +17,7 @@ new quote.
 | Document | Versions | Content state ([spec 6.6](../spec.md#66-content-states)) |
 |---|---|---|
 | `見積書_v3.xlsx`, in OneDrive | Two, both with this file name | *verified* |
-| An email kept as `message.eml`, in ISO-2022-JP as it was sent | One | *verified* |
+| An email, in ISO-2022-JP as it was sent. It has no file name, so its file in the bag is named `content`. | One | *verified* |
 | `見積書_v3.xlsx`, as the attachment of the email that sent it | One, with the same bytes as the second version in OneDrive | *verified* |
 | `最新版_修正.docx`, in OneDrive | Three. The cell kept only a fingerprint of the first two, and copied the bytes of the second later. | *fingerprint only*, *verified*, *verified* |
 | `tools/price.py`, in git | One, which the record points to | *unverified external* |
@@ -28,9 +28,12 @@ The other records:
 - Tanaka has two Person records, because both OneDrive and the mailbox show
   this person. An Event read from a Source names the Persons and the Documents
   of that Source.
-- One Edge says that the second quote is derived from the first. The other
-  says that the attachment is a duplicate of the second quote.
-- The Events include the sending of the attachment and a `relabeled` Event
+- One Edge says that the second quote is derived from the first. Another says
+  that the attachment is a duplicate of the second quote.
+- The third Edge is wrong. A rule took the Word file for one made from the quote,
+  because both are in one folder. A `relabeled` Event says that Tanaka withdrew
+  the Edge ([spec 3.4](../spec.md#34-labels)), and a Decision gives the reason.
+- The other Events include the sending of the attachment and a `relabeled` Event
   that places a hold on the quote in OneDrive. The hold covers both versions of
   that Document. It does not cover the attachment, which is another Document.
 - An `embedded` Event says that Sato had the cell copy the second version of the
@@ -38,15 +41,16 @@ The other records:
   `fingerprint` pointer that it was written with. The third version was
   embedded before it, so in the OCFL object `v1` holds the third version and
   `v2` the second.
-- One Decision has a stated reason. The other has an inferred reason, with the
-  customer's email and the first quote as evidence. Software does not know
-  when that decision was made, so its `occurred_at` is that of the second
-  quote.
+- Two Decisions are about the second quote. One has a stated reason. The other
+  has an inferred reason, with the customer's email and the first quote as
+  evidence. Software does not know when that decision was made, so its
+  `occurred_at` is that of the second quote.
 - The Tombstone records that a retention job destroyed the customer list. It
   names Sato, who is responsible for the retention policy.
 
-The files are in directories named by each Document's `id`. The second quote
-is at:
+The files are in directories named by each Document's `id`. The `inventory.json`
+there gives the `id` of the Version that each file belongs to. The second quote is
+at:
 
 ```
 golden-bag/data/ocfl/9dbd/2303/9dbd2303-9e47-509f-aadb-9f9a0272f6fe/v2/content/見積書_v3.xlsx

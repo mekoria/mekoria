@@ -5,18 +5,19 @@ import json
 import os
 import random
 import re
+import shutil
 import stat
 import tracemalloc
 from pathlib import Path
 
 import bagit
 import pytest
-from bag_writer import sha512, write
+from bag_writer import seal, sha512, write
 from golden_bag import GOLDEN_BAG
 from honest_cell import DAY, HonestCell, timestamp
 from spec_support import DIGEST, UUID_V7, leaf_hash, tree_nodes, tree_root
 from test_validate import history, is_public
-from test_validate_faults import scene
+from test_validate_faults import change_inventories, object_of, rename, scene
 
 from mekoria.export import (
     Export,
@@ -66,13 +67,16 @@ def files_of(bag: Path) -> dict[str, object]:
 
 
 def write_again(
-    export: Export, path: Path, previous=None, rng=None, has_content=True, series=None
+    export: Export, path: Path, previous=None, rng=None, has_content=None, series=None
 ) -> Export:
     """Write an export that was read, with its records in another order.
 
     series is the one that ends with the export, if it is incremental: an `embedded`
-    Event can target a Version of an earlier export.
+    Event can target a Version of an earlier export. With no has_content, the new
+    export has content if the one that was read has.
     """
+    if has_content is None:
+        has_content = export.manifest.scope.content == "included"
     records = list(export.records())
     if rng:
         rng.shuffle(records)
@@ -126,19 +130,33 @@ def test_every_export_that_a_cell_writes(seed, tmp_path):
         before = [tmp_path / "new" / export.id for export in last.series[:-1]]
         previous = Series(before) if before else None
         path = tmp_path / "new" / last.id
+        series = Series(export.path for export in last.series)
         if "filter" in last.manifest["scope"]:
-            write_filtered(last, path, previous, rng)
+            write_filtered(last, path, previous, rng, series=series)
         else:
-            series = Series(export.path for export in last.series)
             write_again(Export(last.path), path, previous, rng, series=series)
         assert files_of(path) == files_of(last.path)
 
 
+def has_grown(export) -> bool:
+    """Tell whether an object of an export has versions of an earlier export."""
+    for path in export.path.glob("data/ocfl/*/*/*/inventory.json"):
+        found = {one.name for one in path.parent.iterdir() if one.is_dir()}
+        if json.loads(path.read_bytes())["versions"].keys() - found:
+            return True
+    return False
+
+
 def test_histories_have_what_the_test_above_needs(tmp_path):
     grown = empty = omitted = forced = later = raised = lowered = 0
+    filled = filled_later = back = 0
     for seed in range(40):
         for last in history(tmp_path / str(seed), seed):
+            if len(last.series) > 1:
+                back += last.series[-2].created > last.created
             if "filter" in last.manifest["scope"]:
+                filled += any(last.path.glob("data/ocfl/*/*/*/v1/content/*"))
+                filled_later += has_grown(last)
                 covered = last.cell_records[last.manifest["tree"]["base"] :]
                 omitted += len(covered) > len(last.records)
 
@@ -154,19 +172,14 @@ def test_histories_have_what_the_test_above_needs(tmp_path):
                 lowered += any(now(r) and not is_public(r) for r in new)
                 continue
             empty += bool(last.empty)
-            if len(last.series) > 1:
-                names = {v["content"].get("version") for v in of_type(last, "version")}
-                grown += bool(names - {"v1", None})
-    assert min(grown, empty, omitted, forced, later, raised, lowered) > 10
+            grown += has_grown(last)
+    assert min(grown, empty, omitted, forced, later, raised, lowered) > 5
+    assert min(filled, back) > 5 and filled_later > 2
 
 
 def before(export) -> set[str]:
     """Return the ids of the records that the earlier exports of a series hold."""
     return {r["id"] for one in export.series[:-1] for r in one.records}
-
-
-def of_type(export, name: str) -> list[dict]:
-    return [record for record in export.records if record["type"] == name]
 
 
 # One cell, to write its exports with other arguments
@@ -189,13 +202,12 @@ class Cell(HonestCell):
         return [record for record in self.all() if record.id not in held]
 
     def send(self, path: Path, records=None, **options) -> Export:
-        created = self.cut = self.latest = max(self.clock, self.latest)
         return write_export(
             path,
             self.all() if records is None else records,
             **{
                 "cell_id": self.id,
-                "created_at": timestamp(created),
+                "created_at": timestamp(self.clock),
                 "content": lambda version: self.content[version.content.digest],
                 **options,
             },
@@ -304,8 +316,11 @@ def test_content_of_versions_that_are_embedded_later(kind, cell, tmp_path):
     assert sorted(asked) == [("1", kind), ("4", "embedded")]
 
     read = Series([first.path, second.path])
-    found = {v.id: (read.pointer(v), read.read_content(v)) for v in all_versions(read)}
-    assert {id: (pointer.version, data) for id, (pointer, data) in found.items()} == {
+    found = {
+        v.id: (ocfl_version(read, v), read.read_content(v)) for v in versions(read)
+    }
+    # In the order in which the cell wrote the pointers.
+    assert found == {
         new["id"]: ("v1", b"new"),
         same["id"]: ("v2", b"same"),
         old["id"]: ("v3", b"old"),
@@ -314,8 +329,13 @@ def test_content_of_versions_that_are_embedded_later(kind, cell, tmp_path):
     assert validate([first.path, second.path]).result == "valid"
 
 
-def all_versions(read: Series) -> list[Version]:
+def versions(read: Export | Series) -> list[Version]:
     return list(read.records(Version))
+
+
+def ocfl_version(read: Export | Series, version: Version) -> str:
+    """Return the OCFL version that has the content of a Version, such as v1."""
+    return read.content_path(version).parents[1].name
 
 
 def test_content_that_is_embedded_later_and_destroyed_in_one_export(cell, tmp_path):
@@ -345,11 +365,6 @@ def test_embedded_events_that_make_no_export(cell, tmp_path, check):
     options = {"content": lambda version: b"two", "check": check}
     message = f"^version {version['id']}: .* not have its digest"
     is_refused(cell, path, ValueError, message, records, **options)
-    records[-1] = records[-1].model_copy(
-        update={"content": records[-1].content.model_copy(update={"version": "v2"})}
-    )
-    message = "content is v2, and the next .* is v1$"
-    is_refused(cell, path, ValueError, message, records, check=check)
 
 
 def test_an_embedded_event_with_another_digest_than_its_target(cell, tmp_path):
@@ -606,24 +621,11 @@ LATE = timestamp(1000 * DAY)
     [
         # The id of a Document does not depend on the cell_id.
         (lambda r: changed(r, Document, 0, cell_id=UUID_V7), "^document .*its cell_id"),
-        (lambda r: changed(r, Person, 0, recorded_at=LATE), "later than created_at"),
         (lambda r: r[1:], "^no record has the seq 0, and one has a later seq$"),
         (lambda r: without(r, Event, 1), "^no record has the seq 6, and one has a"),
         (lambda r: changed(r, Event, 2, seq=6), "^event .* another .* has the seq 6$"),
         (lambda r: changed(r, Event, 2, seq=8), "^no record has the seq 7, and one"),
         (lambda r: [*r, r[-4]], "^version .*: another record has the seq 4$"),
-        (
-            lambda r: changed(r, Event, 2, recorded_at=timestamp(0)),
-            "^the record with the seq 7 has a recorded_at that is earlier than that of",
-        ),
-        (
-            lambda r: renumbered(without(r, Version, 0)),
-            "content is v2, and the next .* is v1$",
-        ),
-        (
-            lambda r: renumbered([*r, r[-4]]),
-            "content is v2, and the next .* is v3$",
-        ),
         (lambda r: changed(r, Version, 0, location=""), "^version .* location: "),
         (lambda r: [*r, Document.model_construct()], "^document without an id: "),
         (
@@ -632,10 +634,10 @@ LATE = timestamp(1000 * DAY)
                 Version,
                 0,
                 content=type(r[3].content).model_construct(
-                    **{**dict(r[3].content), "path": "../../../../../../../out"}
+                    **dict(r[3].content) | {"digest": "sha512:../../../../../../out"}
                 ),
             ),
-            "not every system accepts it as a file name",
+            "^version .* content",
         ),
     ],
 )
@@ -667,14 +669,16 @@ def test_arguments_that_make_no_export(filled, tmp_path):
 
 def test_a_series_that_the_export_cannot_follow(filled, tmp_path):
     first = filled.send(tmp_path / "first")
-    late = filled.send(tmp_path / "late", [], created_at=LATE)
     other = Cell(tmp_path / "other")
     other.id = filled.uuid7()
     for options, message in (
         ({"cell_id": other.id}, "its cell_id is not that"),
         ({"content": None}, "its scope.content is not that"),
-        ({"previous": Series([late.path])}, "its created_at is earlier"),
-        ({}, "not later than the last export of previous"),
+        (
+            {},
+            "^source .*: its seq is 0, and the next one after the last export of "
+            "previous is 8$",
+        ),
     ):
         options = {"previous": Series([first.path]), **options}
         is_refused(filled, tmp_path / "bag", ValueError, message, **options)
@@ -804,45 +808,327 @@ def test_the_working_directory_can_change(cell, tmp_path, monkeypatch, by_record
     assert sorted(os.listdir(tmp_path)) == ["0", "1", "in"]
 
 
-def test_records_from_the_middle_of_a_series(filled, tmp_path):
-    paths = [filled.send(tmp_path / "0").path]
-    filled.clock += DAY
-    middle = filled.person(filled.source_1, "b@example.com")
-    paths.append(filled.send(tmp_path / "1", [], previous=Series(paths)).path)
-    records = [record_from_dict(middle)]
-    message = "not later than the last export of previous"
-    options = {"previous": Series(paths), "check": False}
-    is_refused(filled, tmp_path / "bag", ValueError, message, records, **options)
-
-
-@pytest.mark.parametrize("has_content", [True, False])
-def test_a_gap_after_the_versions_of_a_series(filled, tmp_path, has_content):
-    options = {} if has_content else {"content": None}
-    first = filled.send(tmp_path / "first", **options)
-    filled.clock += DAY
-    filled.version(filled.quote, "3", b"three")
-    filled.version(filled.quote, "4", b"four")
-    records = renumbered(without(filled.after(first), Version, 0), 8)
-    options |= {"previous": Series([first.path]), "check": False}
-    message = "content is v4, and the next one of its Document is v3$"
-    is_refused(filled, tmp_path / "bag", ValueError, message, records, **options)
-
-
-def test_which_records_of_the_earlier_exports_are_read(filled, tmp_path):
-    """All of the last one, for the tree, and the Versions of each for a new one."""
-    first = filled.send(tmp_path / "first")
-    second = filled.send(tmp_path / "second", [], previous=Series([first.path]))
+def test_which_records_of_the_earlier_exports_are_read(cell, tmp_path):
+    """All of the last one, for the tree, and the Versions of each for an Event."""
+    old = cell.version(cell.quote, "1", b"one", kind="fingerprint")
+    cell.version(cell.quote, "2", b"two")
+    first = cell.send(tmp_path / "first")
+    second = cell.send(tmp_path / "second", [], previous=Series([first.path]))
     name = first.path / "data/records/version.jsonl"
     name.write_bytes(b"{}\n")
-    filled.clock += DAY
+    cell.clock += DAY
     both = {"previous": Series([first.path, second.path]), "check": False}
     alone = {"previous": Series([first.path]), "check": False}
-    filled.send(tmp_path / "third", [], **both)
     path = tmp_path / "bag"
-    is_refused(filled, path, ExportError, r"version\.jsonl:1", [], **alone)
+    is_refused(cell, path, ExportError, r"version\.jsonl:1", [], **alone)
+    cell.version(cell.quote, "3", b"three")
+    third = cell.send(tmp_path / "third", cell.all()[-1:], **both)
+    assert [ocfl_version(third, version) for version in versions(third)] == ["v2"]
+    cell.embed(cell.person_1, old, b"one")
+    records = cell.all()[-2:]
+    is_refused(cell, path, ExportError, r"version\.jsonl:1", records, **both)
+
+
+# The times, and the versions of the OCFL objects
+
+
+def test_a_clock_that_steps_back(cell, tmp_path):
+    """The writer takes the times as they are (section 3.5)."""
+    paths, made = [], []
+    for number in range(3):
+        for half in range(2):
+            cell.version(cell.quote, f"{number}.{half}", b"%d.%d" % (number, half))
+            cell.clock -= DAY // 8
+        previous = Series(paths) if paths else None
+        records = cell.all()[previous.next_seq if previous else 0 :]
+        export = cell.send(tmp_path / str(number), records, previous=previous)
+        paths.append(export.path)
+        made.append(instant(export.manifest.created_at))
+        written = [instant(record.recorded_at) for record in records]
+        assert written == sorted(written, reverse=True)
+        assert all(time > made[-1] for time in written)
+        # A record of the next export is earlier than this export.
+        cell.clock -= DAY // 8
+    assert made == sorted(made, reverse=True)
+    read = Series(paths)
+    found = {v.native_id: ocfl_version(read, v) for v in versions(read)}
+    assert list(found.values()) == [f"v{number}" for number in range(1, 7)]
+    assert list(found) == ["0.0", "0.1", "1.0", "1.1", "2.0", "2.1"]
+    report = validate(paths)
+    assert report.result == "valid"
+    assert "time-order" in {note.name for note in report.notes}
+
+
+def test_the_order_of_seq_numbers_the_content(cell, tmp_path):
+    """Not the order of the native ids, of the times or of the records given."""
+    old = cell.version(cell.quote, "1", b"one", kind="fingerprint")
+    cell.version(cell.quote, "9", b"nine")
+    cell.clock -= DAY // 2
+    cell.version(cell.quote, "3", b"three")
+    cell.embed(cell.person_1, old, b"one")
+    cell.version(cell.quote, "2", b"two")
+    for seed in range(5):
+        records = cell.all()
+        random.Random(seed).shuffle(records)
+        export = cell.send(tmp_path / str(seed), records)
+        assert {v.native_id: ocfl_version(export, v) for v in versions(export)} == {
+            "9": "v1",
+            "3": "v2",
+            "1": "v3",
+            "2": "v4",
+        }
+
+
+def test_the_name_of_a_content_file(cell, tmp_path):
+    names = ["a.txt", None, "a/b.txt", "../../../../out", ".", "", "が.txt", "50%.txt"]
+    # The same file name on a Mac, where は and ゛are two characters.
+    names.append("\u304b\u3099.txt")
+    for number, name in enumerate(names):
+        if name == "":
+            continue  # The model refuses it.
+        cell.version(cell.quote, str(number), b"%d" % number, filename=name)
+    export = cell.send(tmp_path / "bag")
+    found = {v.filename: export.content_path(v).name for v in versions(export)}
+    assert found == {
+        "a.txt": "a.txt",
+        **dict.fromkeys(
+            [None, "a/b.txt", "../../../../out", ".", "50%.txt"], "content"
+        ),
+        "が.txt": "が.txt",
+        "\u304b\u3099.txt": "content",
+    }
+    for version in versions(export):
+        assert export.read_content(version) == version.native_id.encode()
+
+
+def test_an_object_that_another_writer_named_differently(cell, tmp_path):
+    """The next export keeps what the inventory before it says (section 7.2)."""
+    for number in (1, 2):
+        cell.version(cell.quote, str(number), b"%d" % number)
+    cell.destroy(cell.person_1, cell.version(cell.quote, "3", b"3"))
+    first = cell.send(tmp_path / "first")
+    change_inventories(
+        first.path, cell.quote, lambda value: rename(value, "v2", "content")
+    )
+    [root] = first.path.glob("data/ocfl/????/????/*")
+    (root / "v2/content/見積書.txt").rename(root / "v2/content/content")
+    seal(first.path)
+    assert validate([first.path]).result == "valid"
+
+    paths = [first.path]
+    for number in (4, 5):
+        cell.clock += DAY
+        cell.version(cell.quote, str(number), b"%d" % number)
+        series = Series(paths)
+        records = cell.all()[series.next_seq :]
+        path = tmp_path / str(number)
+        paths.append(cell.send(path, records, previous=series).path)
+    [last] = paths[-1].glob("data/ocfl/????/????/*/inventory.json")
+    value = json.loads(last.read_bytes())
+    files = {
+        name: [file for files in block["state"].values() for file in files]
+        for name, block in value["versions"].items()
+    }
+    assert files == {
+        "v1": ["見積書.txt"],
+        "v2": ["content"],
+        "v3": [],
+        "v4": ["見積書.txt"],
+        "v5": ["見積書.txt"],
+    }
+    read = Series(paths)
+    kept = [version for version in versions(read) if version.native_id != "3"]
+    assert [read.read_content(v) for v in kept] == [b"1", b"2", b"4", b"5"]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda value: value.pop("versions"),
+        lambda value: value.update(versions=[]),
+        lambda value: value.update(versions={}),
+        lambda value: value.update(versions=None),
+        lambda value: value["versions"].update(v4=value["versions"].pop("v2")),
+        lambda value: value["versions"].update(v2=[]),
+        lambda value: value["versions"]["v1"].pop("created"),
+        lambda value: value["versions"]["v1"].pop("message"),
+        lambda value: value["versions"]["v1"].pop("state"),
+        lambda value: value["versions"]["v1"].update(state={"a": ["b", "c"]}),
+        lambda value: value["versions"]["v1"].update(state={"a": ["b"], "c": ["d"]}),
+        lambda value: value["versions"]["v1"].update(state={"a": 1}),
+        lambda value: value["versions"]["v1"].update(state=[1]),
+    ],
+)
+@pytest.mark.parametrize("check", [True, False])
+def test_an_earlier_inventory_that_is_wrong(filled, tmp_path, edit, check):
+    first = filled.send(tmp_path / "first")
+    [path] = first.path.glob("data/ocfl/????/????/*/inventory.json")
+    value = json.loads(path.read_bytes())
+    edit(value)
+    write(path, json.dumps(value))
+    filled.clock += DAY
     filled.version(filled.quote, "3", b"three")
+    options = {"previous": Series([first.path]), "check": check}
+    message = r"inventory\.json: its versions are not as section 7\.2 gives them$"
     records = filled.all()[-1:]
-    is_refused(filled, path, ExportError, r"version\.jsonl:1", records, **both)
+    is_refused(filled, tmp_path / "bag", ExportError, message, records, **options)
+
+
+NOT_THE_LAST = "it is not the inventory of the last version that the export has"
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["gone", "gone with its digest file", "old", "old with its digest file", "edit"],
+)
+def test_a_damaged_earlier_inventory_gives_no_wrong_numbers(cell, tmp_path, damage):
+    """The last export that has the object has v2, so the next version is v3. An
+    earlier inventory that is used in its place would give v2 again."""
+    cell.version(cell.quote, "1", b"one")
+    first = cell.send(tmp_path / "first")
+    cell.clock += DAY
+    cell.version(cell.quote, "2", b"two")
+    previous = Series([first.path])
+    second = cell.send(tmp_path / "second", cell.after(first), previous=previous)
+    old, path = (
+        next(export.path.glob("data/ocfl/????/????/*/inventory.json"))
+        for export in (first, second)
+    )
+    sidecar = path.with_name("inventory.json.sha512")
+    message = r"second.*inventory\.json: it does not have the digest that inventory"
+    if damage.startswith("old"):
+        shutil.copy(old, path)
+        if damage != "old":
+            shutil.copy(old.with_name(sidecar.name), sidecar)
+            message = rf"second.*inventory\.json: {NOT_THE_LAST}$"
+    elif damage == "edit":
+        path.write_bytes(path.read_bytes().replace(b"v1/content", b"v1/Content"))
+    else:
+        path.unlink()
+        message = r"second.*inventory\.json: it is missing$"
+        if damage != "gone":
+            sidecar.unlink()
+    cell.clock += DAY
+    cell.version(cell.quote, "3", b"three")
+    options = {"previous": Series([first.path, second.path]), "check": False}
+    records = cell.all()[-1:]
+    is_refused(cell, tmp_path / "bag", ExportError, message, records, **options)
+
+
+@pytest.mark.parametrize("is_of_the_first_export", [True, False])
+def test_an_earlier_inventory_that_is_not_the_last_one(
+    cell, tmp_path, is_of_the_first_export
+):
+    """Each has its own digest file. The export has the version after the head of the
+    one, and not the head of the other."""
+    cell.version(cell.quote, "1", b"one")
+    paths = [cell.send(tmp_path / "first").path]
+    cell.clock += DAY
+    # An empty version has an inventory of its own (section 7.2).
+    cell.destroy(cell.person_1, cell.version(cell.quote, "2", b"two"))
+    if is_of_the_first_export:
+        series = Series(paths)
+        records = cell.all()[series.next_seq :]
+        paths.append(cell.send(tmp_path / "second", records, previous=series).path)
+    cell.version(cell.quote, "3", b"three")
+    series = Series(paths)
+    records = cell.all()[series.next_seq :]
+    paths.append(cell.send(tmp_path / "last", records, previous=series).path)
+    roots = [object_of(path, cell.quote) for path in paths]
+    source = roots[0] if is_of_the_first_export else roots[-1] / "v2"
+    for name in ("inventory.json", "inventory.json.sha512"):
+        shutil.copy(source / name, roots[-1] / name)
+
+    cell.clock += DAY
+    cell.version(cell.quote, "4", b"four")
+    options = {"previous": Series(paths), "check": False}
+    message = rf"last.*inventory\.json: {NOT_THE_LAST}$"
+    records = cell.all()[-1:]
+    is_refused(cell, tmp_path / "bag", ExportError, message, records, **options)
+
+
+@pytest.mark.parametrize("check", [True, False])
+@pytest.mark.parametrize("has_another_document", [True, False])
+def test_an_earlier_inventory_of_another_object(
+    cell, tmp_path, has_another_document, check
+):
+    """It has its own digest file, and its last version has the same number. It is
+    that of another Document, or of an export that the cell wrote again with another
+    Version (section 6.3)."""
+    other = cell.quote
+    if has_another_document:
+        other = cell.document(cell.source_1, "order")
+        cell.version(other, "1", b"order")
+    records = cell.all()
+    cell.version(cell.quote, "1", b"one")
+    first = cell.send(tmp_path / "first")
+    wrong = first
+    if not has_another_document:
+        cell.version(cell.quote, "2", b"two")
+        again = [*records, *renumbered(cell.all()[-1:], len(records))]
+        wrong = cell.send(tmp_path / "again", again)
+    for name in ("inventory.json", "inventory.json.sha512"):
+        source, target = (
+            object_of(export.path, document) / name
+            for export, document in ((wrong, other), (first, cell.quote))
+        )
+        assert source.read_bytes() != target.read_bytes()
+        shutil.copy(source, target)
+
+    cell.clock += DAY
+    cell.version(cell.quote, "3", b"three")
+    records = renumbered(cell.all()[-1:], Series([first.path]).next_seq)
+    options = {"previous": Series([first.path]), "check": check}
+    message = rf"first.*inventory\.json: {NOT_THE_LAST}$"
+    is_refused(cell, tmp_path / "bag", ExportError, message, records, **options)
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_an_earlier_digest_file_in_uppercase(cell, tmp_path, check):
+    """OCFL allows both cases, and another writer can have chosen this one."""
+    cell.version(cell.quote, "1", b"one")
+    first = cell.send(tmp_path / "first")
+    for sidecar in first.path.glob("data/ocfl/**/inventory.json.sha512"):
+        digest, name = sidecar.read_text(encoding="utf-8").split()
+        write(sidecar, f"{digest.upper()}  {name}\n")
+    seal(first.path)
+    assert validate([first.path]).result == "valid"
+    cell.clock += DAY
+    cell.version(cell.quote, "2", b"two")
+    previous = Series([first.path])
+    second = cell.send(
+        tmp_path / "second", cell.all()[-1:], previous=previous, check=check
+    )
+    assert validate([first.path, second.path]).result == "valid"
+
+
+def test_an_earlier_inventory_without_its_digest_file(cell, tmp_path):
+    cell.version(cell.quote, "1", b"one")
+    first = cell.send(tmp_path / "first")
+    [sidecar] = first.path.glob("data/ocfl/????/????/*/inventory.json.sha512")
+    sidecar.unlink()
+    cell.clock += DAY
+    cell.version(cell.quote, "2", b"two")
+    options = {"previous": Series([first.path]), "check": False}
+    message = r"inventory\.json: it does not have the digest"
+    records = cell.all()[-1:]
+    is_refused(cell, tmp_path / "bag", ExportError, message, records, **options)
+
+
+def test_an_earlier_inventory_that_cannot_be_read(filled, tmp_path):
+    first = filled.send(tmp_path / "first")
+    [path] = first.path.glob("data/ocfl/????/????/*/inventory.json")
+    filled.clock += DAY
+    filled.version(filled.quote, "3", b"three")
+    records, bag = filled.all()[-1:], tmp_path / "bag"
+    for data, error in ((b"[", ExportError), (b"[" * 10_000, LimitReached)):
+        path.write_bytes(data)
+        options = {"previous": Series([first.path]), "check": False}
+        is_refused(filled, bag, error, r"inventory\.json: ", records, **options)
+    # Without content, and for another Document, nothing needs it.
+    other = filled.document(filled.source_1, "other")
+    filled.version(other, "1", b"one")
+    filled.send(tmp_path / "other", renumbered(filled.all()[-2:], 8), **options)
 
 
 @pytest.mark.parametrize(
@@ -957,7 +1243,7 @@ def test_a_tombstone_of_an_earlier_version(tmp_path):
         tmp_path / "second",
         [record for record in records if record.id not in held],
         cell_id=s.cell.id,
-        created_at=timestamp(s.cell.latest),
+        created_at=timestamp(s.cell.clock),
         content=lambda version: s.cell.content[version.content.digest],
         previous=series,
     )
@@ -980,21 +1266,21 @@ PUBLIC = RecordFilter(
 )
 
 
-def write_filtered(last, path: Path, previous=None, rng=None) -> Export:
-    """Write a filtered export of the test cell again, from what the cell had."""
-    records = last.cell_records
-    if previous:
-        after = instant(previous.exports[-1].manifest.created_at)
-        records = [r for r in records if instant(r["recorded_at"]) > after]
+def write_filtered(last, path: Path, previous, rng, series: Series) -> Export:
+    """Write a filtered export of the test cell again, from what the cell had.
+
+    series is the one that ends with the export.
+    """
+    records = last.cell_records[last.manifest["tree"]["base"] :]
     records = [record_from_dict(record) for record in records]
-    if rng:
-        rng.shuffle(records)
+    rng.shuffle(records)
+    has_content = last.manifest["scope"]["content"] == "included"
     return write_export(
         path,
         iter(records),
         cell_id=last.manifest["cell_id"],
         created_at=last.manifest["created_at"],
-        content=None,
+        content=series.read_content if has_content else None,
         previous=previous,
         filter=PUBLIC,
         export_id=last.id,
@@ -1009,8 +1295,7 @@ def ids(export: Export, kind=None) -> set[str]:
 
 def since(cell: Cell, export: Export) -> list:
     """Return what the cell wrote after an export, also what a filter leaves out."""
-    created = instant(export.manifest.created_at)
-    return [r for r in cell.all() if instant(r.recorded_at) > created]
+    return cell.all()[export.manifest.tree.size :]
 
 
 def tree_lines(export: Export) -> list[tuple[int, int]]:
@@ -1206,7 +1491,6 @@ def test_arguments_that_make_no_filtered_export(filled, tmp_path):
     first = filled.send(tmp_path / "first")
     filtered = filled.send(tmp_path / "filtered", content=None, filter=PUBLIC)
     for options, error, message in (
-        ({"filter": PUBLIC}, ValueError, "holds records only: give no content"),
         ({"filter": PUBLIC.keeps, "content": None}, TypeError, "not a RecordFilter"),
         (
             {"filter": RecordFilter("", PUBLIC.keeps), "content": None},
@@ -1271,7 +1555,6 @@ def test_records_that_make_no_filtered_export(filled, tmp_path):
             "^source .*: another record has its id",
         ),
         (changed(records, Document, 1, cell_id=UUID_V7), ValueError, "its cell_id"),
-        (changed(records, Document, 1, recorded_at=LATE), ValueError, "later than"),
         (changed(records, Document, 1, native_id=""), ValueError, "native_id"),
         ([*records, secret.to_dict()], TypeError, "a dict is not a record"),
     ):
@@ -1279,7 +1562,7 @@ def test_records_that_make_no_filtered_export(filled, tmp_path):
             options = {"content": None, "filter": PUBLIC, "check": check}
             is_refused(filled, tmp_path / "bag", error, message, given, **options)
     first = filled.send(tmp_path / "first", content=None, filter=PUBLIC)
-    message = "not later than the last export of previous"
+    message = "^document .*: its seq is 8, and the next one .* of previous is 9$"
     options = {"content": None, "filter": PUBLIC, "previous": Series([first.path])}
     is_refused(filled, tmp_path / "bag", ValueError, message, [secret], **options)
     # A record that is left out, with the id of one in an earlier export.
@@ -1296,6 +1579,70 @@ def test_records_that_make_no_filtered_export(filled, tmp_path):
         is_refused(filled, tmp_path / "bag", ValueError, message, given, **options)
 
 
+def test_a_filtered_export_with_content(cell, tmp_path):
+    """It has the content of the Versions that it holds, and of no other one."""
+    reference = {"kind": "fingerprint"}
+    cell.version(cell.quote, "1", b"one", labels=RESTRICTED)
+    two = cell.version(cell.quote, "2", b"two")
+    three = cell.version(cell.quote, "3", b"three")
+    four = cell.version(cell.quote, "4", b"four", **reference)
+    five = cell.version(cell.quote, "5", b"five", labels=RESTRICTED, **reference)
+    secret = cell.document(cell.source_1, "secret", RESTRICTED)
+    cell.version(secret, "1", b"under secret")
+    cell.relabel(cell.person_1, three, RESTRICTED)
+    cell.embed(cell.person_1, four, b"four", labels=RESTRICTED)
+    cell.embed(cell.person_1, five, b"five")
+    cell.destroy(cell.person_1, cell.version(cell.quote, "6", b"six"))
+    asked = []
+
+    def content(version):
+        asked.append(version.native_id)
+        return cell.content[version.content.digest]
+
+    options = {"content": content, "filter": PUBLIC}
+    for seed in range(3):
+        records = cell.all()
+        random.Random(seed).shuffle(records)
+        first = cell.send(tmp_path / str(seed), records, **options)
+        assert asked == ["2", "4"]
+        asked.clear()
+    assert first.manifest.scope.content == "included"
+    assert "Scope: full, filtered\n" in (first.path / "bag-info.txt").read_text()
+    # The numbers have no gap that would tell of the Versions that are left out.
+    [root] = first.path.glob("data/ocfl/????/????/*")
+    inventory = json.loads((root / "inventory.json").read_bytes())
+    found = {v.native_id: v.id for v in versions(first)}
+    assert list(found) == ["2", "4", "6"]
+    assert {
+        name: (block["message"], len(block["state"]))
+        for name, block in inventory["versions"].items()
+    } == {"v1": (found["2"], 1), "v2": (found["4"], 1), "v3": (found["6"], 0)}
+    files = first.path.glob("data/ocfl/**/content/*")
+    assert {path.read_bytes() for path in files} == {b"two", b"four"}
+
+    # The next export goes on with the numbers of what the series holds.
+    cell.clock += DAY
+    cell.version(cell.quote, "7", b"seven", labels=RESTRICTED)
+    cell.destroy(cell.person_1, two, labels=RESTRICTED)
+    cell.version(cell.quote, "8", b"eight")
+    options["previous"] = Series([first.path])
+    second = cell.send(tmp_path / "later", since(cell, first), **options)
+    assert asked == ["8"]
+    read = Series([first.path, second.path])
+    states = {v.native_id: read.content_state(v).value for v in versions(read)}
+    assert states == {
+        "2": "intentionally destroyed",
+        "4": "verified",
+        "6": "intentionally destroyed",
+        "8": "verified",
+    }
+    [eight] = versions(second)
+    assert ocfl_version(read, eight) == "v4"
+    for paths in ([first.path], [first.path, second.path]):
+        assert validate([*paths, cell.export().path]).result == "valid"
+        assert validate(paths).result == "valid"
+
+
 class EmptyFilter(RecordFilter):
     """A filter that is false as a list with nothing in it is."""
 
@@ -1305,13 +1652,11 @@ class EmptyFilter(RecordFilter):
 
 def test_a_filter_that_is_false_is_still_a_filter(cell, tmp_path):
     secret = cell.document(cell.source_1, "secret", RESTRICTED)
-    # Without v1, the numbers of the Document have a gap.
     cell.version(cell.quote, "1", b"one", labels=RESTRICTED)
     cell.version(cell.quote, "2", b"two")
     cell.event(cell.person_1, secret, RESTRICTED)
     public = EmptyFilter("restricted records", PUBLIC.keeps)
     assert not public
-    is_refused(cell, tmp_path / "bag", ValueError, "holds records only", filter=public)
     first = cell.send(tmp_path / "0", content=None, filter=public)
     assert first.manifest.scope.filter is not None
     assert secret["id"] not in ids(first)

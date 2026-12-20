@@ -6,7 +6,7 @@ from collections.abc import Iterator
 
 from mekoria.bag import MANIFEST, TREE, Bag
 from mekoria.errors import LimitReached
-from mekoria.schema import RECORD_TYPES, context
+from mekoria.schema import RECORD_TYPES, SPEC_VERSION, context
 from mekoria.validate.report import Recorder
 
 TAG_FILES = ("bagit.txt", "bag-info.txt", "manifest-sha512.txt")
@@ -103,7 +103,7 @@ def check_bag(bag: Bag, manifest: dict | None, report: Recorder) -> None:
 
     if "data/context.jsonld" in bag.files:
         if bag.digest("data/context.jsonld") != hashlib.sha512(context()).hexdigest():
-            message = "it is not the context.jsonld of spec v0.1"
+            message = f"it is not the context.jsonld of spec v{SPEC_VERSION}"
             report.fail("bag-context", bag.path, "data/context.jsonld", message)
     else:
         report.skip("bag-context", bag.path, "data/context.jsonld is missing")

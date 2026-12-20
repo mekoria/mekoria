@@ -1,4 +1,4 @@
-"""Checks exports against spec v0.1, as its section 8 defines a validator.
+"""Checks exports against spec v0.2, as its section 8 defines a validator.
 
     from mekoria.validate import validate
 
@@ -29,6 +29,7 @@ from mekoria.validate.report import (
     Report,
 )
 from mekoria.validate.run import check_run
+from mekoria.validate.times import note_times
 from mekoria.values import Limits
 
 __all__ = [
@@ -89,6 +90,7 @@ def validate(
         runs.append(run)
     for cell in by_cell(runs):
         check_cell(cell, report)
+        note_times(cell, given, report)
     for export in exports:
         if export.manifest is None:
             reason = "it needs manifest-schema"
@@ -98,9 +100,9 @@ def validate(
 
 
 _RUN_CHECKS = (
-    *("reference-", "filter-", "tree-time", "relabel-target", "embed-target"),
-    *("tombstone-", "series-", "ocfl-", "content-", "cell-", "record-id-unique"),
-    *("version-pointer", "version-numbers", "tree-checkpoint"),
+    *("reference-", "filter-", "relabel-target", "embed-target", "tombstone-"),
+    *("series-", "ocfl-", "content-", "cell-", "record-id-unique"),
+    *("version-pointer", "tree-checkpoint"),
 )
 """How the names start of the checks that are made on a run, all or a part of them.
 An export with no usable manifest is in no run."""

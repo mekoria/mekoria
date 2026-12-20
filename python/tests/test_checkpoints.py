@@ -51,7 +51,7 @@ class Scene:
     def checkpoint(self, size: int, time: int) -> dict:
         records = list(self.cell.records.values())[:size]
         return {
-            "spec_version": "0.1",
+            "spec_version": "0.2",
             "cell_id": self.cell.id,
             "created_at": timestamp(time),
             "size": size,
@@ -93,36 +93,79 @@ def test_the_checkpoint_that_an_export_gives(s):
         assert validate(s.paths, checkpoints=[checkpoint]).result == "valid"
 
 
-DAY_2 = 2 * DAY + 2 * HOUR
-"""When the cell wrote record 5. It wrote the first one after a day."""
+FIRST, SECOND = DAY + 2 * HOUR, 2 * DAY + 4 * HOUR
+"""When the cell wrote the exports. They cover 5 records and 8 records."""
 
 
 @pytest.mark.parametrize(
-    ("size", "time", "places"),
+    ("size", "time", "noted"),
     [
-        # Size: the first export has 5 records after a day and two hours, and the
-        # second one 8 records after two days and four hours.
-        (6, DAY + 2 * HOUR, {MANIFEST, 5}),
-        (4, DAY + 2 * HOUR, {MANIFEST, 4}),
-        (4, DAY + 3 * HOUR, {MANIFEST, 4}),
-        (6, DAY + HOUR, {MANIFEST, 5}),
-        (7, DAY_2 + 2 * HOUR, {MANIFEST, 7}),
-        # Records: the cell wrote 3 and 4 after a day and an hour, 5 after DAY_2,
-        # and 6 and 7 an hour later.
-        (3, DAY + HOUR, {3}),
-        (4, DAY, {3}),
-        (4, DAY + HOUR, {4}),
-        (5, DAY_2, {5}),
-        (6, DAY_2 - 1, {5}),
-        (6, DAY_2 + HOUR, {6}),
-        (7, DAY_2, {6}),
-        (7, DAY_2 + HOUR, {7}),
+        (4, FIRST + 1, {0}),
+        (4, FIRST, set()),
+        (6, FIRST, set()),
+        (6, FIRST - 1, {0}),
+        (7, SECOND, set()),
+        (7, SECOND + 1, {1}),
+        # It has more records than the first export and fewer than the second one.
+        (6, 30 * DAY, {1}),
+        # The size is that of an export.
+        (5, SECOND, set()),
+        (5, SECOND + 1, {1}),
+        (8, FIRST, set()),
+        (8, FIRST - 1, {0}),
     ],
 )
-def test_a_wrong_size(s, size, time, places):
-    expected = {s.ids[place] if place != MANIFEST else place for place in places}
-    found = failures(s.paths, s.checkpoint(size, time))
-    assert found == {("tree-checkpoint", place) for place in expected}
+def test_a_checkpoint_at_another_time(s, size, time, noted):
+    """A clock was wrong, or the checkpoint has fewer records than it must. Its root
+    is right, so the result is valid."""
+    checkpoint = s.checkpoint(size, time)
+    report = validate(s.paths, checkpoints=[checkpoint])
+
+    assert report.result == "valid"
+    found = on_times(report)
+    assert [one.export for one in found] == [str(s.paths[n]) for n in sorted(noted)]
+    assert all(checkpoint["created_at"] in one.message for one in found)
+
+
+def on_times(report) -> list:
+    """Return the notes on the times of the exports and the checkpoints. Those on the
+    times of the records are in test_validate_times.py."""
+    notes = [one for one in report.notes if one.name == "time-order"]
+    return [one for one in notes if one.where == MANIFEST]
+
+
+def test_the_message_for_a_checkpoint_at_another_time(s):
+    first, second = (path.name for path in s.paths)
+
+    def notes(size: int, time: int) -> list[str]:
+        report = validate(s.paths, checkpoints=[s.checkpoint(size, time)])
+        return [one.message for one in on_times(report)]
+
+    end = "and its record tree has fewer records"
+    early, late = timestamp(FIRST - 1), timestamp(SECOND + 1)
+    assert notes(6, FIRST - 1) == [
+        f"export {first} is later than the checkpoint of {early}, {end}, 5 and not 6"
+    ]
+    assert notes(6, SECOND + 1) == [
+        f"the checkpoint of {late} is later than export {second}, {end}, 6 and not 8"
+    ]
+
+
+def test_two_checkpoints_that_do_not_agree_on_the_time(s):
+    """The exports cover no more than the two, and were written before them."""
+    s.cell.source("another")
+    more, same = s.checkpoint(9, SECOND + 2), s.checkpoint(8, SECOND + 1)
+    fewer = s.checkpoint(8, SECOND + 3)
+
+    report = validate(s.paths, checkpoints=[fewer, more, same])
+
+    assert report.failed == [] and report.result == "incomplete"
+    [note] = on_times(report)
+    assert note.export == str(s.paths[-1])
+    assert note.message == (
+        f"the checkpoint of {fewer['created_at']} is later than the checkpoint of "
+        f"{more['created_at']}, and its record tree has fewer records, 8 and not 9"
+    )
 
 
 @pytest.mark.parametrize("place", range(6))
@@ -152,9 +195,11 @@ def test_a_root_that_the_exports_do_not_give(s):
     assert not_made(s.paths, *s.right, later) == [reason.format(9)]
     # The second export has one hash for the first four records.
     assert not_made(s.paths[1:], s.right[1]) == [reason.format(3)]
-    # The rules of the size and the records need no root.
+    # Its time is before the exports, so they lack records or a clock was wrong.
     early = s.checkpoint(9, DAY)
-    assert ("tree-checkpoint", MANIFEST) in failures(s.paths, early)
+    assert not_made(s.paths, early) == [reason.format(9)]
+    noted = on_times(validate(s.paths, checkpoints=[early]))
+    assert [one.export for one in noted] == [str(path) for path in s.paths]
 
 
 def test_a_note_says_how_far_the_checkpoints_reach(s):
@@ -214,10 +259,14 @@ def test_checkpoints_of_two_cells(tmp_path):
     one, two = Scene(tmp_path / "one"), Scene(tmp_path / "two")
     two.cell = HonestCell(tmp_path / "two", seed=1)
     two.cell.source()
+    # It is later than the other cell's exports, and covers fewer records.
+    two.cell.clock += 30 * DAY
     other = two.cell.export().path
     both = [one.right[-1], two.checkpoint(1, two.cell.clock)]
     assert both[0]["cell_id"] != both[1]["cell_id"]
-    assert validate([*one.paths, other], checkpoints=both).result == "valid"
+    report = validate([*one.paths, other], checkpoints=both)
+    assert report.result == "valid"
+    assert "time-order" not in {note.name for note in report.notes}
     with pytest.raises(ValueError, match=f"of cell {two.cell.id}, and no export is"):
         validate(one.paths, checkpoints=both)
 
@@ -240,7 +289,7 @@ def test_an_export_with_no_usable_manifest(s):
         {"root": "sha512:00"},
         {"root": None},
         {"created_at": "2026-02-30T00:00:00Z"},
-        {"spec_version": "0.2"},
+        {"spec_version": "0.1"},
         {"note": "x"},
     ],
 )
@@ -341,13 +390,12 @@ def sent(records: list[dict]) -> dict:
 
 
 def stated(records: list[dict]) -> dict:
-    """Return the Decision whose reason a person stated."""
-    [found] = [
+    """Return the first Decision whose reason a person stated."""
+    return next(
         decision
         for decision in of_type(records, "decision")
         if decision["reason"]["kind"] == "stated"
-    ]
-    return found
+    )
 
 
 def swap_the_sent_quote(records, content):
@@ -422,5 +470,12 @@ def test_a_change_is_seen_with_the_right_checkpoint(change, tmp_path):
     # The bag alone shows nothing if the tree is written again.
     path = rewrite(change, tmp_path / "new-tree", True)
     assert validate([path]).result == "valid"
-    found = {name for name, _ in failures([path], golden_checkpoint())}
-    assert found == {"tree-checkpoint"}
+    checkpoint = golden_checkpoint()
+    if "remove" in change.__name__:
+        # It has fewer records than the checkpoint, so it cannot be compared.
+        size = checkpoint["size"]
+        reason = f"the run does not give the root of the first {size} records"
+        assert not_made([path], checkpoint) == [reason]
+    else:
+        found = {name for name, _ in failures([path], checkpoint)}
+        assert found == {"tree-checkpoint"}

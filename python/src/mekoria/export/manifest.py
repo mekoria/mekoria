@@ -6,7 +6,6 @@ from typing import Annotated, ClassVar, Literal, Self
 from pydantic import Field, model_validator
 
 from mekoria.models import CellId, Count, Digest, Text, Timestamp, Uuid, _Object
-from mekoria.values import instant
 
 
 class Filter(_Object):
@@ -27,8 +26,6 @@ class Scope(_Object):
     def _check_scope(self) -> Self:
         if (self.range == "incremental") != (self.previous_export_id is not None):
             raise ValueError("only an incremental export has a previous_export_id")
-        if self.filter and self.content == "included":
-            raise ValueError("an export with a filter cannot include content")
         return self
 
 
@@ -82,7 +79,7 @@ class Checkpoint(_Object):
 
     _is_one_line: ClassVar[bool] = False
 
-    spec_version: Literal["0.1"] = "0.1"
+    spec_version: Literal["0.2"] = "0.2"
     cell_id: CellId
     created_at: Timestamp
     size: Count
@@ -94,7 +91,7 @@ class Manifest(_Object):
 
     _is_one_line: ClassVar[bool] = False
 
-    spec_version: Literal["0.1"] = "0.1"
+    spec_version: Literal["0.2"] = "0.2"
     export_id: CellId
     cell_id: CellId
     created_at: Timestamp
@@ -140,11 +137,6 @@ class Manifest(_Object):
             return "one of it and the export before has a filter"
         if self.scope.content != before.scope.content:
             return "its scope.content is not that of the export before"
-        created, earlier = instant(self.created_at), instant(before.created_at)
-        if created < earlier:
-            return "its created_at is earlier than that of the export before"
         if self.tree.base != before.tree.size:
             return "its tree.base is not the tree.size of the export before"
-        if created == earlier and self.tree.size != before.tree.size:
-            return "its created_at is that of the export before, and not its tree.size"
         return None

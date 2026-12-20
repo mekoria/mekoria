@@ -65,8 +65,6 @@ count_is_wrong
     record-count 1 data/records/decision.jsonl
 record_of_another_cell
     record-cell 1 decision
-record_later_than_its_export
-    record-time 1 sent
 record_twice_in_an_export
     record-id-unique 1 decision
 record_line_twice_in_a_file
@@ -83,14 +81,10 @@ tombstone_for_a_deletion_request_with_version_5
     id-version 0 tombstone
 document_with_the_name_of_another
     id-name 0 document
-pointer_to_another_object
-    version-pointer 0 quote_1
-first_version_is_v2
-    version-numbers 0 quote_1
-two_versions_are_v1
-    version-numbers 0 quote_2
-version_numbers_go_back
-    version-numbers 0 quote_1
+pointer_with_an_ocfl_version
+    record-schema 0 quote_1 (data/records/version.jsonl:1)
+record_written_with_the_label_withdrawn
+    record-schema 0 decision (data/records/decision.jsonl:1)
 edge_to_itself
     edge-ends 0 edge
 record_with_a_cell_id_of_version_5
@@ -98,8 +92,6 @@ record_with_a_cell_id_of_version_5
     record-cell 1 decision
 person_named_by_the_second_identifier
     id-name 0 person
-path_of_256_bytes
-    version-pointer 0 version
 actor_that_does_not_exist
     reference-found 0 event
 event_names_a_later_version
@@ -137,7 +129,6 @@ seq_after_the_last_position
 seq_before_the_base
     tree-omitted 1 data/manifest.json
     tree-seq 1 quote_2
-    version-numbers 1 quote_2
 record_is_missing
     tree-omitted 0 data/manifest.json
 record_left_out_with_no_filter
@@ -172,26 +163,26 @@ later_export_starts_too_late
     tree-base 1 data/manifest.json
 later_export_starts_too_early
     record-id-unique 1 event
-    series-time 1 event
     tree-base 1 data/manifest.json
     tree-seq 1 event
 cell_changed_a_record_after_the_first_export
     tree-base 1 data/manifest.json
-times_go_back
-    tree-time 0 event
-two_times_before_a_later_one
-    tree-time 0 early
-    tree-time 0 middle
 label_set_and_unset
     relabel-names 0 event
 relabel_gives_a_person_a_hold
     relabel-target 0 event
+relabel_withdraws_a_version
+    relabel-target 0 event
+relabel_withdraws_a_relabeled_event
+    relabel-target 0 again
+relabel_withdraws_an_embedded_event
+    relabel-target 0 again
+relabel_withdraws_a_record_of_an_earlier_export
+    relabel-target 1 event
 relabel_targets_itself
     reference-order 0 relabeled
 relabel_targets_a_later_record
     reference-order 0 event
-tombstone_occurred_after_it_was_recorded
-    tombstone-time 0 tombstone
 tombstone_before_its_target
     reference-order 0 tombstone
 tombstone_for_a_fingerprint
@@ -223,10 +214,8 @@ export_of_another_cell
     tree-base 1 data/manifest.json
 content_left_out_later
     series-scope 1 data/manifest.json
-record_not_later_than_the_export_before
-    series-time 1 decision
-more_records_at_the_time_of_the_export_before
-    series-time 1 data/manifest.json
+filter_in_a_later_export_only
+    series-scope 1 data/manifest.json
 content_file_is_gone
     content-missing 0 prices_1
     ocfl-valid 0 data/ocfl/prices/v1/content/見積書.txt
@@ -248,7 +237,26 @@ inventory_with_fixity
     ocfl-inventory 0 data/ocfl/prices/inventory.json
     ocfl-inventory 0 data/ocfl/prices/v1/inventory.json
 inventory_with_another_message
-    ocfl-inventory 0 data/ocfl/prices/inventory.json
+    content-missing 0 prices_1
+    ocfl-versions 0 prices_1
+inventory_with_two_messages_in_the_wrong_order
+    content-corrupt 0 quote_1
+    content-corrupt 0 quote_2
+    ocfl-versions 0 quote_1
+    ocfl-versions 0 quote_2
+object_with_its_versions_in_the_wrong_order
+    ocfl-inventory 0 data/ocfl/quote/inventory.json
+    ocfl-state 0 quote_1
+    ocfl-state 0 quote_2
+    ocfl-versions 0 quote_1
+    ocfl-versions 0 quote_2
+two_versions_with_one_message
+    content-missing 0 quote_2
+    ocfl-versions 0 quote_2
+content_file_with_another_name_than_the_filename
+    ocfl-state 0 prices_1
+content_file_with_a_filename_that_is_not_allowed
+    ocfl-state 0 prices_1
 inventory_with_an_escape
     ocfl-inventory 0 data/ocfl/prices/inventory.json
     ocfl-inventory 0 data/ocfl/prices/v1/inventory.json
@@ -292,13 +300,17 @@ version_before_the_last_is_empty_with_no_tombstone
 last_version_without_its_record
     ocfl-layout 0 data/ocfl/quote/inventory.json
     ocfl-versions 0 data/ocfl/quote/inventory.json
-wrong_inventories_before_versions_without_their_records
+wrong_inventories_before_a_version_without_its_record
     ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
     ocfl-inventory 0 data/ocfl/quote/v4/inventory.json
     ocfl-layout 0 data/ocfl/quote/inventory.json
     ocfl-valid 0 data/ocfl/quote/v4
     ocfl-versions 0 data/ocfl/quote/inventory.json
-    version-numbers 0 version
+version_without_its_record_before_another
+    ocfl-layout 0 data/ocfl/quote/inventory.json
+    ocfl-state 0 quote_3
+    ocfl-versions 0 data/ocfl/quote/inventory.json
+    ocfl-versions 0 quote_3
 content_gone_before_its_tombstone
     content-missing 0 quote_1
     ocfl-valid 0 data/ocfl/quote/v1/content/見積書.txt
@@ -312,6 +324,7 @@ later_export_without_the_inventory_digest
     ocfl-layout 1 data/ocfl/quote/inventory.json.sha512
     ocfl-valid 1 data/ocfl/quote/inventory.json
 later_export_without_the_inventory
+    content-missing 1 quote_2
     ocfl-layout 1 data/ocfl/quote/inventory.json
     ocfl-valid 1 data/ocfl/quote/inventory.json.sha512
     ocfl-valid 1 data/ocfl/quote/v2
@@ -325,6 +338,7 @@ earlier_export_with_a_malformed_inventory_digest
 earlier_export_with_the_inventory_of_the_later_one
     ocfl-layout 0 data/ocfl/quote/inventory.json
 earlier_export_with_an_inventory_before_its_last_version
+    content-missing 0 quote_2
     ocfl-layout 0 data/ocfl/quote/inventory.json
 earlier_export_with_an_inventory_in_other_bytes
     ocfl-inventory 0 data/ocfl/quote/inventory.json
@@ -361,6 +375,7 @@ two_inventories_with_different_wrong_times
     ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
     ocfl-inventory 1 data/ocfl/quote/inventory.json
 two_inventories_that_rename_content_differently
+    content-missing 0 quote_1
     ocfl-inventory 0 data/ocfl/quote/inventory.json
     ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
     ocfl-state 1 data/ocfl/quote/inventory.json
@@ -378,6 +393,7 @@ two_inventories_that_list_different_missing_files
     ocfl-valid 1 data/ocfl/quote/v1/content/two
     ocfl-valid 1 data/ocfl/quote/v1/inventory.json
 last_of_three_inventories_is_the_first_one
+    content-missing 2 quote_3
     ocfl-layout 2 data/ocfl/quote/inventory.json
     ocfl-valid 2 data/ocfl/quote/v2
     ocfl-valid 2 data/ocfl/quote/v3
@@ -434,6 +450,8 @@ content_gone_from_an_object_that_grew_later
     ocfl-valid 0 data/ocfl/quote/v1/content/見積書.txt
 inventory_with_another_time
     ocfl-inventory 0 data/ocfl/prices/inventory.json
+inventory_with_a_time_written_in_another_way
+    ocfl-inventory 0 data/ocfl/quote/inventory.json
 earlier_inventory_with_another_message
     ocfl-inventory 0 data/ocfl/quote/v1/inventory.json
 content_directory_for_destroyed_content
@@ -453,33 +471,28 @@ filtered_run_has_another_hash_for_two_records
     cell-tree 1 data/tree.jsonl:1
 filtered_run_given_first_has_another_hash
     cell-tree 0 data/tree.jsonl:1
-last_record_is_gone_from_a_later_run
-    cell-checkpoint 0 data/manifest.json
-    cell-checkpoint 0 decision
-    cell-checkpoint 1 data/manifest.json
 record_before_the_last_is_gone_from_a_later_run
     cell-checkpoint 0 data/manifest.json
-    cell-checkpoint 0 sent
-    cell-checkpoint 1 data/manifest.json
     cell-record 1 sent
     cell-tree 1 sent
 tree_forks
     cell-checkpoint 0 data/manifest.json
     cell-checkpoint 1 data/manifest.json
     cell-tree 1 other
-last_records_are_gone_from_a_later_run
-    cell-checkpoint 0 data/manifest.json
-    cell-checkpoint 0 quote_2
-    cell-checkpoint 1 data/manifest.json
-run_lacks_a_record_that_another_left_out_at_the_same_time
-    cell-checkpoint 0 data/manifest.json
-    cell-checkpoint 1 data/manifest.json
 filter_hides_a_relabel
     cell-filter-kept 1 data/tree.jsonl:1
 filter_hides_a_tombstone
     cell-filter-kept 1 data/tree.jsonl:1
+filter_hides_a_tombstone_in_an_export_with_content
+    cell-filter-kept 1 data/tree.jsonl:1
+    content-missing 1 quote_1
+    ocfl-state 1 quote_1
 filter_hides_an_embedded_event
     cell-filter-kept 1 data/tree.jsonl:1
+filter_hides_an_embedded_event_in_an_export_with_content
+    cell-filter-kept 1 data/tree.jsonl:1
+    ocfl-layout 1 data/ocfl/quote/inventory.json
+    ocfl-versions 1 data/ocfl/quote/inventory.json
 embedded_event_before_its_target
     reference-order 0 embedded
 embedded_event_after_a_tombstone
@@ -496,16 +509,8 @@ two_embedded_events_for_one_version
 embedded_event_with_version_7
     id-name 0 embedded
     id-version 0 embedded
-embedded_event_points_to_another_object
-    version-pointer 0 embedded
 embedded_event_with_another_digest
     version-pointer 1 embedded
-embedded_event_with_a_path_of_256_bytes
-    version-pointer 0 embedded
-embedded_event_skips_a_number
-    version-numbers 0 embedded
-embedded_event_with_the_number_of_a_later_version
-    version-numbers 0 embedded
 embedded_event_names_nothing
     reference-found 0 embedded
 embedded_event_for_a_document
@@ -514,23 +519,21 @@ filter_leaves_out_the_target_of_an_embedded_event
     filter-parent 0 embedded
 content_embedded_later_is_gone
     content-missing 1 draft
-    ocfl-valid 1 data/ocfl/quote/v3/content/後で.txt
+    ocfl-valid 1 data/ocfl/quote/v3/content/見積書.txt
 inventory_with_the_time_of_a_version_embedded_later
     ocfl-inventory 1 data/ocfl/quote/inventory.json
 later_inventory_with_the_time_of_a_version_embedded_later
     ocfl-inventory 1 data/ocfl/quote/inventory.json
 later_inventory_with_the_id_of_an_embedded_event
-    ocfl-inventory 1 data/ocfl/quote/inventory.json
+    ocfl-versions 1 data/ocfl/quote/inventory.json
 inventory_with_the_id_of_an_embedded_event
-    ocfl-inventory 0 data/ocfl/quote/inventory.json
-record_that_only_a_run_that_is_not_whole_has
-    cell-checkpoint 0 data/manifest.json
-    cell-checkpoint 0 decision
-    cell-checkpoint 1 data/manifest.json
+    content-missing 0 draft
+    ocfl-versions 0 embedded
+inventory_with_another_message_and_a_run_without_the_version
+    content-missing 0 draft
+    ocfl-versions 0 embedded
 later_event_with_the_id_of_an_earlier_one
     record-id-unique 1 event
-content_destroyed_before_an_export_that_lacks_the_tombstone
-    cell-destroyed 1 tombstone
 """
 
 

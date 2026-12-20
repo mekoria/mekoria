@@ -1,4 +1,4 @@
-"""The JSON Schemas and the JSON-LD context of spec v0.1, as files in the package.
+"""The JSON Schemas and the JSON-LD context of spec v0.2, as files in the package.
 
 The files are copies of spec/schema/ and spec/context.jsonld.
 """
@@ -7,7 +7,7 @@ import json
 from functools import cache
 from importlib.resources import files
 
-SPEC_VERSION = "0.1"
+SPEC_VERSION = "0.2"
 RECORD_TYPES = (
     "source",
     "document",

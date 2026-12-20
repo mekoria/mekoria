@@ -66,12 +66,26 @@ def object_root(document_id: str) -> Path:
     return OCFL / document_id[:4] / document_id[4:8] / document_id
 
 
+def ocfl_version(version: dict) -> str | None:
+    """Return the number that section 7.2 gives a Version, if it is embedded."""
+    embedded = EMBEDDED.get(version["document_id"], [])
+    return f"v{embedded.index(version) + 1}" if version in embedded else None
+
+
 def stored(version: dict) -> bytes | None:
-    """Return the bytes that the bag holds for an embedded Version, or None."""
-    pointer = pointer_record(version)["content"]
+    """Return the bytes that the bag holds for an embedded Version, or None.
+
+    They are found as section 7.2 says, with no other record than the Version.
+    """
     root = object_root(version["document_id"])
-    path = root / pointer["version"] / "content" / pointer["path"]
-    return path.read_bytes() if path.exists() else None
+    inventory = json.loads((root / "inventory.json").read_text(encoding="utf-8"))
+    [(name, state)] = [
+        (name, block["state"])
+        for name, block in inventory["versions"].items()
+        if block["message"] == version["id"]
+    ]
+    paths = [root / name / "content" / path for [path] in state.values()]
+    return paths[0].read_bytes() if paths and paths[0].exists() else None
 
 
 def content_state(version: dict) -> str:
@@ -193,7 +207,7 @@ def test_bag_info_agrees_with_the_manifest():
     assert info == {
         "Bagging-Date": MANIFEST["created_at"][:10],
         "External-Identifier": f"urn:uuid:{MANIFEST['export_id']}",
-        "Mekoria-Spec-Version": "0.1",
+        "Mekoria-Spec-Version": "0.2",
         "Mekoria-Cell-Id": MANIFEST["cell_id"],
         "Mekoria-Created-At": MANIFEST["created_at"],
         "Mekoria-Export-Scope": "full",
@@ -250,7 +264,7 @@ def test_identifiers_follow_section_3_1():
             assert r["id"] == uuid5(cell, f"event:embedded:{r['target_id']}")
         else:
             assert uuid.UUID(r["id"]).version == (5 if "source_id" in r else 7)
-    assert [uuid.UUID(r["id"]).version for r in RECORDS["decision"]] == [7, 5]
+    assert [uuid.UUID(r["id"]).version for r in RECORDS["decision"]] == [7, 5, 7]
     assert uuid.UUID(cell).version == uuid.UUID(MANIFEST["export_id"]).version == 7
 
 
@@ -323,9 +337,10 @@ def test_the_tombstone_follows_the_retention_label():
     assert tombstone["occurred_at"] <= tombstone["recorded_at"]
     assert target["recorded_at"] <= tombstone["recorded_at"]
     assert BY_ID[tombstone["actor_id"]]["display_name"] == "佐藤 健"
-    # The one relabeled Event holds another Document, so the labels below are the
-    # effective ones.
-    [hold] = [r for r in RECORDS["event"] if r["action"] == "relabeled"]
+    # One relabeled Event withdraws an Edge, and the other holds another Document, so
+    # the labels below are the effective ones.
+    withdrawal, hold = (r for r in RECORDS["event"] if r["action"] == "relabeled")
+    assert BY_ID[withdrawal["target_id"]]["type"] == "edge"
     assert hold["changes"].keys() == {"set"} and "hold" in hold["changes"]["set"]
     assert BY_ID[hold["target_id"]]["type"] == "document"
     assert hold["target_id"] != target["document_id"]
@@ -335,10 +350,7 @@ def test_the_tombstone_follows_the_retention_label():
 
 def test_the_bag_shows_each_content_state_that_is_not_an_error():
     found = {
-        (
-            BY_ID[v["document_id"]]["native_id"],
-            pointer_record(v)["content"].get("version"),
-        ): (
+        (BY_ID[v["document_id"]]["native_id"], ocfl_version(v)): (
             v.get("filename"),
             content_state(v),
         )
@@ -364,10 +376,7 @@ def test_a_version_that_was_embedded_later_has_the_last_ocfl_version():
     assert version["content"]["kind"] == "fingerprint"
     assert version["content"]["digest"] == event["content"]["digest"]
     # Version 3.0 is the newer one, and its bytes were there first.
-    assert [
-        (v["native_id"], pointer_record(v)["content"]["version"])
-        for v in EMBEDDED[version["document_id"]]
-    ] == [("3.0", "v1"), ("2.0", "v2")]
+    assert [v["native_id"] for v in EMBEDDED[version["document_id"]]] == ["3.0", "2.0"]
     assert BY_ID[event["actor_id"]]["display_name"] == "佐藤 健"
 
 
@@ -382,14 +391,15 @@ def test_an_object_holds_what_its_version_records_say(document):
     assert recorded == sorted(recorded)
     for number, v in enumerate(EMBEDDED[document], start=1):
         name, pointer = f"v{number}", pointer_record(v)["content"]
-        assert pointer["ocfl_object"] == f"urn:uuid:{document}"
-        assert pointer["version"] == name
+        assert pointer.keys() == {"kind", "digest"}
         state = {}
         if v["id"] not in DESTROYED:
             digest = pointer["digest"].removeprefix("sha512:")
-            path = f"{name}/content/{pointer['path']}"
+            # Every system accepts the names in this bag.
+            file = v.get("filename", "content")
+            path = f"{name}/content/{file}"
             assert hashlib.sha512(found.pop(path)).hexdigest() == digest
-            state = {digest: [pointer["path"]]}
+            state = {digest: [file]}
             manifest.setdefault(digest, []).append(path)
         versions[name] = {
             "created": recorded[number - 1],
@@ -418,22 +428,40 @@ def test_an_object_holds_what_its_version_records_say(document):
     }
 
 
-def test_the_decisions_are_one_stated_and_one_inferred():
+def test_the_decisions_about_the_quote_are_one_stated_and_one_inferred():
     # Both Decisions led to their subject, so neither is later than it. That is
     # not a rule for every Decision: one can be about an older record.
-    made = [r["occurred_at"] for r in RECORDS["decision"]]
-    led_to = [BY_ID[r["subject_id"]]["occurred_at"] for r in RECORDS["decision"]]
+    decisions = RECORDS["decision"][:2]
+    made = [r["occurred_at"] for r in decisions]
+    led_to = [BY_ID[r["subject_id"]]["occurred_at"] for r in decisions]
     assert made[0] < led_to[0] and made[1] == led_to[1]
-    stated, inferred = (r["reason"] for r in RECORDS["decision"])
+    stated, inferred = (r["reason"] for r in decisions)
     assert (stated["kind"], inferred["kind"]) == ("stated", "inferred")
     assert BY_ID[stated["stated_by"]]["display_name"] == "田中 花子"
     assert inferred["evidence"] and inferred["confidence"] == "medium"
 
 
+def test_one_edge_is_withdrawn_and_a_decision_says_why():
+    """Section 3.4: an Event says that the claim of the Edge is wrong."""
+    withdrawals = {
+        r["target_id"]: r
+        for r in RECORDS["event"]
+        if "withdrawn" in r.get("changes", {}).get("set", {})
+    }
+    [(edge, event)] = withdrawals.items()
+    assert event["changes"] == {"set": {"withdrawn": True}}
+    assert BY_ID[edge]["relation"] == "derived_from"
+    assert BY_ID[edge]["decided_by"]["rule"] == "same-folder-order"
+    assert BY_ID[edge]["seq"] < event["seq"]
+    # The Edge itself does not change.
+    assert all("withdrawn" not in record["labels"] for record in BY_ID.values())
+    [why] = [r for r in RECORDS["decision"] if r["subject_id"] == event["id"]]
+    assert why["reason"]["kind"] == "stated"
+    assert why["reason"]["stated_by"] == event["actor_id"]
+
+
 def test_the_email_is_kept_as_it_was_sent():
-    [message] = [
-        v for v in RECORDS["version"] if v["content"].get("path") == "message.eml"
-    ]
+    [message] = [v for v in RECORDS["version"] if "filename" not in v]
     data = stored(message)
     assert data.isascii()
     assert b"charset=ISO-2022-JP\r\n" in data

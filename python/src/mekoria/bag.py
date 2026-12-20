@@ -1,4 +1,4 @@
-"""The files of an export, for the reader and the validator.
+"""The files of an export, for the reader, the writer and the validator.
 
 A Bag finds its files by listing directories and never follows a symbolic link.
 Other modules ask it for a file by the name it found. A path in a manifest, an
@@ -8,7 +8,10 @@ outside the bag.
 
 import hashlib
 import os
+import re
 import sys
+import unicodedata
+from typing import Any, NamedTuple
 
 from mekoria.errors import LimitReached
 from mekoria.values import Limits
@@ -28,6 +31,16 @@ LAYOUT_CONFIG = {
     "zeroPadding": "left",
     "reverseObjectRoot": False,
 }
+INVENTORY = "inventory.json"
+OCFL_VERSION = re.compile("v[1-9][0-9]*")
+"""The name of an OCFL version. It has no leading zeros (section 7.2)."""
+# The names that section 7.3 forbids for a content file.
+_BAD_FILE_NAME = re.compile(
+    r'[\x00-\x1f\x7f\x85\u2028\u2029"*/:<>?\\|%]'
+    r"|[ .\xa0\u1680\u2000-\u200a\u202f\u205f\u3000]\Z"
+    r"|\A(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|\Z)",
+    re.IGNORECASE | re.ASCII,
+)
 _CHUNK = 1024 * 1024
 _MOUNT_POINT = 0xA0000003
 """stat.IO_REPARSE_TAG_MOUNT_POINT, which only Windows has."""
@@ -102,11 +115,78 @@ def object_directory(document: str) -> str:
     return f"{document[:4]}/{document[4:8]}/{document}"
 
 
-def content_place(version: str, path: str) -> str:
-    """Return where an object has a file of one of its OCFL versions."""
-    return f"{version}/content/{path}"
+def is_content_file(name: str) -> bool:
+    """Tell whether a content file can have this name (section 7.3)."""
+    return (
+        0 < len(name.encode("utf-8", "surrogatepass")) <= 255
+        and _BAD_FILE_NAME.search(name) is None
+    )
 
 
-def content_name(document: str, version: str, path: str) -> str:
-    """Return the name in the bag of the content of a Document's OCFL version."""
-    return f"{OCFL}{object_directory(document)}/{content_place(version, path)}"
+def content_file(filename: str | None) -> str:
+    """Return the name of the file that the writer gives the content of a Version.
+
+    It is the Version's `filename`, if section 7.3 allows it and it is in the
+    normalization form C, and otherwise `content`.
+    """
+    if (
+        filename is not None
+        and is_content_file(filename)
+        and unicodedata.is_normalized("NFC", filename)
+    ):
+        return filename
+    return "content"
+
+
+def content_place(version: str, file: str) -> str:
+    """Return where an object has the file of one of its OCFL versions."""
+    return f"{version}/content/{file}"
+
+
+class Stored(NamedTuple):
+    """Where an inventory says that an object has the content of a Version."""
+
+    version: str
+    """The OCFL version, such as v1."""
+    file: str | None
+    """The name of the file. None if the OCFL version does not have one file."""
+
+
+def stored_contents(inventory: Any) -> dict[str, Stored]:
+    """Return where an OCFL object has the content of each Version, by the id of
+    the Version, which is the `message` of the OCFL version (section 7.2).
+
+    inventory is the JSON value of its `inventory.json`. This leaves out a version
+    that has no message or no state, or whose name is not one that section 7.2 gives.
+    """
+    found: dict[str, Stored] = {}
+    versions = inventory.get("versions") if isinstance(inventory, dict) else None
+    for name, block in versions.items() if isinstance(versions, dict) else ():
+        if not OCFL_VERSION.fullmatch(name) or not isinstance(block, dict):
+            continue
+        message, state = block.get("message"), block.get("state")
+        if not isinstance(message, str) or not isinstance(state, dict):
+            continue
+        files = [
+            file
+            for names in state.values()
+            for file in (names if isinstance(names, list) else [None])
+        ]
+        one = files[0] if len(files) == 1 and isinstance(files[0], str) else None
+        # Two OCFL versions with one message are an error. The first one counts.
+        found.setdefault(message, Stored(name, one))
+    return found
+
+
+def stored_name(document: str, stored: Stored | None) -> str | None:
+    """Return the name in the bag of a content file of a Document's object, or None
+    if the object has no file for the Version."""
+    if stored is None or stored.file is None:
+        return None
+    place = content_place(stored.version, stored.file)
+    return f"{OCFL}{object_directory(document)}/{place}"
+
+
+def inventory_name(document: str) -> str:
+    """Return the name in the bag of the inventory of a Document's object."""
+    return f"{OCFL}{object_directory(document)}/{INVENTORY}"

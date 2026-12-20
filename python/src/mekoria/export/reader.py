@@ -7,7 +7,14 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, TypeVar, overload
 
-from mekoria.bag import MANIFEST, TREE, Bag, content_name
+from mekoria.bag import (
+    MANIFEST,
+    TREE,
+    Bag,
+    inventory_name,
+    stored_contents,
+    stored_name,
+)
 from mekoria.errors import (
     ContentUnavailable,
     ExportError,
@@ -30,7 +37,7 @@ from mekoria.models import (
 )
 from mekoria.schema import SPEC_VERSION
 from mekoria.tree import Piece, Stack, from_text, leaf_hash, to_text
-from mekoria.values import Limits, canonical, instant, sha512
+from mekoria.values import Limits, canonical, parse, sha512
 
 R = TypeVar("R", bound=Record)
 T = TypeVar("T")
@@ -103,9 +110,6 @@ class Export:
         self._bag = Bag(Path(path).absolute(), Limits() if limits is None else limits)
         self.path = Path(self._bag.path)
         self.manifest: Manifest = self._read_manifest()
-        self._created = instant(self.manifest.created_at)
-        self._after: int | None = None
-        """The created_at of the export before, if a Series opened this one."""
         self._once = Once()
 
     def __repr__(self) -> str:
@@ -168,13 +172,6 @@ class Export:
                 raise ValueError("its cell_id is not that of the export")
             if not tree.base <= record.seq < tree.size:
                 raise ValueError("its seq is not one that the export covers")
-            recorded = instant(record.recorded_at)
-            if recorded > self._created:
-                raise ValueError(
-                    "its recorded_at is later than the export's created_at"
-                )
-            if self._after is not None and recorded <= self._after:
-                raise ValueError("its recorded_at is not later than the export before")
             return record
 
         name, number = f"data/records/{record_type}.jsonl", 0
@@ -273,10 +270,27 @@ class Export:
             raise ExportError(f"{self._place(TREE)}: {message}")
         return stack
 
+    def _inventory(self, document: str) -> Any:
+        """Return the JSON value of the inventory of a Document's object, or None if
+        the export has none.
+
+        Raises ExportError if it is not JSON, and LimitReached if it is over a limit.
+        """
+        name = inventory_name(document)
+        if name not in self._bag.files:
+            return None
+        try:
+            return parse(self._bag.read(name), self.limits)
+        except LimitReached as error:
+            raise LimitReached(f"{self._place(name)}: {error}") from None
+        except ValueError as error:
+            raise ExportError(f"{self._place(name)}: {error}") from None
+
     # The four methods below read the export's Versions on the first call, its Events
     # if the Version was not embedded when it was written, and two of them its
-    # Tombstones. They know nothing of a later export of the series: its `embedded`
-    # Events and its Tombstones are for `Series`.
+    # Tombstones. Three read the inventory of the Document's object, once, to find the
+    # file. They know nothing of a later export of the series: its `embedded` Events
+    # and its Tombstones are for `Series`.
 
     def pointer(self, version: Version) -> Pointer:
         """Return the effective content pointer of a Version that this export holds
@@ -297,7 +311,8 @@ class Export:
         """Return the file with a Version's content, or None if there is none.
 
         This does not check the bytes. `content_state` does. Raises what `pointer`
-        raises.
+        raises, and ExportError if the inventory that says where the file is cannot
+        be read.
         """
         return self._content_path(version, self.pointer(version))
 
@@ -306,7 +321,7 @@ class Export:
 
         This reads the content once to check its digest, a part at a time, and
         keeps the digest. A Tombstone in a later export of the series is not known
-        here: use `Series.content_state` for that. Raises what `pointer` raises.
+        here: use `Series.content_state` for that. Raises what `content_path` raises.
         """
         return self._content_state(version, self.pointer(version))
 
@@ -314,7 +329,7 @@ class Export:
         """Return the content of a Version that this export holds.
 
         Raises ContentUnavailable if its state is not *verified*, and what
-        `pointer` raises. The content can be larger than the memory: use
+        `content_path` raises. The content can be larger than the memory: use
         `content_state` and `content_path` then.
         """
         return self._read_content(version, self.pointer(version))
@@ -327,7 +342,11 @@ class Export:
             return None
         if self.manifest.scope.content != "included":
             return None
-        name = content_name(version.document_id, pointer.version, pointer.path)
+        document = version.document_id
+        contents = self._once.get(
+            ("contents", document), lambda: stored_contents(self._inventory(document))
+        )
+        name = stored_name(document, contents.get(version.id))
         return name if name in self._bag.files else None
 
     def _content_path(self, version: Version, pointer: Pointer) -> Path | None:

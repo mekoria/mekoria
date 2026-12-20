@@ -1,17 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/checkpoint.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/checkpoint.schema.json",
   "title": "Checkpoint",
   "description": "What a cell's record tree was at one time. It is kept apart from the cell's exports, to check them against it.",
   "type": "object",
   "properties": {
-    "spec_version": { "const": "0.1" },
+    "spec_version": { "const": "0.2" },
     "cell_id": {
       "description": "The cell whose record tree this is.",
       "$ref": "common.schema.json#/$defs/uuid"
     },
     "created_at": {
-      "description": "When the cell made the checkpoint.",
+      "description": "When the cell made the checkpoint, as its clock said.",
       "$ref": "common.schema.json#/$defs/timestamp"
     },
     "size": {

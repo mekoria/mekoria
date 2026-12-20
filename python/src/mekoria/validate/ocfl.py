@@ -10,13 +10,12 @@ from collections.abc import Callable, Iterable
 from itertools import islice
 from typing import Protocol
 
-from mekoria.bag import Bag
+from mekoria.bag import INVENTORY, Bag
 from mekoria.errors import NotIJson
 from mekoria.values import is_real_date, parse
 
 ROOT_DECLARATION = "0=ocfl_1.1"
 OBJECT_DECLARATION = "0=ocfl_object_1.1"
-INVENTORY = "inventory.json"
 INVENTORY_TYPE = "https://ocfl.io/1.1/spec/#inventory"
 ALGORITHMS = {"sha512": 128, "sha256": 64}
 _FIXITY = {

@@ -4,8 +4,6 @@ import copy
 import inspect
 import json
 import random
-import re
-import sys
 from collections import ChainMap
 
 import pytest
@@ -39,8 +37,14 @@ from mekoria.models import (
     read_record,
     record_from_dict,
 )
-from mekoria.rules import broken_rules, id_name, references, uuid5
-from mekoria.values import Limits, canonical, instant, parse
+from mekoria.rules import (
+    broken_rules,
+    can_be_withdrawn,
+    id_name,
+    references,
+    uuid5,
+)
+from mekoria.values import Limits, canonical, parse
 
 MODELS = {name: getattr(models, name.capitalize()) for name in RECORD_TYPES}
 SCHEMA_OF = {name: validator(name) for name in RECORD_TYPES}
@@ -78,9 +82,6 @@ def follows_the_rules(record: dict) -> bool:
         return False
     if record["cell_id"][14] != "7" or list(broken_rules(record)):
         return False
-    if record["type"] == "tombstone":
-        if instant(record["occurred_at"]) > instant(record["recorded_at"]):
-            return False
     return all(named != record["id"] for _, named in references(record))
 
 
@@ -202,47 +203,10 @@ def version_with(**content) -> dict:
     return record
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        *("見積書_v3.xlsx", "a b", ".hidden", "con1", "CONSOLE", "com0", "com¹x", "a"),
-        *(
-            "CON",
-            "con.txt",
-            "Aux",
-            "nul.",
-            "COM1",
-            "lpt9.doc",
-            "com¹",
-            "CONIN$",
-            "conın$",
-        ),
-        *("nul .txt", "Lpt²  .a.b", "nul a.txt", " nul.txt", "conin$ .", "nul\u3000.a"),
-        *("conout$.x", "", ".", "..", "a.", "a ", "a/b", "a\\b", "a%b", "a:b", "a?"),
-        *("a\n", "\x7f", "a\x00", "x" * 255, "x" * 256, "a\u0085", "\u00a0", "prn "),
-        *("\u0085a", "a\u2028b", "a\u2029b", "a\u200b", "\u3000a", "a\u3000b"),
-        *(f"a{space}" for space in "\u00a0\u1680\u2000\u200a\u202f\u205f\u3000"),
-    ],
-)
-def test_file_names_agree_with_the_schema(path):
-    found = check_agreement(version_with(path=path))
-    event = with_its_id(event_embedded())
-    event["content"] = {**event["content"], "path": path}
-    assert check_agreement(event) == found
-
-
-def test_every_character_of_a_file_name_agrees_with_the_schema():
-    pointer = SCHEMAS["version.schema.json"]["$defs"]["embedded"]["properties"]
-    patterns = [re.compile(form["pattern"]) for form in pointer["path"]["not"]["anyOf"]]
-    for character in map(chr, range(sys.maxunicode + 1)):
-        for name in (f"a{character}b", f"a{character}"):
-            is_refused = any(pattern.search(name) for pattern in patterns)
-            assert bool(models._BAD_FILE_NAME.search(name)) == is_refused, ascii(name)
-
-
-def test_file_name_is_at_most_255_bytes():
-    assert accepts(version_with(path="見" * 85))
-    assert not accepts(version_with(path="見" * 85 + "a"))
+@pytest.mark.parametrize("name", ["a/b", "CON", "a%b", "見" * 86, "e\u0301", "a\n"])
+def test_a_version_can_have_a_filename_that_no_content_file_has(name):
+    """The record keeps the name that the source gives (section 7.3)."""
+    assert check_agreement({**example("version"), "filename": name})
 
 
 @pytest.mark.parametrize(
@@ -307,7 +271,8 @@ def test_custom_labels_cannot_change():
         copied["x-a"]["a"].append(2)
         copied["not a label"] = 1
     assert labels.to_dict() == {"confidentiality": "internal", "x-a": {"a": [1]}}
-    assert dict(labels).keys() == {"confidentiality", "retention", "hold", "x-a"}
+    named = {"confidentiality", "retention", "hold", "withdrawn"}
+    assert dict(labels).keys() == named | {"x-a"}
     assert not hasattr(labels, "x-b")
 
 
@@ -339,26 +304,19 @@ DELETION = {"kind": "deletion_request"}
         ({**example("tombstone"), "policy": DELETION, "id": UUID_V5}, False),
         ({**tombstone_by_retention(), "id": UUID_V7}, True),
         ({**tombstone_by_retention(), "id": UUID_V5}, False),
-        # The same instant in two time zones, and one nanosecond more.
+        # The clock of the cell can step back between the two times.
         (
             {
                 **example("tombstone"),
-                "occurred_at": "2026-12-01T00:00:00+09:00",
-                "recorded_at": "2026-11-30T15:00:00Z",
+                "occurred_at": "2026-12-01T00:00:00Z",
+                "recorded_at": "2026-11-30T00:00:00Z",
             },
             True,
         ),
-        (
-            {
-                **example("tombstone"),
-                "occurred_at": "2026-12-01T00:00:00.000000001+09:00",
-                "recorded_at": "2026-11-30T15:00:00Z",
-            },
-            False,
-        ),
-        (version_with(version="v0"), False),
-        (version_with(version="v01"), False),
-        (version_with(version="v10"), True),
+        # A pointer had these in version 0.1 of the spec.
+        (version_with(version="v1"), False),
+        (version_with(path="content"), False),
+        (version_with(ocfl_object=f"urn:uuid:{example('version')['id']}"), False),
         ({**example("person"), "identifiers": []}, False),
     ],
 )
@@ -384,8 +342,8 @@ def fields(thing) -> dict:
 
 def test_object_inside_a_record_is_checked_again():
     version = record_from_dict(example("version"))
-    unchecked = Embedded.model_construct(**{**fields(version.content), "path": "a/b"})
-    with pytest.raises(ValidationError, match="file name"):
+    unchecked = Embedded.model_construct(**{**fields(version.content), "digest": "00"})
+    with pytest.raises(ValidationError, match="digest"):
         Version(**{**fields(version), "content": unchecked})
     same = Version(**fields(version))
     assert same == version
@@ -436,7 +394,7 @@ def test_options_of_pydantic_do_not_loosen_the_reading_of_json():
     assert Version.model_validate_json(line, by_alias=True, **options) == good
     with pytest.raises(TypeError, match="context"):
         Version.model_validate_json(line, context={})
-    for old, new in (('"type":"version",', ""), ("{", '{"a":1,'), ('"0.1"', "0.1")):
+    for old, new in (('"type":"version",', ""), ("{", '{"a":1,'), ('"0.2"', "0.2")):
         assert old in line
         with pytest.raises(ValidationError):
             Version.model_validate_json(line.replace(old, new, 1), **options)
@@ -687,8 +645,11 @@ def test_record_cannot_change():
     [
         ({**example("document"), "id": UUID_V5}, "version 5 UUID of 'document:"),
         ({**example("document"), "cell_id": UUID_V5}, "cell_id"),
-        (version_with(ocfl_object=f"urn:uuid:{UUID_V5}"), "does not name its Document"),
         ({**example("person"), "labels": {"hold": ["LH-1"]}}, "hold label"),
+        (
+            {**example("edge"), "labels": {"withdrawn": True}},
+            "only a relabeled Event can give the label withdrawn",
+        ),
         (
             {
                 **event_relabeled(),
@@ -697,10 +658,6 @@ def test_record_cannot_change():
             "x-a is in both set and unset",
         ),
         ({**event_embedded(), "id": UUID_V5}, "version 5 UUID of 'event:embedded:"),
-        (
-            {**tombstone_by_retention(), "occurred_at": "2026-12-01T00:00:05+09:00"},
-            "occurred_at is later than its recorded_at",
-        ),
         (
             {
                 **example("edge"),
@@ -809,9 +766,31 @@ def test_the_action_of_an_event_says_what_it_has(event, message):
         record_from_dict(event)
 
 
-def test_the_document_of_an_embedded_pointer():
-    version = record_from_dict(example("version"))
-    assert version.content.document_id == version.document_id
+@pytest.mark.parametrize("value", [True, False, None, 1, 1.0, 0, "true", [], {}])
+def test_the_label_withdrawn_is_only_true(value):
+    changes = {"set": {"withdrawn": value}}
+    accepted = check_agreement({**event_relabeled(), "changes": changes})
+    assert accepted == (value is True)
+    # Neither value can be in the labels that a record is written with.
+    for name in RECORD_TYPES:
+        assert not check_agreement({**example(name), "labels": {"withdrawn": value}})
+
+
+def test_the_label_withdrawn_is_unset_by_its_name():
+    event = {**event_relabeled(), "changes": {"unset": ["withdrawn"]}}
+    assert check_agreement(event)
+    assert record_from_dict(event).changes.unset == ("withdrawn",)
+
+
+@pytest.mark.parametrize("record_type", RECORD_TYPES)
+def test_which_records_can_be_withdrawn(record_type):
+    record = example(record_type)
+    assert can_be_withdrawn(record) == (record_type in ("edge", "event", "decision"))
+
+
+def test_which_events_can_be_withdrawn():
+    assert not can_be_withdrawn(event_relabeled())
+    assert not can_be_withdrawn(event_embedded())
 
 
 @pytest.mark.parametrize(

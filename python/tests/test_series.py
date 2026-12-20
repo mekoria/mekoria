@@ -8,11 +8,11 @@ from pathlib import Path
 import pytest
 from bag_writer import json_file, json_line, sha512, write
 from golden_bag import GOLDEN_BAG
-from honest_cell import DAY, HonestCell, timestamp
+from honest_cell import DAY, HonestCell
 from spec_support import UUID_V7
-from test_export import NOTES, failed_in_one_record
+from test_export import NOTES
 from test_validate import history, is_public
-from test_validate_faults import FAULTS, later, scene, series
+from test_validate_faults import FAULTS, change_inventories, rename, scene, series
 
 from mekoria.export import (
     ContentState,
@@ -25,7 +25,15 @@ from mekoria.export import (
     UnsupportedVersion,
     series_in,
 )
-from mekoria.models import Document, Event, Person, Tombstone, Version
+from mekoria.models import (
+    Decision,
+    Document,
+    Edge,
+    Event,
+    Person,
+    Tombstone,
+    Version,
+)
 from mekoria.validate import validate
 
 
@@ -102,7 +110,6 @@ def test_every_series_that_follows_the_rules(seed, tmp_path):
         assert [export.path for export in read.exports] == paths
         # What the cell needs to write the next export.
         assert read.cell_id == last.manifest["cell_id"]
-        assert read.cut == last.manifest["created_at"]
         assert read.next_seq == len(last.cell_records)
         gone = [
             {r["target_id"] for r in export.records if r["type"] == "tombstone"}
@@ -170,11 +177,8 @@ def test_one_export_is_a_series():
     limits = Limits(json_depth=20)
     assert Series([GOLDEN_BAG], limits).limits is limits
     assert Series([GOLDEN_BAG], limits).exports[0].limits is limits
-    assert (read.cell_id, read.cut, read.next_seq) == (
-        export.manifest.cell_id,
-        export.manifest.created_at,
-        export.manifest.tree.size,
-    )
+    assert read.cell_id == export.manifest.cell_id
+    assert read.next_seq == export.manifest.tree.size
     assert read.destroyed() == export.destroyed()
     assert len(read.destroyed()) == len(list(export.records(Tombstone))) > 0
     for version in read.records(Version):
@@ -348,8 +352,7 @@ def test_two_pointers_for_one_version(tmp_path):
     s.draft = s.cell.version(s.quote, "draft", b"draft", kind="fingerprint")
     embedded = s.cell.embed(s.sato, s.draft, b"draft")
     s.cell.embed(s.sato, s.quote_1, b"quote 1")
-    other = embedded["content"] | {"path": "other.txt"}
-    s.cell.records["again"] = embedded | {"content": other}
+    s.cell.records["again"] = embedded | {"content": s.cell.store(b"other")}
     s.cell.renumber()
     path = s.cell.export(content=False).path
     # The order of the lines has no meaning.
@@ -371,10 +374,7 @@ def test_two_pointers_for_one_version_in_two_exports(tmp_path):
     embedded = s.cell.embed(s.sato, s.draft, b"draft")
     first = s.cell.export(content=False)
     s.cell.clock += DAY
-    s.cell.records["again"] = embedded | {
-        "recorded_at": timestamp(s.cell.clock),
-        "content": embedded["content"] | {"path": "other.txt"},
-    }
+    s.cell.records["again"] = embedded | {"content": s.cell.store(b"other")}
     s.cell.renumber()
     second = s.cell.export(first, content=False)
     paths = [first.path, second.path]
@@ -508,7 +508,6 @@ def test_exports_that_build_on_each_other(tmp_path):
             "one of it and the export before has a filter",
         ),
         ("scope", {"content": "omitted"}, "its scope.content is not that"),
-        (None, {"created_at": "2026-11-01T00:00:00Z"}, "its created_at is earlier"),
         ("tree", {"base": 9, "size": 13}, "its tree.base is not the tree.size"),
     ],
 )
@@ -524,45 +523,115 @@ def test_an_export_that_does_not_follow_the_one_before(
     assert message in Export(paths[1]).manifest.cannot_follow(first)
 
 
-@pytest.mark.parametrize(
-    ("created_at", "message", "message_without_records"),
-    [
-        # Each of the first three is earlier as text, and not as an instant.
-        ("2026-11-06T08:30:00Z", None, None),
-        ("2026-11-06T08:00:00.000000001Z", None, None),
-        ("2026-11-06T08:00:00Z", "its created_at is that of", None),
-        (
-            "2026-11-06T16:59:59.999999999+09:00",
-            "its created_at is earlier",
-            "its created_at is earlier",
-        ),
-    ],
-)
-def test_an_export_follows_another_by_the_instant(
-    created_at, message, message_without_records, tmp_path
-):
+def test_a_clock_that_steps_back(tmp_path):
+    """The order of the exports and of the records is that of tree.size and seq."""
     s = scene(tmp_path)
-    before = s.cell.export()
-    first = Export(before.path).manifest
-    first = first.model_copy(update={"created_at": "2026-11-06T17:00:00+09:00"})
-    paths = [s.cell.export(before).path]
-    later(s)
-    paths.append(s.cell.export(before).path)
-    for path, expected in zip(paths, (message_without_records, message), strict=True):
-        second = Export(path).manifest.model_copy(update={"created_at": created_at})
-        found = second.cannot_follow(first)
-        assert found is None if expected is None else expected in found
+    s.cell.relabel(s.sato, s.quote_1, {"x-a": 1})
+    exports = [s.cell.export()]
+    for number in (2, 3):
+        s.cell.clock -= DAY // 4
+        s.cell.relabel(s.sato, s.quote_1, {"x-a": number})
+        s.cell.version(s.quote, str(number), b"quote %d" % number)
+        exports.append(s.cell.export(exports[-1]))
+    paths = [export.path for export in exports]
+    assert validate(paths).result == "valid"
+
+    read = Series(reversed(paths))
+    assert [export.path for export in read.exports] == paths
+    versions = {v.native_id: v for v in read.records(Version) if v.native_id != "1"}
+    for number in (2, 3):
+        version = versions[str(number)]
+        assert read.read_content(version) == b"quote %d" % number
+    [quote_1] = [v for v in read.records(Version) if v.id == s.quote_1["id"]]
+    assert read.labels(quote_1).to_dict() == {"x-a": 3}
+    assert Series(paths[:2]).labels(quote_1).to_dict() == {"x-a": 2}
 
 
-def test_a_record_that_is_not_later_than_the_export_before(tmp_path):
-    paths = series(scene(tmp_path))
-    created = Export(paths[0]).manifest.created_at
-    path = paths[1] / "data/records/version.jsonl"
-    change(path, lambda versions: versions[0].update(recorded_at=created))
-    assert list(Export(paths[1]).records(Version))
-    read = Series(paths)
-    with pytest.raises(ExportError, match=r"version\.jsonl:1: .*not later than the ex"):
-        list(read.records(Version))
+def test_a_record_that_is_withdrawn(tmp_path):
+    s = scene(tmp_path)
+    decision = s.cell.decision(s.quote_1, s.sato)
+    edge = s.cell.edge(s.prices_1, s.quote_1)
+    exports = [s.cell.export()]
+    s.cell.relabel(s.sato, decision, {"withdrawn": True, "x-a": 1})
+    exports.append(s.cell.export(exports[0]))
+    s.cell.relabel(s.sato, decision, remove=["withdrawn"])
+    s.cell.relabel(s.sato, edge, {"withdrawn": True})
+    exports.append(s.cell.export(exports[1]))
+
+    paths, found = [export.path for export in exports], []
+    for count in (1, 2, 3):
+        read = Series(paths[:count])
+        labels = [read.labels(next(read.records(kind))) for kind in (Decision, Edge)]
+        found.append([one.withdrawn for one in labels])
+    assert found == [[None, None], [True, None], [None, True]]
+    assert labels[0].to_dict() == {"x-a": 1}
+    # The records stay as they were written.
+    assert all(record.labels.withdrawn is None for record in read.records())
+
+
+# Where the content is
+
+
+def test_a_content_file_has_the_name_that_the_inventory_gives(tmp_path):
+    s = scene(tmp_path)
+    s.cell.version(s.quote, "2", b"quote 2", filename="a/b.txt")
+    s.cell.version(s.quote, "3", b"quote 3", filename=None)
+    read = Series([s.cell.export().path])
+    names = {}
+    for version in read.records(Version):
+        path = read.content_path(version)
+        names[read.read_content(version)] = path.relative_to(path.parents[2])
+    assert {data: path.as_posix() for data, path in names.items()} == {
+        b"quote 1": "v1/content/見積書.txt",
+        b"prices 1": "v1/content/見積書.txt",
+        b"quote 2": "v2/content/content",
+        b"quote 3": "v3/content/content",
+    }
+
+
+@pytest.mark.parametrize("name", ["../../../../../manifest.json", "/etc/hosts", "a\0"])
+def test_an_inventory_cannot_name_a_file_outside_the_content(name, tmp_path):
+    s = scene(tmp_path)
+    path = s.cell.export().path
+    change_inventories(path, s.prices, lambda inventory: rename(inventory, "v1", name))
+    read = Series([path])
+    [prices] = [v for v in read.records(Version) if v.id == s.prices_1["id"]]
+    assert read.content_path(prices) is None
+    assert read.content_state(prices) is ContentState.MISSING
+
+
+def test_an_inventory_that_cannot_be_read(tmp_path, monkeypatch):
+    s = scene(tmp_path)
+    path = s.cell.export().path
+    [inventory] = path.glob(f"data/ocfl/*/*/{s.prices['id']}/inventory.json")
+    good = inventory.read_bytes()
+    records = max(len(r) for p in path.rglob("*.jsonl") for r in p.open("rb"))
+    limits = Limits(json_bytes=max(records, 2_000))
+    for data, error in (
+        (b"{", ExportError),
+        (good + b"1", ExportError),
+        (good + b" " * limits.json_bytes, LimitReached),
+    ):
+        inventory.write_bytes(data)
+        read = Series([path], limits)
+        versions = {version.id: version for version in read.records(Version)}
+        prices = versions[s.prices_1["id"]]
+        for ask in (read.content_path, read.content_state, read.read_content):
+            with pytest.raises(error, match=r"inventory\.json: "):
+                ask(prices)
+        # The other object has an inventory of its own.
+        assert read.read_content(versions[s.quote_1["id"]]) == b"quote 1"
+
+    inventory.write_bytes(good)
+    read = Series([path])
+    [export], asked = read.exports, []
+    inventory_of = export._inventory
+    monkeypatch.setattr(
+        export, "_inventory", lambda id: asked.append(id) or inventory_of(id)
+    )
+    for _ in range(2):
+        use(read)
+    assert sorted(asked) == sorted([s.quote["id"], s.prices["id"]])
 
 
 # The order of the records
@@ -680,11 +749,10 @@ def test_series_agrees_with_the_validator_on_faults(function, checks, tmp_path):
     except (ExportError, LimitReached):
         assert validate(paths).result != "valid"
         return
-    failed = failed_in_one_record(validate(paths))
-    assert not failed & {
+    assert not {finding.name for finding in validate(paths).failed} & {
         *("manifest-schema", "record-json", "record-schema", "record-count"),
-        *("record-cell", "record-time", "id-version", "id-name", "version-pointer"),
-        *("series-links", "series-cell", "series-scope", "series-time"),
+        *("record-cell", "id-version", "id-name"),
+        *("series-links", "series-cell", "series-scope"),
     }
     held = {version.id: version for version in read.records(Version)}
     expected = states_of_the_validator(paths)

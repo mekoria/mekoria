@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mekoria.dev/spec/v0.1/schema/manifest.schema.json",
+  "$id": "https://mekoria.dev/spec/v0.2/schema/manifest.schema.json",
   "title": "Export manifest",
   "description": "data/manifest.json in an export: what the export covers and what a reader checks it against.",
   "type": "object",
   "properties": {
-    "spec_version": { "const": "0.1" },
+    "spec_version": { "const": "0.2" },
     "export_id": {
       "description": "The export's identifier. A version 7 UUID.",
       "$ref": "common.schema.json#/$defs/uuid"
@@ -15,7 +15,7 @@
       "$ref": "common.schema.json#/$defs/uuid"
     },
     "created_at": {
-      "description": "When the cell wrote the export.",
+      "description": "When the cell began the export, as its clock said. tree.size says which records the export covers.",
       "$ref": "common.schema.json#/$defs/timestamp"
     },
     "actor_id": {
@@ -39,7 +39,7 @@
           "enum": ["included", "omitted"]
         },
         "filter": {
-          "description": "Present in every export of a filtered series, which may leave out records that its range covers. Not allowed with content included.",
+          "description": "Present in every export of a filtered series, which may leave out records that its range covers.",
           "type": "object",
           "properties": {
             "description": {
@@ -90,7 +90,7 @@
       "additionalProperties": false
     },
     "tree": {
-      "description": "The cell's record tree when the cell wrote the export, and the part of it that the export covers.",
+      "description": "The cell's record tree when the cell began the export, and the part of it that the export covers.",
       "type": "object",
       "properties": {
         "base": {
@@ -121,22 +121,6 @@
   ],
   "additionalProperties": false,
   "allOf": [
-    {
-      "description": "A filtered export holds records only.",
-      "if": {
-        "properties": {
-          "scope": { "required": ["filter"] }
-        },
-        "required": ["scope"]
-      },
-      "then": {
-        "properties": {
-          "scope": {
-            "properties": { "content": { "const": "omitted" } }
-          }
-        }
-      }
-    },
     {
       "description": "A full export covers the cell from its first record.",
       "if": {
