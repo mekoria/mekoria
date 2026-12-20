@@ -101,14 +101,16 @@ def test_every_change_is_noticed(tmp_path):
         unsealed(tmp_path / "a", stored, new_key())
 
 
-def test_nothing_is_read_after_a_damaged_chunk(tmp_path):
+@pytest.mark.parametrize("damaged", [1, 2])
+def test_nothing_is_read_after_a_damaged_chunk(damaged, tmp_path):
+    """Also not the end of the content, if that chunk is the last one."""
     data = content(3 * CHUNK)
     stored = bytearray(seal(data)[0])
-    stored[16 + CHUNK + 16 + 100] ^= 1
+    stored[16 + (CHUNK + 16) * damaged + 100] ^= 1
     (tmp_path / "a").write_bytes(stored)
 
     with open_sealed(tmp_path / "a", KEY) as file:
-        assert file.read(CHUNK) == data[:CHUNK]
+        assert file.read(CHUNK * damaged) == data[: CHUNK * damaged]
         with pytest.raises(Damaged):
             file.read(CHUNK)
         with pytest.raises(ValueError, match="closed file"):
@@ -163,6 +165,13 @@ def test_the_files_of_the_master_keys(tmp_path):
             keys.open(two)
 
 
+def test_the_id_of_a_master_key(tmp_path):
+    """A later version of this must find the same id, or it opens no older store."""
+    id = "86256bfc-fe2c-819a-aecf-108770c47cf2"
+    (tmp_path / f"{id}.key").write_bytes(KEY)
+    KeyDirectory(tmp_path).open(id)
+
+
 def test_a_destroyed_master_key_is_overwritten(tmp_path, monkeypatch):
     """Another name of the file shows what was written before it was removed."""
     keys = KeyDirectory(tmp_path / "keys")
@@ -172,8 +181,9 @@ def test_a_destroyed_master_key_is_overwritten(tmp_path, monkeypatch):
     def record_fsync(descriptor: int) -> None:
         fsync(descriptor)
         status = os.fstat(descriptor)
-        if stat.S_ISREG(status.st_mode):
-            steps.append(("fsync", status.st_ino, os.pread(descriptor, 100, 0)))
+        is_file = stat.S_ISREG(status.st_mode)
+        has = os.pread(descriptor, 100, 0) if is_file else os.listdir(descriptor)
+        steps.append(("fsync", status.st_ino, has))
 
     def record_unlink(path: Path, **options) -> None:
         steps.append(("unlink", path.stat().st_ino, path.read_bytes()))
@@ -190,6 +200,10 @@ def test_a_destroyed_master_key_is_overwritten(tmp_path, monkeypatch):
             destroy(id)
 
         inode = other.stat().st_ino
-        assert steps == [("fsync", inode, bytes(32)), ("unlink", inode, bytes(32))]
+        assert steps == [
+            ("fsync", inode, bytes(32)),
+            ("unlink", inode, bytes(32)),
+            ("fsync", keys.directory.stat().st_ino, []),
+        ]
         assert other.read_bytes() == bytes(32)
         assert list(keys.directory.iterdir()) == []

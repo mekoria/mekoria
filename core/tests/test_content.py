@@ -6,6 +6,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -41,7 +42,7 @@ from mekoria.sdk import Draft
 from mekoria.sdk.fs import FsConnector
 from mekoria.values import instant, sha512, timestamp
 from mekoria_core import Store, create_store
-from mekoria_core.content import ContentStore
+from mekoria_core.content import ContentStore, _try_lock
 from mekoria_core.keys import KeyDirectory
 from mekoria_core.sealing import Damaged, Sealer
 from mekoria_core.vault import Vault
@@ -50,7 +51,7 @@ SHARE = source(CELL)
 SOMEONE = person(SHARE)
 FILE = document(SHARE)
 REQUEST = Policy(kind="deletion_request", reference="DR-1")
-HIDDEN = {".lock", ".in-use", ".DS_Store"}
+HIDDEN = {".lock", ".DS_Store"}
 
 
 @pytest.fixture
@@ -467,6 +468,24 @@ def test_why_a_content_cannot_be_read(keeping):
         keeping.read_content(FILE.id)
 
 
+def test_reading_needs_no_permission_to_write(keeping, app, tmp_path):
+    [one] = keep(keeping, b"one")
+    paths = [
+        path
+        for top in directories(tmp_path).values()
+        for path in (top, *top.rglob("*"))
+    ]
+    modes = {path: path.stat().st_mode for path in paths}
+    for path in paths:
+        path.chmod(0o500 if path.is_dir() else 0o400)
+    try:
+        with Store(app, **directories(tmp_path)) as other:
+            assert other.read_content(one.id) == b"one"
+    finally:
+        for path, mode in modes.items():
+            path.chmod(mode)
+
+
 def stored_file(store: Store, version: Version, directory: Path) -> Path:
     id, pointer = version.document_id, version.content
     root = directory / "content" / "ocfl" / id[:4] / id[4:8] / id
@@ -653,6 +672,16 @@ def test_a_directory_with_other_files(app, tmp_path):
     assert files_in(tmp_path / "content") == {"a.txt": b"a"}
 
 
+def test_a_directory_that_was_begun_and_looked_at(opened, tmp_path):
+    """The Finder leaves a file in each directory that it shows."""
+    content = tmp_path / "content"
+    ContentStore(content).create(CELL)
+    for directory in (content, content / "ocfl"):
+        (directory / ".DS_Store").write_bytes(b"a")
+    opened()
+    assert len(master_keys(tmp_path)) == 1
+
+
 def test_stores_that_open_first_at_the_same_time(app, owner, tmp_path):
     def make(number: int) -> None:
         Store(app, content=tmp_path / "content", keys=tmp_path / "keys").close()
@@ -779,19 +808,28 @@ def backup(server, database, new_database) -> Callable[[], str]:
     return make
 
 
-def test_a_database_from_before_the_content(store, app, backup, tmp_path):
-    """Its first destruction would destroy the master key of all the content."""
+@pytest.mark.parametrize("was_killed", [False, True])
+def test_a_database_from_before_the_content(
+    was_killed, store, app, backup, tmp_path, monkeypatch
+):
+    """Its first destruction would destroy the master key of all the content. And if a
+    writer was killed, it would take the files of that one for files with no record."""
     store.append([SHARE, SOMEONE])
     store.close()
     old = backup()
     with Store(app, **directories(tmp_path)) as new:
+        if was_killed:
+            monkeypatch.setattr(ContentStore, "settle", lambda self: None)
         [one] = keep(new, b"one")
-    keys = files_in(tmp_path / "keys")
+        monkeypatch.undo()
+    files = files_in(tmp_path)
+    assert ("content/changing" in files) == was_killed
 
     with pytest.raises(ValueError, match="content has content, and the database has"):
         Store(old, **directories(tmp_path))
-    assert files_in(tmp_path / "keys") == keys
+    assert files_in(tmp_path) == files
     with Store(app, **directories(tmp_path)) as new:
+        new.append([FILE])
         assert check_content(new, tmp_path) == {one.id: b"one"}
 
 
@@ -829,7 +867,7 @@ def test_a_database_that_is_older_than_the_files(
         assert check_content(new, tmp_path) == expected
 
 
-def after(method: Callable, error: type[Exception]) -> Callable:
+def after(method: Callable, error: type[BaseException]) -> Callable:
     """Return a method that raises an error when its work is done."""
 
     def failing(*arguments) -> None:
@@ -1129,18 +1167,29 @@ def test_a_destruction_waits_for_a_reader(keeping, opened):
         keeping.read_content(one.id)
 
 
-def test_a_destruction_that_is_tried_again(keeping, tmp_path, monkeypatch):
-    """The first try was not finished, and the second one is refused. The Tombstone is
-    there all the same."""
-    one, two = keep(keeping, b"one", b"two")
+@pytest.fixture
+def stop_destruction(monkeypatch) -> Callable[[Store, str], None]:
+    """Begin to destroy a content, and stop when its key is gone. The old master key
+    is still there, and the Tombstone is not."""
 
     def full(*_) -> None:
         raise OSError("No space left on device")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(ContentStore, "save_keys", full)
-        with pytest.raises(OSError, match="No space"):
-            keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
+    def stop(store: Store, id: str) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(ContentStore, "save_keys", full)
+            with pytest.raises(OSError, match="No space"):
+                store.destroy([id], actor_id=SOMEONE.id, policy=REQUEST)
+
+    return stop
+
+
+def test_a_destruction_that_is_tried_again(keeping, stop_destruction, tmp_path):
+    """The first try was not finished, and the second one is refused. The Tombstone is
+    there all the same."""
+    one, two = keep(keeping, b"one", b"two")
+
+    stop_destruction(keeping, one.id)
     with pytest.raises(ValueError, match="was destroyed before"):
         keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
 
@@ -1148,6 +1197,49 @@ def test_a_destruction_that_is_tried_again(keeping, tmp_path, monkeypatch):
     assert isinstance(last, Tombstone) and last.target_id == one.id
     assert len(master_keys(tmp_path)) == 1
     assert check_content(keeping, tmp_path) == {two.id: b"two"}
+
+
+@pytest.mark.parametrize("how", ["run", "embed"])
+def test_a_writer_that_is_stopped_while_it_finishes_a_destruction(
+    how, keeping, stop_destruction, tmp_path, monkeypatch
+):
+    """The Tombstone was in the transaction of its own records, and is gone with them.
+    The next writer writes both."""
+    one, two = keep(keeping, b"one", b"two", name="b.txt")
+    keeping.append([FILE, version(FILE, "1", b"later")])
+
+    def write() -> str:
+        if how == "run":
+            return keep(keeping, b"later", name="c.txt")[0].id
+        id = ids.version_id(FILE.id, "1")
+        assert keeping.embed(id, b"later", actor_id=SOMEONE.id) is not None
+        return id
+
+    stop_destruction(keeping, one.id)
+    size = keeping.size()
+    with monkeypatch.context() as patch:
+        patch.setattr(Vault, "add", after(Vault.add, ConnectionError))
+        with pytest.raises(ConnectionError):
+            write()
+    assert keeping.size() == size
+    assert (tmp_path / "content" / "changing").exists()
+
+    later = write()
+    assert next(keeping.records(size)).target_id == one.id
+    assert check_content(keeping, tmp_path) == {two.id: b"two", later: b"later"}
+
+
+def test_a_destruction_that_is_interrupted(keeping, tmp_path, monkeypatch):
+    """Before its transaction ends, so its new master key is of no use."""
+    [one] = keep(keeping, b"one")
+    current = master_keys(tmp_path)
+    with monkeypatch.context() as patch:
+        change = after(Vault._change_master_key, KeyboardInterrupt)
+        patch.setattr(Vault, "_change_master_key", change)
+        with pytest.raises(KeyboardInterrupt):
+            keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
+    assert master_keys(tmp_path) == current
+    assert check_content(keeping, tmp_path) == {one.id: b"one"}
 
 
 def test_the_wrong_keys_do_not_finish_a_destruction(keeping, app, tmp_path):
@@ -1354,6 +1446,196 @@ def test_a_process_that_is_killed_while_it_destroys_content(
     keeping.export(tmp_path / "new")
     assert contents_of(read(tmp_path / "exports")) == readable
     assert contents_of(read(tmp_path / "new")) == readable
+
+
+def test_a_process_that_is_killed_while_it_finishes_a_destruction(
+    keeping, opened, app, stop_destruction, tmp_path
+):
+    """Before each operation on a file. It keeps a content in the same transaction."""
+    [stays] = keep(keeping, b"stays")
+    expected = {stays.id: b"stays"}
+    destroyed = []
+    for number in range(1000):
+        [one] = keep(keeping, b"destroyed")
+        stop_destruction(keeping, one.id)
+        destroyed.append(one.id)
+        size = keeping.size()
+
+        def work(name: str = f"{number}.txt") -> None:
+            with Store(app, **directories(tmp_path)) as store:
+                keep(store, b"new", name=name)
+
+        was_killed = killed_at(tmp_path, number, work)
+        for record in keeping.records(size):
+            if isinstance(record, Version):
+                expected[record.id] = b"new"
+        with opened() as other:
+            other.append([person(SHARE, ids.uuid7())])
+            records = list(other.records())
+            found = [one.target_id for one in records if isinstance(one, Tombstone)]
+            assert found == destroyed
+            assert len(master_keys(tmp_path)) == 1
+            # A store that stages content removes the files that were left in work/.
+            [after] = keep(other, b"after", name="after.txt")
+            expected[after.id] = b"after"
+            if number % 10 == 0 or not was_killed:
+                assert check_content(other, tmp_path) == expected
+        if not was_killed:
+            break
+    assert number > 40
+
+
+# The locks
+
+
+def lock_modes(owner: psycopg.Connection) -> list[str]:
+    """Return how the stores of the cell have the database's lock for the content."""
+    rows = owner.execute(
+        """
+        SELECT mode FROM pg_locks JOIN pg_database ON pg_database.oid = database
+        WHERE datname = current_database() AND locktype = 'advisory' AND granted
+        """
+    )
+    return [mode for (mode,) in rows]
+
+
+def test_both_locks_are_taken_in_one_order(keeping, owner, tmp_path, monkeypatch):
+    """Otherwise a reader and a destruction can each have one, and wait forever."""
+    in_use, found = ContentStore.in_use, []
+
+    def look(files: ContentStore, *, alone: bool = False):
+        found.append((alone, lock_modes(owner)))
+        return in_use(files, alone=alone)
+
+    monkeypatch.setattr(ContentStore, "in_use", look)
+    [one] = keep(keeping, b"one")
+    assert found == []
+    keeping.read_content(one.id)
+    keeping.export(tmp_path / "exports")
+    assert found == [(False, ["ShareLock"])] * 2
+    keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
+    assert found[2:] == [(True, ["ExclusiveLock"])]
+    assert lock_modes(owner) == []
+
+
+def is_free(file: Path, *, shared: bool = False) -> bool:
+    kind = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    with open(file, "rb") as opened:
+        try:
+            fcntl.flock(opened, kind | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
+def test_who_can_have_the_files_in_use(keeping, tmp_path):
+    files, lock = keeping._vault.files, tmp_path / "content" / "cell.json"
+    with files.in_use():
+        assert is_free(lock, shared=True) and not is_free(lock)
+    with files.in_use(alone=True):
+        assert not is_free(lock, shared=True)
+    assert is_free(lock)
+
+
+def test_a_child_process_does_not_keep_a_lock(keeping, tmp_path):
+    """It has the open files of its parent, so closing them in the parent is not
+    enough."""
+    files, content = keeping._vault.files, tmp_path / "content"
+    for locked, name in ((files.in_use, "cell.json"), (files.locked, ".lock")):
+        with locked():
+            child = os.fork()
+            if child == 0:
+                time.sleep(60)
+                os._exit(0)
+        try:
+            assert is_free(content / name)
+        finally:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+
+
+def failing(connection: psycopg.Connection, statement: str, error: BaseException):
+    """Return the method `execute` of a connection, which raises an error when it gets
+    a statement: after a lock was taken, or instead of giving it back."""
+    execute = connection.execute
+
+    def run(query, *arguments):
+        if statement in query:
+            if "unlock" not in statement:
+                execute(query, *arguments)
+            raise error
+        return execute(query, *arguments)
+
+    return run
+
+
+def test_a_lock_that_cannot_be_given_back(keeping, opened, tmp_path, monkeypatch):
+    """The database still has it, so the connection ends. What was done is done."""
+    one, two = keep(keeping, b"one", b"two")
+    unlock = "pg_advisory_unlock_shared"
+    canceled = psycopg.errors.QueryCanceled("canceling statement due to timeout")
+    with opened() as other:
+        run = failing(other._connection, unlock, canceled)
+        monkeypatch.setattr(other._connection, "execute", run)
+        export = other.export(tmp_path / "exports")
+        assert export.read_content(next(iter(export.records(Version)))) == b"one"
+        with pytest.raises(psycopg.OperationalError, match="the connection is closed"):
+            other.size()
+    with opened() as other:
+        run = failing(other._connection, unlock, KeyboardInterrupt())
+        monkeypatch.setattr(other._connection, "execute", run)
+        with pytest.raises(KeyboardInterrupt):
+            other.read_content(one.id)
+        keeping._connection.execute("SET lock_timeout = '10s'")
+        keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
+    assert check_content(keeping, tmp_path) == {two.id: b"two"}
+
+
+def test_an_interrupt_right_after_a_lock(keeping, owner, tmp_path, monkeypatch):
+    """The store can be used again, so it must not keep the lock."""
+    [one] = keep(keeping, b"one")
+    for lock, use in (
+        ("pg_advisory_lock_shared", lambda: keeping.read_content(one.id)),
+        (
+            "pg_advisory_lock(",
+            lambda: keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST),
+        ),
+    ):
+        with monkeypatch.context() as patch:
+            run = failing(keeping._connection, lock, KeyboardInterrupt())
+            patch.setattr(keeping._connection, "execute", run)
+            with pytest.raises(KeyboardInterrupt):
+                use()
+        assert lock_modes(owner) == []
+    assert check_content(keeping, tmp_path) == {one.id: b"one"}
+
+
+@pytest.mark.parametrize("is_closed", [True, False])
+def test_a_store_closes_while_another_begins_to_write(
+    is_closed, keeping, opened, tmp_path, monkeypatch
+):
+    """Each removes the directory of the first one in `work/`."""
+    keep(keeping, b"one")
+    [directory] = (tmp_path / "content" / "work").iterdir()
+
+    def late(path: Path):
+        if path != directory:
+            return _try_lock(path)
+        if is_closed:
+            keeping.close()
+            return _try_lock(path)
+        # The first one has removed the file that it locks, and then the directory.
+        (path / ".lock").unlink()
+        lock = _try_lock(path)
+        assert lock is not None
+        keeping.close()
+        return lock
+
+    monkeypatch.setattr("mekoria_core.content._try_lock", late)
+    other = opened()
+    keep(other, b"two")
+    assert sorted(check_content(other, tmp_path).values()) == [b"one", b"two"]
+    assert not directory.exists()
 
 
 # The disk

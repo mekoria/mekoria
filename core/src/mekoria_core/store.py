@@ -315,31 +315,35 @@ class Store:
             start += len(rows)
 
     @contextmanager
-    def _writing(self) -> Generator[None]:
-        """Work in a transaction, and let no other store write until it ends.
+    def _writing(self) -> Generator[int]:
+        """Work in a transaction, and let no other store write until it ends. Yield
+        the number of records that the cell had before the transaction.
 
         It waits here, so what it reads then has all that the others have written. If
         a store was killed while it wrote or destroyed a content, this first finishes
-        that (section 7.3).
+        that (section 7.3). The transaction can have Tombstones because of that, before
+        the caller adds a record.
         """
         vault = self._vault
         with vault.files.locked() if vault else nullcontext():
             with self._connection.transaction():
                 self._connection.execute("SELECT pg_advisory_xact_lock(%s)", [_WRITING])
-                self._finish()
-                yield
+                size = self.size()
+                self._finish(size)
+                yield size
             if vault:
                 vault.files.settle()
 
-    def _finish(self) -> None:
-        """Finish what a store that was killed has begun with the content."""
+    def _finish(self, size: int) -> None:
+        """Finish what a store that was killed has begun with the content. size is the
+        number of records that the cell has."""
         if self._vault is None:
             [keeps] = self._one("SELECT EXISTS (SELECT FROM mekoria.content_store)")
             if keeps:
                 message = "the cell keeps content: open the store with its directories"
                 raise ValueError(f"{message}, content and keys, to write")
             return
-        self._vault.repair(self.size())
+        self._vault.repair(size)
         begun = self._vault.finish_destruction()
         if begun is not None:
             text, not_before = begun
@@ -392,7 +396,7 @@ class Store:
         """
         drafts = list(drafts)
         wanted = [UUID(draft.id) for draft in drafts]
-        with self._writing():
+        with self._writing() as size:
             seq, now = self._next()
             recorded_at = timestamp(now)
             held = self._types(wanted)
@@ -430,7 +434,7 @@ class Store:
                     placed.append((record.seq, one))
             self._insert(records)
             if placed:
-                self._kept_content().add(placed, records[0].seq)
+                self._kept_content().add(placed, size)
         return records
 
     def _numbering(

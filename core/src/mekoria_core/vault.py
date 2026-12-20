@@ -135,16 +135,20 @@ class Vault:
 
     @contextmanager
     def _holding(self, lock: LiteralString, unlock: LiteralString) -> Generator[None]:
-        self._connection.execute(f"SELECT {lock}(%s)", [_IN_USE])
         try:
+            # An interrupt can come when the database has given the lock already. To
+            # unlock what is not locked does nothing.
+            self._connection.execute(f"SELECT {lock}(%s)", [_IN_USE])
             yield
         finally:
             try:
                 self._connection.execute(f"SELECT {unlock}(%s)", [_IN_USE])
-            except psycopg.OperationalError:
-                # A connection that is lost has no lock. What was done is done, such as
-                # an export, and the next use of the connection raises this.
-                if not self._connection.closed:
+            except BaseException as error:
+                # The lock ends with the connection. If it stayed, every destruction
+                # would wait for it. What was done is done, such as an export, and the
+                # next use of the connection raises an error.
+                self._connection.close()
+                if not isinstance(error, psycopg.Error):
                     raise
 
     # Keeping a content
@@ -162,8 +166,11 @@ class Vault:
 
     def add(self, placed: list[tuple[int, Placed]], size: int) -> None:
         """Keep contents whose pointer records are written in this transaction, each
-        with the `seq` of its pointer record. size is the number of records that the
-        cell had before."""
+        with the `seq` of its pointer record.
+
+        size is the number of records that the cell had before the transaction. If the
+        transaction is undone, the cell has this number again, and `repair` compares it.
+        """
         if not placed:
             return
         master_key_id = self._master_key_id()
@@ -206,9 +213,11 @@ class Vault:
 
         Raises RuntimeError if the cell had more records when the killed one began. The
         database is from an older backup then, and cannot tell which files are right.
+        If it is from before the first content, nothing is removed, however many records
+        it has now: `begin` refuses the directory then.
         """
         unfinished = self.files.unfinished()
-        if unfinished is None:
+        if unfinished is None or not self._has_begun():
             return
         documents, before = unfinished
         if size < before:

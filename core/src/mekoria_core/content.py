@@ -2,14 +2,14 @@
 
 The directory of the content has:
 
-    cell.json      the id of the cell, and that of this directory
+    cell.json      the id of the cell, and that of this directory. Those who read
+                   contents share a lock of this file, and a destruction has it alone
     ocfl/          an OCFL storage root, with one object for each Document
     wrapped-keys/  a copy of the encrypted keys, which the last destruction made
     changing       the Documents whose objects a writer is changing, and the number of
                    records that the cell had before
     work/          files that are not finished
     .lock          what one writer at a time locks
-    .in-use        what those who read contents share, and a destruction has alone
 
 The storage root has the layout and the names of section 7 of the spec. Its files are
 encrypted, and its digests are those of the encrypted bytes, so any OCFL tool can check
@@ -113,9 +113,11 @@ class ContentStore:
     def in_use(self, *, alone: bool = False) -> Generator[None]:
         """Wait until no other process is here alone, or with alone, until none is here.
 
-        The system releases this too if the process is killed.
+        The system releases this too if the process is killed. The lock is that of
+        `cell.json`, as each such directory has this file and no program replaces it.
+        It is only read, so a process that reads contents needs no permission to write.
         """
-        with open(self.directory / ".in-use", "ab") as file:
+        with open(self._cell, "rb") as file:
             fcntl.flock(file.fileno(), fcntl.LOCK_EX if alone else fcntl.LOCK_SH)
             try:
                 yield
@@ -227,7 +229,8 @@ class ContentStore:
             if left.suffix == ".partial":
                 shutil.rmtree(left) if left.is_dir() else left.unlink()
             elif left.is_dir() and (lock := _try_lock(left)) is not None:
-                shutil.rmtree(left)
+                # A store that closes can be removing the same files.
+                shutil.rmtree(left, ignore_errors=True)
                 lock.close()
 
     # Changing the objects, which needs the lock
@@ -236,8 +239,8 @@ class ContentStore:
         """Put contents into the objects of their Documents, and all of it on the disk.
 
         The numbers of each Document follow on the versions that its object has. size
-        is the number of records that the cell has before. Call `settle` after the
-        database has the records of these contents.
+        is the number of records that the cell has without those of the transaction
+        that keeps these contents. Call `settle` after the transaction.
 
         Raises RuntimeError if an object does not have the versions before.
         """
@@ -411,8 +414,11 @@ class ContentStore:
 
 def _try_lock(directory: Path) -> BinaryIO | None:
     """Lock a directory in `work/` for this process, or return None if another one
-    has it."""
-    file = open(directory / ".lock", "ab")
+    has it, or has removed it."""
+    try:
+        file = open(directory / ".lock", "ab")
+    except FileNotFoundError:
+        return None
     try:
         fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
