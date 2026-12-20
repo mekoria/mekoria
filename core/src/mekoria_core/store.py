@@ -335,10 +335,14 @@ class Store:
         needs its locks then, so this ends its conversation with the database only. The
         method raises psycopg.OperationalError when it needs the database again, and
         closes the store when it ends. That can be after this returns, for example if
-        the method waits for the lock of the files that another store has.
+        the method waits for the source of a connector, or for the lock of the files
+        that another store has.
 
         In a child process made with fork, this does nothing: the connection and the
         locks are those of the parent.
+
+        Raises OSError if another method runs and the process has no free descriptor.
+        The method can go on waiting for the database then, so call this again.
         """
         if os.getpid() != self._process:
             return
@@ -356,12 +360,20 @@ class Store:
         The driver must not close its socket during such a wait. The next connection can
         get the same number for its own, and the two would mix up their answers.
         """
-        with (
-            suppress(psycopg.Error, OSError),
-            socket.socket(fileno=os.dup(self._connection.fileno())) as line,
-        ):
-            # If the method has closed the connection meanwhile, the number can be that
-            # of another file already.
+        # If the method closes the connection meanwhile, the number of its socket is
+        # free, or that of another file already.
+        try:
+            copy = os.dup(self._connection.fileno())
+        except psycopg.Error, OSError:
+            if self._connection.closed:
+                return
+            raise
+        try:
+            line = socket.socket(fileno=copy)
+        except OSError:
+            os.close(copy)
+            return
+        with line, suppress(OSError):
             if not self._connection.closed:
                 line.shutdown(socket.SHUT_RDWR)
 
@@ -426,8 +438,9 @@ class Store:
         """
         if self._is_ending or not self._is_idle():
             # Do not wait for the lock of the files: if a transaction is still open, who
-            # has the lock can wait for it.
-            self._connection.close()
+            # has the lock can wait for it. It can also be that of another thread, which
+            # must not lose its connection while it waits for an answer.
+            self.close()
             message = "the connection is closed: open the store again"
             raise psycopg.OperationalError(message)
         vault = self._vault

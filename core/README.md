@@ -58,11 +58,12 @@ with Store("dbname=mekoria user=app") as store:
   again, and it leaves out those that the cell has. Do not make them again with new
   ids, as `uuid7()` gives: each would be another record.
 - To stop a call after a timeout, close the store: from another thread, or in a
-  handler of a signal such as `SIGALRM`. The call then ends with
-  `psycopg.OperationalError`, or it has done its work. Make it again as after Ctrl-C.
-  A store with content that waits for another one to finish its work still waits for
-  that first. Do not raise an error like `TimeoutError` in the handler, because the
-  store can then keep a lock.
+  handler of a signal such as `SIGALRM`. The call ends with
+  `psycopg.OperationalError` when it next needs the database, or it has done its
+  work. Make it again as after Ctrl-C. Closing the store does not end two other waits:
+  for the source of a connector or of a content, which needs a timeout of its own, and
+  in a store with content, for another store to finish its work. Do not raise an error
+  like `TimeoutError` in the handler, because the store can then keep a lock.
 
 ### Content
 

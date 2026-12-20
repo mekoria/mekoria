@@ -1744,13 +1744,29 @@ def test_a_store_is_closed_while_it_waits_for_the_database(
         time.sleep(0.01)
     keeping.close()
     last = opened()
-    owner.execute("SELECT pg_advisory_unlock(%s)", [writing])
+    # Closing the store ends the wait, also if nobody gives the lock back.
     first.join(10)
+    assert not first.is_alive()
     assert "The store was closed" in first.error.__notes__[0]
+    owner.execute("SELECT pg_advisory_unlock(%s)", [writing])
     second = Using(partial(last.append, [FILE]))
     second.join(10)
     assert (second.is_alive(), second.error) == (False, None)
     assert check_content(last, tmp_path) == {one.id: b"one"}
+
+
+def test_two_threads_close_a_store_at_once(keeping, tmp_path, monkeypatch):
+    keep(keeping, b"one")
+    remove = shutil.rmtree
+
+    def close_again(path: Path, **options) -> None:
+        monkeypatch.undo()
+        keeping.close()
+        remove(path, **options)
+
+    monkeypatch.setattr(shutil, "rmtree", close_again)
+    keeping.close()
+    assert list((tmp_path / "content" / "work").iterdir()) == []
 
 
 @pytest.mark.parametrize(

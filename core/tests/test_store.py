@@ -1,8 +1,11 @@
 """Records go into the store once, in an order with no gap, and stay as they are."""
 
+import contextlib
+import errno
 import os
 import random
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -206,24 +209,88 @@ def test_the_store_is_closed_before_the_end(close, message, store, app, monkeypa
         assert len(other.append(drafts)) == 4
 
 
-def test_the_number_of_the_socket_is_that_of_another_file(store, monkeypatch):
-    """The method can close the connection while another thread closes the store."""
-    one, other = socket.socketpair()
+@pytest.mark.parametrize("gets_it", ["nothing", "a socket", "a pipe"])
+def test_the_number_of_the_socket_is_free_again(gets_it, store, monkeypatch):
+    """The method can close the connection while another thread closes the store, and
+    another file can get the number. It stays as it is, and no copy of it stays."""
+    if gets_it == "a pipe":
+        reader, writer = os.pipe()
+    else:
+        reader, writer = (one.detach() for one in socket.socketpair())
     number, dup = store._connection.fileno(), os.dup
 
     def late(wanted: int) -> int:
         store._connection.close()
-        os.dup2(one.fileno(), wanted)
+        if gets_it != "nothing":
+            os.dup2(writer, wanted)
         return dup(wanted)
 
-    with one, other:
-        monkeypatch.setattr(os, "dup", late)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "dup", late)
         store._hang_up()
-        monkeypatch.undo()
+    if gets_it != "nothing":
         os.close(number)
-        one.sendall(b"still open")
-        assert other.recv(100) == b"still open"
+    os.write(writer, b"still open")
+    os.close(writer)
+    # Without this, the second read would wait for ever if a copy is open.
+    os.set_blocking(reader, False)
+    assert [os.read(reader, 100), os.read(reader, 100)] == [b"still open", b""]
+    os.close(reader)
     store._hang_up()
+
+
+def use_and_wait(store: Store, owner: psycopg.Connection) -> threading.Thread:
+    """Start a thread that waits in `append` for a lock that the owner has."""
+
+    def use() -> None:
+        with contextlib.suppress(psycopg.OperationalError):
+            store.append(scene())
+
+    owner.execute("SELECT pg_advisory_lock(%s)", [int.from_bytes(b"mekoria")])
+    thread = threading.Thread(target=use, daemon=True)
+    thread.start()
+    waiting = "SELECT count(*) FROM pg_locks WHERE NOT granted"
+    while owner.execute(waiting).fetchone() == (0,):
+        assert thread.is_alive()
+        time.sleep(0.01)
+    return thread
+
+
+def test_a_store_is_closed_without_a_free_descriptor(store, owner, monkeypatch):
+    thread = use_and_wait(store, owner)
+
+    def full(number: int) -> int:
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "dup", full)
+        with pytest.raises(OSError, match="Too many open files"):
+            store.close()
+    assert thread.is_alive()
+    store.close()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert store._connection.closed
+
+
+def test_a_second_thread_writes_while_the_first_one_waits(store, owner, monkeypatch):
+    """This is not allowed. But the driver must not lose its socket during a wait: the
+    next connection of the program can get the same number."""
+    connection, was_waiting = store._connection, []
+    close = connection.close
+
+    def look() -> None:
+        # The driver has its lock while it waits for an answer.
+        was_waiting.append(connection.lock.locked())
+        close()
+
+    monkeypatch.setattr(connection, "close", look)
+    thread = use_and_wait(store, owner)
+    with pytest.raises(psycopg.OperationalError, match="the connection is closed"):
+        store.append(scene())
+    thread.join(10)
+    assert not thread.is_alive()
+    assert connection.closed and not any(was_waiting)
 
 
 def test_an_interrupt_between_two_records(store):
