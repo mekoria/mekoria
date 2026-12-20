@@ -177,6 +177,29 @@ def test_the_connection_is_lost_before_the_end(store, owner, app, monkeypatch):
         assert other.append(drafts) == []
 
 
+@pytest.mark.parametrize("is_busy", [False, True])
+def test_an_interrupt_right_before_the_commit(is_busy, store, app, monkeypatch):
+    """The transaction is still open then, or the connection waits for an answer. What
+    the store wrote next would be lost when it is closed."""
+
+    def interrupt(transaction, *_):
+        if is_busy:
+            transaction.connection.pgconn.send_query(b"SELECT 1")
+        raise KeyboardInterrupt
+
+    drafts = scene()
+    with monkeypatch.context() as patch:
+        patch.setattr(psycopg.Transaction, "__exit__", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            store.append(drafts)
+    with pytest.raises(psycopg.OperationalError, match="the connection is closed"):
+        store.append(drafts)
+
+    with Store(app) as other:
+        assert other.size() == 0
+        assert len(other.append(drafts)) == 4
+
+
 # What it refuses
 
 

@@ -16,6 +16,7 @@ from uuid import UUID
 
 import psycopg
 from psycopg import IsolationLevel, sql
+from psycopg.pq import TransactionStatus
 
 from mekoria import ids
 from mekoria.errors import ContentUnavailable
@@ -185,7 +186,9 @@ class Store:
     older one, and `destroy` destroys it.
 
     A store has one connection. Use it in one thread at a time, and close it, or
-    use it in a `with` statement.
+    use it in a `with` statement. If Ctrl-C or the like stops one of its methods, the
+    store can have closed the connection, and each later use raises
+    psycopg.OperationalError. Open a new store then.
     """
 
     cell_id: str
@@ -323,16 +326,37 @@ class Store:
         a store was killed while it wrote or destroyed a content, this first finishes
         that (section 7.3). The transaction can have Tombstones because of that, before
         the caller adds a record.
+
+        If an interrupt comes before the driver sends the end of the transaction, the
+        transaction is still open. All that the store did next would be in it, and be
+        undone when the store closes, while the old master key of a destruction stays
+        destroyed. So the connection is closed then.
         """
+        if not self._is_idle():
+            # A second interrupt came before it was closed below. Do not wait for the
+            # lock of the files: who has it can wait for this transaction.
+            self._connection.close()
+            message = "the connection is closed: open the store again"
+            raise psycopg.OperationalError(message)
         vault = self._vault
         with vault.files.locked() if vault else nullcontext():
-            with self._connection.transaction():
-                self._connection.execute("SELECT pg_advisory_xact_lock(%s)", [_WRITING])
-                size = self.size()
-                self._finish(size)
-                yield size
+            try:
+                with self._connection.transaction():
+                    self._connection.execute(
+                        "SELECT pg_advisory_xact_lock(%s)", [_WRITING]
+                    )
+                    size = self.size()
+                    self._finish(size)
+                    yield size
+            finally:
+                if not self._is_idle():
+                    self._connection.close()
             if vault:
                 vault.files.settle()
+
+    def _is_idle(self) -> bool:
+        """Tell whether the connection works, and has no transaction or query now."""
+        return self._connection.info.transaction_status == TransactionStatus.IDLE
 
     def _finish(self, size: int) -> None:
         """Finish what a store that was killed has begun with the content. size is the
@@ -753,8 +777,11 @@ class Store:
                 pass
             with self._writing():
                 seq, now = self._next()
+                # If the clock was wrong once, the last record can be in the future,
+                # and `now` too. That does not end a retention.
+                clock = min(now, time.time_ns())
                 for target in targets:
-                    self._check_destruction(vault, target, policy, now)
+                    self._check_destruction(vault, target, policy, clock)
                 # What can be wrong with a Tombstone must show before the keys are gone.
                 tombstones = [
                     draft.write(

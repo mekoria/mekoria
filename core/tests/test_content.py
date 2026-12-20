@@ -1,5 +1,6 @@
 """The content of Versions: kept encrypted, exported in the clear, and destroyed."""
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -360,6 +361,17 @@ def test_the_database_refuses_a_content_twice(keeping, app):
                     "INSERT INTO mekoria.content VALUES (%s, %s, %s, %s)",
                     [one.document_id, number, version_id, seq],
                 )
+
+
+def test_no_file_is_moved_if_the_database_refuses_a_key(keeping, owner, tmp_path):
+    [one] = keep(keeping, b"one")
+    files = files_in(tmp_path)
+    owner.execute("ALTER TABLE mekoria.content_key ADD CHECK (false) NOT VALID")
+
+    with pytest.raises(psycopg.errors.CheckViolation):
+        keep(keeping, b"two")
+    assert files_in(tmp_path) == files
+    assert check_content(keeping, tmp_path) == {one.id: b"one"}
 
 
 def test_a_run_that_fails_leaves_no_file(keeping, tmp_path):
@@ -867,6 +879,34 @@ def test_a_database_that_is_older_than_the_files(
         assert check_content(new, tmp_path) == expected
 
 
+def test_an_older_database_does_not_finish_a_destruction(
+    keeping, app, backup, stop_destruction, tmp_path, monkeypatch
+):
+    """It is refused before the master key that only older keys need is gone."""
+    one, two = keep(keeping, b"one", b"two")
+    stop_destruction(keeping, one.id)
+    keeping.close()
+    old = backup()
+    shutil.copytree(tmp_path / "keys", tmp_path / "old" / "keys")
+    with Store(app, **directories(tmp_path)) as new:
+        new.append([FILE])
+        with monkeypatch.context() as patch:
+            patch.setattr(ContentStore, "settle", lambda self: None)
+            [three] = keep(new, b"three", name="b.txt")
+    files = files_in(tmp_path)
+
+    keys = tmp_path / "old" / "keys"
+    with Store(old, content=tmp_path / "content", keys=keys) as restored:
+        with pytest.raises(RuntimeError, match="restore the two from the same backup"):
+            restored.append([FILE])
+    assert files_in(tmp_path) == files
+    assert len(master_keys(tmp_path / "old")) == 2
+    with Store(app, **directories(tmp_path)) as new:
+        new.append([person(SHARE, "another")])
+        expected = {two.id: b"two", three.id: b"three"}
+        assert check_content(new, tmp_path) == expected
+
+
 def after(method: Callable, error: type[BaseException]) -> Callable:
     """Return a method that raises an error when its work is done."""
 
@@ -1062,7 +1102,8 @@ def test_the_clock_goes_back_while_a_content_is_destroyed(
     now = time.time_ns()
     after = timestamp(now + 10**9)
     over = retained(keeping, "over", delete_after=after)
-    times = iter([now + 2 * 10**9])
+    # It is read once for the Tombstone, and once for the end of the retention.
+    times = iter([now + 2 * 10**9] * 2)
     monkeypatch.setattr(time, "time_ns", lambda: next(times, now))
 
     policy = Policy(kind="retention", reference="7-years")
@@ -1071,6 +1112,36 @@ def test_the_clock_goes_back_while_a_content_is_destroyed(
     assert instant(tombstone.occurred_at) >= instant(after)
     keeping.export(tmp_path / "exports")
     read(tmp_path / "exports")
+
+
+def test_a_clock_that_was_wrong_once_ends_no_retention(keeping, tmp_path, monkeypatch):
+    """A record that was written then is later than the end, and so is all that comes
+    after it."""
+    now, hour = time.time_ns(), 3600 * 10**9
+    over = retained(keeping, "over", delete_after=timestamp(now - hour))
+    later = retained(keeping, "later", delete_after=timestamp(now + hour))
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "time_ns", lambda: now + 2 * hour)
+        keeping.append([FILE])
+
+    policy = Policy(kind="retention", reference="7-years")
+    with pytest.raises(ValueError, match="its retention ends at"):
+        keeping.destroy([over, later], actor_id=SOMEONE.id, policy=policy)
+    keeping.destroy([over], actor_id=SOMEONE.id, policy=policy)
+    assert check_content(keeping, tmp_path) == {later: b"later"}
+
+
+def test_the_clock_jumps_after_the_time_of_a_tombstone_was_read(keeping, monkeypatch):
+    """The Tombstone would be earlier than the end of the retention."""
+    now, hour = time.time_ns(), 3600 * 10**9
+    later = retained(keeping, "later", delete_after=timestamp(now + hour))
+    times = iter([now])
+    monkeypatch.setattr(time, "time_ns", lambda: next(times, now + 2 * hour))
+
+    policy = Policy(kind="retention", reference="7-years")
+    with pytest.raises(ValueError, match="its retention ends at"):
+        keeping.destroy([later], actor_id=SOMEONE.id, policy=policy)
+    assert keeping.read_content(later) == b"later"
 
 
 def test_a_destruction_waits_for_an_export(keeping, opened, tmp_path):
@@ -1610,9 +1681,74 @@ def test_an_interrupt_right_after_a_lock(keeping, owner, tmp_path, monkeypatch):
     assert check_content(keeping, tmp_path) == {one.id: b"one"}
 
 
-@pytest.mark.parametrize("is_closed", [True, False])
+@pytest.mark.parametrize(
+    ("work", "number"),
+    [("append", 1), ("keep", 1), ("destroy", 1), ("destroy", 2), ("destroy", 3)],
+)
+def test_an_interrupt_right_before_a_commit(
+    work, number, keeping, owner, app, tmp_path, monkeypatch
+):
+    """The transaction number `number` of the work is still open then. All that the
+    store did next was undone in the end, also after `destroy` had removed the master
+    key that the database then needed again."""
+    one, two = keep(keeping, b"one", b"two")
+    end, ends = psycopg.Transaction.__exit__, []
+
+    def interrupt(transaction, *error):
+        ends.append(error)
+        if len(ends) == number:
+            raise KeyboardInterrupt
+        return end(transaction, *error)
+
+    def destroy(store: Store) -> None:
+        store.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(psycopg.Transaction, "__exit__", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            if work == "append":
+                keeping.append([FILE])
+            elif work == "keep":
+                keep(keeping, b"three")
+            else:
+                destroy(keeping)
+    for again in (keeping.size, partial(destroy, keeping)):
+        with pytest.raises(psycopg.OperationalError, match="the connection is closed"):
+            again()
+    assert lock_modes(owner) == []
+
+    with Store(app, **directories(tmp_path)) as other:
+        if number == 3:
+            with pytest.raises(ValueError, match="was destroyed before"):
+                destroy(other)
+        else:
+            destroy(other)
+        assert check_content(other, tmp_path) == {two.id: b"two"}
+    assert len(master_keys(tmp_path)) == 1
+
+
+def test_a_store_whose_transaction_is_still_open_does_not_wait(keeping, tmp_path):
+    """As after two interrupts. Another store that writes has the lock of the files,
+    and waits for the one of the database, which this transaction can have."""
+    errors = []
+
+    def write() -> None:
+        try:
+            keeping.append([FILE])
+        except psycopg.OperationalError as error:
+            errors.append(str(error))
+
+    keeping._connection.execute("BEGIN")
+    with keeping._vault.files.locked():
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        writer.join(10)
+        assert errors == ["the connection is closed: open the store again"]
+
+
+@pytest.mark.parametrize("state", ["closed", "closing", "being removed"])
 def test_a_store_closes_while_another_begins_to_write(
-    is_closed, keeping, opened, tmp_path, monkeypatch
+    state, keeping, opened, tmp_path, monkeypatch
 ):
     """Each removes the directory of the first one in `work/`."""
     keep(keeping, b"one")
@@ -1621,8 +1757,11 @@ def test_a_store_closes_while_another_begins_to_write(
     def late(path: Path):
         if path != directory:
             return _try_lock(path)
-        if is_closed:
+        if state != "closing":
             keeping.close()
+            if state == "being removed":
+                # What macOS says for a short time. Later, the directory is not there.
+                raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
             return _try_lock(path)
         # The first one has removed the file that it locks, and then the directory.
         (path / ".lock").unlink()
@@ -1636,6 +1775,22 @@ def test_a_store_closes_while_another_begins_to_write(
     keep(other, b"two")
     assert sorted(check_content(other, tmp_path).values()) == [b"one", b"two"]
     assert not directory.exists()
+
+
+def test_a_store_that_cannot_lock_its_own_directory(keeping, tmp_path, monkeypatch):
+    """Another one would remove what it has there."""
+
+    def full(path: Path, *arguments):
+        if path.name == ".lock" and path.parent.parent.name == "work":
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return open(path, *arguments)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("mekoria_core.content.open", full, raising=False)
+        with pytest.raises(OSError, match="No space left"):
+            keep(keeping, b"one")
+    [two] = keep(keeping, b"two")
+    assert check_content(keeping, tmp_path) == {two.id: b"two"}
 
 
 # The disk

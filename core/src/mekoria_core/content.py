@@ -228,10 +228,18 @@ class ContentStore:
         for left in self._work.iterdir():
             if left.suffix == ".partial":
                 shutil.rmtree(left) if left.is_dir() else left.unlink()
-            elif left.is_dir() and (lock := _try_lock(left)) is not None:
-                # A store that closes can be removing the same files.
-                shutil.rmtree(left, ignore_errors=True)
-                lock.close()
+            elif left.is_dir():
+                try:
+                    lock = _try_lock(left)
+                except OSError:
+                    # A store that closes is removing it. The error is ENOENT, and on
+                    # macOS also EINVAL. After another error, the next store that
+                    # begins to write tries again.
+                    continue
+                if lock is not None:
+                    # Here too, a store that closes can be removing the same files.
+                    shutil.rmtree(left, ignore_errors=True)
+                    lock.close()
 
     # Changing the objects, which needs the lock
 
@@ -414,11 +422,8 @@ class ContentStore:
 
 def _try_lock(directory: Path) -> BinaryIO | None:
     """Lock a directory in `work/` for this process, or return None if another one
-    has it, or has removed it."""
-    try:
-        file = open(directory / ".lock", "ab")
-    except FileNotFoundError:
-        return None
+    has it. Raises OSError if the directory is not there any more."""
+    file = open(directory / ".lock", "ab")
     try:
         fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

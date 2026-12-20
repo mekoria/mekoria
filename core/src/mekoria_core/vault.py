@@ -211,8 +211,9 @@ class Vault:
         killed before that, the next writer does this again. size is the number of
         records that the cell has.
 
-        Raises RuntimeError if the cell had more records when the killed one began. The
-        database is from an older backup then, and cannot tell which files are right.
+        Raises RuntimeError if the cell had more records before the transaction of the
+        killed one. The database is from an older backup then, and cannot tell which
+        files are right.
         If it is from before the first content, nothing is removed, however many records
         it has now: `begin` refuses the directory then.
         """

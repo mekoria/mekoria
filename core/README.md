@@ -50,6 +50,10 @@ with Store("dbname=mekoria user=app") as store:
   before, so keep all of them there. If some are gone, give another directory: a new
   series starts there, with all the records. Check the exports with
   `mekoria validate`.
+- If Ctrl-C stops one of these calls and the program goes on, as a notebook does,
+  the store can have closed its connection. Each later call then raises
+  `psycopg.OperationalError`. Open a new store, and make the call again. What was
+  written before stays, and no record is written twice.
 
 ### Content
 
@@ -74,8 +78,9 @@ with Store(
 - `read_content` returns the bytes of a content.
 - `destroy` destroys the content of Versions, and writes their Tombstones. It takes
   the Person who asked for it, and a `Policy`: a deletion request, or the retention
-  policy that a label of the Version names. It refuses a Version with a hold, one
-  whose Document has a hold, and one whose retention is not over.
+  policy that a label of the Version names. It refuses a Version with a hold, and one
+  whose Document has a hold. With a retention policy, it also refuses a Version whose
+  retention is not over. A deletion request does not wait for that.
 - An export of a store with content has the files as they were, not encrypted. All
   the exports in one directory have the content, or none has.
 
@@ -109,10 +114,11 @@ content. [Decision 0005](../docs/decisions/0005-content-keys.md) has the reasons
 - **Back up the database and `content` together,** while no program writes to the
   cell. If the two do not fit, the store refuses to add a content to a Document
   whose files are not the ones that the records name. If a program was killed while it
-  added content, and the database has fewer records than the cell had when that
-  program began to write, the store refuses every write, because it cannot tell which
-  files are right. If it has the same number, it looks as if that program had written
-  nothing, and the next write removes the files that it added.
+  added content, and the database has fewer records than the cell had before the last
+  transaction of that program, the store refuses every write, because it cannot tell
+  which files are right. If it has the same number, it looks as if that transaction
+  had written nothing, and the next write removes the files that it added. `run`
+  writes many records in several transactions.
 - **Make a new backup after each `destroy`.** An older one has the keys of all the
   contents only under the old master key. `content/wrapped-keys` has a copy of them
   under the new one, but there is no command yet that puts it back.

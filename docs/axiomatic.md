@@ -180,7 +180,7 @@ The parts of FR1 to FR5 that `core/` satisfies:
 | S9 | FR3 | Anyone can check the stored files for damage without the key. | OCFL objects whose digests are those of the encrypted bytes (`content.py`) |
 | S10 | FR3 | A content is in the store exactly when its record is. | The file first, then the record and the key in one transaction, and a note that the next writer uses to clean up (`content.py`, `vault.py`) |
 | S11 | FR4 | Nobody can read a destroyed content, also not with an older copy of the database. | The other keys are encrypted with a new master key, and the old one is destroyed (`vault.py`) |
-| S12 | FR4 | Content under a hold, or before the end of its retention, stays. | The labels at that moment, from the records (`_check_destruction`) |
+| S12 | FR4 | Content under a hold, or before the end of its retention, stays. | The labels at that moment, from the records, and the clock (`_check_destruction`) |
 | S13 | FR5 | An export has everything up to one moment, and fits the exports before it. | The end of the export is chosen under the lock for writers, and saved (`export`) |
 
 | | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 |
@@ -196,7 +196,7 @@ The parts of FR1 to FR5 that `core/` satisfies:
 | S9 check without key | | | | | | | | x | X | | | | |
 | S10 both or none | | x | | | | | | x | x | X | | | |
 | S11 destroyed | | x | | | | | | x | | x | X | | (x) |
-| S12 held | | x | | | | | | | | | | X | |
+| S12 held | | x | x | | | | | | | | | X | |
 | S13 complete | | x | x | | x | | | x | x | | x | | X |
 
 The three marks above the diagonal are the three couplings of the system.
@@ -207,6 +207,9 @@ The three marks above the diagonal are the three couplings of the system.
   programs write at the same time, check every row with a mark.
 - **S2 and the rights of S1.** A program that could delete the last row would free its
   position, and another record would get it.
+- **S12 and S3.** The time of a Tombstone comes from S3. It is that of the last
+  record if the clock was ahead once, so it does not show that a retention is over.
+  The store reads the clock again for that.
 - **S11 and S10.** One place, `_finish`, finishes what a killed program left, for
   both. It first removes files that have no record, and then finishes a destruction.
 
