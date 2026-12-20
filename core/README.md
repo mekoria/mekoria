@@ -50,10 +50,13 @@ with Store("dbname=mekoria user=app") as store:
   before, so keep all of them there. If some are gone, give another directory: a new
   series starts there, with all the records. Check the exports with
   `mekoria validate`.
-- If Ctrl-C stops one of these calls and the program goes on, as a notebook does,
-  the store can have closed its connection. Each later call then raises
-  `psycopg.OperationalError`. Open a new store, and make the call again. What was
-  written before stays, and no record is written twice.
+- If one of these calls ends with `KeyboardInterrupt`, as after Ctrl-C in a notebook,
+  it has closed the store, so open a new one. The call can have done its work before
+  that. Make `run` and `export` again as before. If `export` then says that another run
+  works on the directory, and none does, call it once more: Python can keep the lock
+  of the first call as long as it keeps its error. Give `append` the same drafts
+  again, and it leaves out those that the cell has. Do not make them again with new
+  ids, as `uuid7()` gives: each would be another record.
 
 ### Content
 
@@ -80,7 +83,10 @@ with Store(
   the Person who asked for it, and a `Policy`: a deletion request, or the retention
   policy that a label of the Version names. It refuses a Version with a hold, and one
   whose Document has a hold. With a retention policy, it also refuses a Version whose
-  retention is not over. A deletion request does not wait for that.
+  retention is not over. A deletion request does not wait for that. `destroy` destroys
+  all the contents that you name, or none. If it says that one of them was destroyed
+  before, the others can still be there: call it again without that Version. Do this
+  too when you make a call again that Ctrl-C stopped.
 - An export of a store with content has the files as they were, not encrypted. All
   the exports in one directory have the content, or none has.
 

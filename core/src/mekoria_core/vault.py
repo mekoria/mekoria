@@ -136,20 +136,24 @@ class Vault:
     @contextmanager
     def _holding(self, lock: LiteralString, unlock: LiteralString) -> Generator[None]:
         try:
-            # An interrupt can come when the database has given the lock already. To
-            # unlock what is not locked does nothing.
+            # The database can have given the lock already when an interrupt or another
+            # error comes. To unlock what is not locked does nothing.
             self._connection.execute(f"SELECT {lock}(%s)", [_IN_USE])
             yield
+        except BaseException as error:
+            if not isinstance(error, Exception):
+                # If the interrupt came when the driver had just taken its own lock, the
+                # statement below would wait for that for ever.
+                self._connection.close()
+            raise
         finally:
             try:
                 self._connection.execute(f"SELECT {unlock}(%s)", [_IN_USE])
-            except BaseException as error:
+            except psycopg.Error:
                 # The lock ends with the connection. If it stayed, every destruction
                 # would wait for it. What was done is done, such as an export, and the
                 # next use of the connection raises an error.
                 self._connection.close()
-                if not isinstance(error, psycopg.Error):
-                    raise
 
     # Keeping a content
 

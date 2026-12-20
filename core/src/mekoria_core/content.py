@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -92,6 +93,10 @@ class ContentStore:
         self._own: Path | None = None
         """The directory in `work/` that this object made."""
         self._own_lock: BinaryIO | None = None
+        self._held: dict[BinaryIO, int] = {}
+        """The files whose locks `locked` and `in_use` have now, with the thread that
+        took each."""
+        self._process = os.getpid()
 
     @contextmanager
     def locked(self) -> Generator[None]:
@@ -102,12 +107,12 @@ class ContentStore:
         process that had it can still be moving files.
         """
         with open(self.directory / ".lock", "ab") as file:
-            fcntl.flock(file.fileno(), fcntl.LOCK_EX)
             try:
+                self._lock(file, fcntl.LOCK_EX)
                 self._work.mkdir(exist_ok=True)
                 yield
             finally:
-                fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+                self._unlock(file)
 
     @contextmanager
     def in_use(self, *, alone: bool = False) -> Generator[None]:
@@ -118,11 +123,21 @@ class ContentStore:
         It is only read, so a process that reads contents needs no permission to write.
         """
         with open(self._cell, "rb") as file:
-            fcntl.flock(file.fileno(), fcntl.LOCK_EX if alone else fcntl.LOCK_SH)
             try:
+                self._lock(file, fcntl.LOCK_EX if alone else fcntl.LOCK_SH)
                 yield
             finally:
-                fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+                self._unlock(file)
+
+    def _lock(self, file: BinaryIO, operation: int) -> None:
+        self._held[file] = threading.get_ident()
+        fcntl.flock(file.fileno(), operation)
+
+    def _unlock(self, file: BinaryIO) -> None:
+        # To close it is not enough: a child process can have the open file too.
+        if not file.closed:
+            fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+        self._held.pop(file, None)
 
     def create(self, cell_id: str) -> str:
         """Make the directory for a cell, or finish one that was begun for it, and
@@ -180,7 +195,18 @@ class ContentStore:
         return value["directory_id"]
 
     def close(self) -> None:
-        """Remove what was staged and is in no object."""
+        """Release the locks that this thread took, and remove what was staged and is in
+        no object."""
+        # An interrupt can come while a `with` statement begins or ends, and then
+        # `locked` or `in_use` does not release its lock. But another thread can still
+        # be moving files, or destroying master keys. It releases its locks after that.
+        for file, thread in list(self._held.items()):
+            if thread == threading.get_ident():
+                self._unlock(file)
+        if self._held:
+            # The other thread can be storing what is staged. If this is not called
+            # again, a later store removes what is left: see `_remove_what_was_left`.
+            return
         if self._own is not None and self._own_lock is not None:
             shutil.rmtree(self._own, ignore_errors=True)
             self._own_lock.close()
@@ -209,8 +235,12 @@ class ContentStore:
                 path.unlink(missing_ok=True)
 
     def discard(self, staged: Staged) -> None:
-        """Remove a staged file, if it is not in an object now."""
-        staged.file.unlink(missing_ok=True)
+        """Remove a staged file, if it is not in an object now.
+
+        A child process made with fork leaves it, as its parent can still store it.
+        """
+        if os.getpid() == self._process:
+            staged.file.unlink(missing_ok=True)
 
     def _workspace(self) -> Path:
         if self._own is None:

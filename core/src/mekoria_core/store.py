@@ -9,9 +9,10 @@ import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import wraps
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, BinaryIO, LiteralString, Self
+from typing import Any, BinaryIO, Concatenate, LiteralString, Self
 from uuid import UUID
 
 import psycopg
@@ -136,7 +137,8 @@ def create_store(conninfo: str, *, app_role: str, cell_id: str | None = None) ->
     cell_id = ids.uuid7() if cell_id is None else cell_id
     if UUID(cell_id).version != 7 or str(UUID(cell_id)) != cell_id:
         raise ValueError(f"{cell_id} is not a version 7 UUID in its canonical form")
-    with _connect(conninfo) as connection:
+    connection = _connect(conninfo)
+    try:
         encoding = connection.info.parameter_status("server_encoding")
         if encoding != "UTF8":
             raise ValueError(f"the database stores text as {encoding}, not as UTF8")
@@ -160,6 +162,11 @@ def create_store(conninfo: str, *, app_role: str, cell_id: str | None = None) ->
                 )
             )
         _refuse_a_writer(connection, app_role)
+        connection.commit()
+    finally:
+        # This undoes the transaction if it was not committed. A rollback could wait for
+        # ever: see `_writing`.
+        connection.close()
     return cell_id
 
 
@@ -174,6 +181,28 @@ class RunResult:
     was not saved, so the next `sync` gets the same cursor again."""
 
 
+def _closing[**P, T](
+    method: Callable[Concatenate[Store, P], T],
+) -> Callable[Concatenate[Store, P], T]:
+    """Let a method close its store if Ctrl-C or the like stops it.
+
+    An interrupt can come at any moment, also while a `with` statement begins or ends.
+    What it would release then stays taken as long as the program keeps the exception,
+    as an interactive Python does.
+    """
+
+    @wraps(method)
+    def call(store: Store, *arguments: P.args, **options: P.kwargs) -> T:
+        try:
+            return method(store, *arguments, **options)
+        except BaseException as error:
+            if not isinstance(error, Exception):
+                store.close()
+            raise
+
+    return call
+
+
 class Store:
     """The records of one cell, in a database that `create_store` prepared.
 
@@ -185,10 +214,12 @@ class Store:
     `run` copies the content of the new Versions that you choose, `embed` that of an
     older one, and `destroy` destroys it.
 
-    A store has one connection. Use it in one thread at a time, and close it, or
-    use it in a `with` statement. If Ctrl-C or the like stops one of its methods, the
-    store can have closed the connection, and each later use raises
-    psycopg.OperationalError. Open a new store then.
+    A store has one connection. Use it in one thread at a time and in the process that
+    opened it, and close it, or use it in a `with` statement. A store that is closed
+    raises psycopg.OperationalError.
+
+    A method that ends with KeyboardInterrupt or the like closes the store, so open a
+    new one then. The method can have done its work before that.
     """
 
     cell_id: str
@@ -225,6 +256,7 @@ class Store:
         """
         if (content is None) != (keys is None):
             raise ValueError("give both content and keys, or none of them")
+        self._process = os.getpid()
         self._vault: Vault | None = None
         self._connection = _connect(conninfo, autocommit=True)
         # With another level, a transaction that waited for the lock would not see
@@ -251,7 +283,7 @@ class Store:
                     with self._writing():
                         self._vault.begin(directory_id)
         except BaseException:
-            self._connection.close()
+            self.close()
             raise
 
     def _open(self) -> str:
@@ -274,6 +306,14 @@ class Store:
         self.close()
 
     def close(self) -> None:
+        """Close the connection, which undoes a transaction that is still open, and
+        release the locks of this thread. This can be done again.
+
+        In a child process made with fork, this does nothing: the connection and the
+        locks are those of the parent.
+        """
+        if os.getpid() != self._process:
+            return
         self._connection.close()
         if self._vault is not None:
             self._vault.files.close()
@@ -284,6 +324,7 @@ class Store:
             raise ValueError("the database has no cell")
         return row
 
+    @_closing
     def size(self) -> int:
         """Return the number of records of the cell."""
         [size] = self._one("SELECT coalesce(max(seq) + 1, 0) FROM mekoria.record")
@@ -299,9 +340,15 @@ class Store:
         """
         if start < 0:
             raise ValueError(f"start is {start}, and the first position is 0")
-        stop = self.size() if stop is None else stop
-        for [body] in self._rows("SELECT body FROM mekoria.record", start, stop):
-            yield read_record(body.encode("utf-8"))
+        try:
+            stop = self.size() if stop is None else stop
+            for [body] in self._rows("SELECT body FROM mekoria.record", start, stop):
+                yield read_record(body.encode("utf-8"))
+        except BaseException as error:
+            # As in `_closing`. GeneratorExit says that the caller needs no more.
+            if not isinstance(error, (Exception, GeneratorExit)):
+                self.close()
+            raise
 
     def _rows(
         self, query: LiteralString, start: int, stop: int
@@ -327,30 +374,46 @@ class Store:
         that (section 7.3). The transaction can have Tombstones because of that, before
         the caller adds a record.
 
-        If an interrupt comes before the driver sends the end of the transaction, the
-        transaction is still open. All that the store did next would be in it, and be
-        undone when the store closes, while the old master key of a destruction stays
-        destroyed. So the connection is closed then.
+        No transaction may stay open after this. All that the store did next would be
+        in it, and be undone when the store closes, while the old master key of a
+        destruction stays destroyed.
         """
         if not self._is_idle():
-            # A second interrupt came before it was closed below. Do not wait for the
-            # lock of the files: who has it can wait for this transaction.
+            # The store is closed, or a second interrupt came before it was. Do not wait
+            # for the lock of the files: who has it can wait for this transaction.
             self._connection.close()
             message = "the connection is closed: open the store again"
             raise psycopg.OperationalError(message)
         vault = self._vault
         with vault.files.locked() if vault else nullcontext():
+            is_begun = False
             try:
                 with self._connection.transaction():
-                    self._connection.execute(
-                        "SELECT pg_advisory_xact_lock(%s)", [_WRITING]
-                    )
-                    size = self.size()
-                    self._finish(size)
-                    yield size
+                    is_begun = True
+                    try:
+                        self._connection.execute(
+                            "SELECT pg_advisory_xact_lock(%s)", [_WRITING]
+                        )
+                        size = self.size()
+                        self._finish(size)
+                        yield size
+                    except BaseException as error:
+                        if not isinstance(error, Exception):
+                            # If the interrupt came when the driver had just taken its
+                            # own lock, a rollback would wait for that for ever.
+                            self._connection.close()
+                        raise
             finally:
-                if not self._is_idle():
+                # The driver can report an interrupt as an error of its own. Then the
+                # transaction can still be open. Or if it did not begin, the driver can
+                # have a wrong count of them, and refuse each later one.
+                if not is_begun or not self._is_idle():
                     self._connection.close()
+            if not self._is_idle():
+                # Another thread has closed the store. If that was before the commit,
+                # the driver leaves the transaction without an error.
+                message = "the connection is closed: the last write may have failed"
+                raise psycopg.OperationalError(message)
             if vault:
                 vault.files.settle()
 
@@ -388,6 +451,7 @@ class Store:
             raise ValueError(message)
         return self._vault
 
+    @_closing
     def append(self, drafts: Iterable[Draft]) -> list[Record]:
         """Write records, and return those that were added.
 
@@ -559,6 +623,7 @@ class Store:
                 message = f"the database added {cursor.rowcount} of {len(rows)} records"
                 raise RuntimeError(message)
 
+    @_closing
     def run(
         self,
         connector: Connector,
@@ -654,6 +719,7 @@ class Store:
         ).fetchone()
         return None if row is None else json.loads(row[0])
 
+    @_closing
     def embed(
         self, version_id: str, content: Content, *, actor_id: str
     ) -> Event | None:
@@ -698,6 +764,7 @@ class Store:
         # None if another store has embedded it meanwhile.
         return next((one for one in written if isinstance(one, Event)), None)
 
+    @_closing
     def read_content(self, version_id: str) -> bytes:
         """Return the content of a Version, after a check of its digest.
 
@@ -730,6 +797,7 @@ class Store:
             raise ContentUnavailable(version, ContentState.CORRUPT)
         return data
 
+    @_closing
     def destroy(
         self, version_ids: Iterable[str], *, actor_id: str, policy: Policy
     ) -> list[Tombstone]:
@@ -866,6 +934,7 @@ class Store:
                 relabels.add(event.target_id, event.changes.to_dict())
         return relabels.labels(record)
 
+    @_closing
     def export(
         self,
         directory: str | os.PathLike,

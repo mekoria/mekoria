@@ -180,7 +180,7 @@ The parts of FR1 to FR5 that `core/` satisfies:
 | S9 | FR3 | Anyone can check the stored files for damage without the key. | OCFL objects whose digests are those of the encrypted bytes (`content.py`) |
 | S10 | FR3 | A content is in the store exactly when its record is. | The file first, then the record and the key in one transaction, and a note that the next writer uses to clean up (`content.py`, `vault.py`) |
 | S11 | FR4 | Nobody can read a destroyed content, also not with an older copy of the database. | The other keys are encrypted with a new master key, and the old one is destroyed (`vault.py`) |
-| S12 | FR4 | Content under a hold, or before the end of its retention, stays. | The labels at that moment, from the records, and the clock (`_check_destruction`) |
+| S12 | FR4 | Content under a hold stays. Before the end of its retention, only a deletion request destroys it. | The labels at that moment, from the records, and the clock (`_check_destruction`) |
 | S13 | FR5 | An export has everything up to one moment, and fits the exports before it. | The end of the export is chosen under the lock for writers, and saved (`export`) |
 
 | | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 |

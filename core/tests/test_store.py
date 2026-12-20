@@ -177,27 +177,64 @@ def test_the_connection_is_lost_before_the_end(store, owner, app, monkeypatch):
         assert other.append(drafts) == []
 
 
-@pytest.mark.parametrize("is_busy", [False, True])
-def test_an_interrupt_right_before_the_commit(is_busy, store, app, monkeypatch):
-    """The transaction is still open then, or the connection waits for an answer. What
-    the store wrote next would be lost when it is closed."""
+def test_the_store_is_closed_before_the_end(store, app, monkeypatch):
+    """As another thread can do. The driver gives no error then."""
+    insert = Store._insert
 
-    def interrupt(transaction, *_):
-        if is_busy:
-            transaction.connection.pgconn.send_query(b"SELECT 1")
-        raise KeyboardInterrupt
+    def insert_and_close(self, records):
+        insert(self, records)
+        self.close()
 
+    monkeypatch.setattr(Store, "_insert", insert_and_close)
     drafts = scene()
-    with monkeypatch.context() as patch:
-        patch.setattr(psycopg.Transaction, "__exit__", interrupt)
-        with pytest.raises(KeyboardInterrupt):
-            store.append(drafts)
     with pytest.raises(psycopg.OperationalError, match="the connection is closed"):
         store.append(drafts)
+    monkeypatch.undo()
 
     with Store(app) as other:
         assert other.size() == 0
         assert len(other.append(drafts)) == 4
+
+
+@pytest.mark.parametrize("is_busy", [False, True])
+@pytest.mark.parametrize("error", [KeyboardInterrupt, psycopg.OperationalError])
+def test_an_error_right_before_the_commit(error, is_busy, store, app, monkeypatch):
+    """The transaction is still open then, or the connection waits for an answer. What
+    the store wrote next would be lost when it is closed. The driver can report an
+    interrupt as an error of its own."""
+
+    def stop(transaction, *_):
+        if is_busy:
+            transaction.connection.pgconn.send_query(b"SELECT 1")
+        raise error
+
+    drafts = scene()
+    with monkeypatch.context() as patch:
+        patch.setattr(psycopg.Transaction, "__exit__", stop)
+        with pytest.raises(error):
+            store.append(drafts)
+    for again in (store.size, lambda: store.append(drafts)):
+        with pytest.raises(psycopg.OperationalError, match="the connection is closed"):
+            again()
+
+    with Store(app) as other:
+        assert other.size() == 0
+        assert len(other.append(drafts)) == 4
+
+
+def test_a_transaction_that_does_not_begin(store, monkeypatch):
+    """The driver reports an interrupt then as an error of its own. It can have a wrong
+    count of the open transactions after that, and refuse each later one."""
+
+    def stop(transaction):
+        raise psycopg.transaction.OutOfOrderTransactionNesting
+
+    with monkeypatch.context() as patch:
+        patch.setattr(psycopg.Transaction, "__enter__", stop)
+        with pytest.raises(psycopg.Error):
+            store.append(scene())
+    with pytest.raises(psycopg.OperationalError, match="the connection is closed"):
+        store.append(scene())
 
 
 # What it refuses
