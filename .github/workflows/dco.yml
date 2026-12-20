@@ -1,11 +1,13 @@
 name: DCO
 
-# pull_request_target runs this workflow and the script from the default
-# branch, so a pull request cannot change the check that judges it. The job
-# checks out the default branch only. It fetches the pull request's commits to
-# read their messages and never checks them out or runs anything from them.
+# GitHub runs this file as the pull request has it, so look at each change of it
+# in a review. The other trigger, pull_request_target, would take the file from
+# the default branch, but GitHub blocks it in public repositories by default.
+# The script comes from the branch that the pull request targets. The job
+# fetches the pull request's commits to read their messages and never checks
+# them out or runs anything from them.
 on:
-  pull_request_target:
+  pull_request:
 
 permissions:
   contents: read
@@ -16,6 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.ref }}
           fetch-depth: 0
           persist-credentials: false
       # The ref is outside refs/remotes/origin/, so it cannot take the place
