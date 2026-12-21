@@ -59,8 +59,7 @@ for `relabeled`. This is what we chose.
   in the export that holds the Event, which can be a later one than that of the
   Version.
 - A filtered export holds the Event exactly when it holds the Version or an
-  earlier export of the series does. The Event has the digest, and often the
-  file name, of the Version.
+  earlier export of the series does. The Event has the digest of the Version.
 - `actor_id` is required, as for every Event. When a rule of the cell copies the
   bytes, it names the person who is responsible for the rule, as in a Tombstone.
 - The numbers of the versions in an OCFL object follow the order in which the

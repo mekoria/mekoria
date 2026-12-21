@@ -73,25 +73,27 @@ one of these.
 | FR8 | Show each person only what the sources let them see. | DP8: the access lists of the sources, as permissions of the cell | CN9 | not built |
 | FR9 | Change the software only when the customer decides, and show which public source it was built from. | DP9: releases that the customer pulls, with an attestation ([releasing](releasing.md)) | CN7 | the Python package only |
 | FR10 | Continue a cell from a copy of it. | none | CN6, CN10 | open |
-| FR11 | Take back a claim that was wrong. | none | CN1, CN2 | open |
+| FR11 | Take back a claim that was wrong. | DP11: the label `withdrawn`, which only a `relabeled` Event gives, and only to an Edge, a Decision or an Event (spec [3.4](../spec/spec.md#34-labels)) | CN1, CN2 | works in the format and the store |
 
 ### Matrix
 
-| | DP1 records | DP2 connectors | DP3 content | DP4 destruction | DP5 exports | DP6 validator | DP7 answers | DP8 access | DP9 releases |
-|---|---|---|---|---|---|---|---|---|---|
-| FR1 keep | X | | (x) | | (x) | | | | |
-| FR2 learn | x | X | | | | | | | |
-| FR3 bytes | x | x | X | | | | | | |
-| FR4 destroy | x | | x | X | (x) | | | | |
-| FR5 give | x | | x | x | X | | | | |
-| FR6 check | x | | | | x | X | | | |
-| FR7 answer | x | x | x | | | | X | | |
-| FR8 show | x | x | | | x | | x | X | |
-| FR9 change | | | | | | | | | X |
+| | DP1 records | DP2 connectors | DP3 content | DP4 destruction | DP5 exports | DP6 validator | DP11 withdrawn | DP7 answers | DP8 access | DP9 releases |
+|---|---|---|---|---|---|---|---|---|---|---|
+| FR1 keep | X | | | | | | | | | |
+| FR2 learn | x | X | | | | | | | | |
+| FR3 bytes | x | x | X | | | | | | | |
+| FR4 destroy | x | | x | X | (x) | | | | | |
+| FR5 give | x | | x | x | X | | | | | |
+| FR6 check | x | | | | x | X | | | | |
+| FR11 take back | x | | | | x | | X | | | |
+| FR7 answer | x | x | x | | | | x | X | | |
+| FR8 show | x | x | | | x | | | x | X | |
+| FR9 change | | | | | | | | | | X |
 
-The design has three couplings, and is decoupled apart from them. The rows FR7 and
-FR8 are what we expect, because their DPs do not exist yet. FR10 and FR11 are not in
-the matrix: see [Open points](#open-points).
+The design has one coupling, and is decoupled apart from it. FR11 comes before FR7,
+because DP7 reads the label of DP11. The rows FR7 and FR8 are what we expect, because
+their DPs do not exist yet. FR10 is not in the matrix: see
+[Open points](#open-points).
 
 - **The column DP1** is the widest one. Every part reads or writes records, so a
   change to the format can reach all of them. This follows from C3.
@@ -101,36 +103,25 @@ the matrix: see [Open points](#open-points).
   the same key. Two versions with the same bytes are therefore stored twice.
 - **FR5 and DP4.** An export leaves out the content that was destroyed, and no
   content is destroyed while an export reads it.
+- **FR11 and DP5.** A filtered export keeps each `relabeled` Event with its target
+  (spec [6.3](../spec/spec.md#63-scope)), so its reader also sees that a claim was
+  taken back.
+- **FR7 and DP11.** An answer must leave out a withdrawn record (spec 3.4). So DP7
+  reads the effective labels of each record that it uses.
 - **FR8 and DP5, DP7.** Someone can read a document through an answer or through an
   export. Both need the permissions, so choose DP8 before the first user interface
   for more than one person.
 
-### The three couplings
-
-**A record names the storage of its bytes (FR1 and DP3).** The content pointer of a
-Version has the number of an OCFL version, and these numbers have no gap and follow
-the order of the records (spec [7.2](../spec/spec.md#72-objects-and-their-inventories)).
-So the record is not complete before its place in the store is known, and its place
-depends on the records before it. The store chooses the number in the transaction
-that writes the record, while no other program can write. For the same reason a
-filtered export cannot have content: leaving out a version would leave a gap. A
-pointer with the digest and the file name only would remove the coupling, and would
-change the spec.
-
-**An export has an effect on the time of the next record (FR1 and DP5).** The time
-`recorded_at` says when a record was written. It also says on which side of an export
-the record is, so it must be later than that of the last export and never earlier
-than that of the record before (spec [3.5](../spec/spec.md#35-the-record-tree)). If
-the clock is wrong once and shows a later year, every later record says that year
-too, until the real time has passed it. The positions already say what an export
-covers. A rule that uses only them would remove the coupling, and would change the
-spec.
+### The coupling
 
 **An export keeps what was destroyed later (FR4 and DP5).** An export is not
 encrypted, and cannot change. The exports with content that the cell wrote before a
 destruction still have the file, and a series needs all of its exports. So FR4 is
 satisfied only when someone starts a new series after the destruction and removes the
 old one. The store does not say which exports have the file.
+
+Version 0.2 of the spec removed two other couplings, of FR1 with DP3 and of FR1 with
+DP5: see [The format](#the-format).
 
 ## The format
 
@@ -148,20 +139,36 @@ The parts of DP1 and DP5 that the spec defines:
 | F8 | Let common tools read and check the files. | BagIt and OCFL (6.1, 7) |
 | F9 | Give a part, or only what is new, and say what is missing. | The scope, the series, and the hashes in `tree.jsonl` (6.3, 6.4) |
 
-| | F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 |
+| | F1 | F2 | F3 | F4 | F6 | F5 | F7 | F8 | F9 |
 |---|---|---|---|---|---|---|---|---|---|
 | F1 describe | X | | | | | | | | |
 | F2 same name | x | X | | | | | | | |
 | F3 why | x | | X | | | | | | |
 | F4 order | | | | X | | | | | |
-| F5 later changes | x | | | x | X | | | | |
-| F6 time | | | | x | | X | | | (x) |
-| F7 which bytes | | | | x | x | | X | (x) | |
-| F8 common tools | | | | | x | | x | X | |
-| F9 a part | x | | | x | x | x | | x | X |
+| F6 time | | | | | X | | | | |
+| F5 later changes | x | | | x | x | X | | | |
+| F7 which bytes | | | | x | | x | X | | |
+| F8 common tools | | | | x | x | x | x | X | |
+| F9 a part | x | | | x | | x | | x | X |
 
-The two marks above the diagonal are the first two couplings of the system. F4 does
-not depend on any type of record, so a new type does not change the tree.
+The format is decoupled. F4 does not depend on any type of record, so a new type does
+not change the tree. F6 comes before F5, because one rule compares two times: under a
+retention policy, the `occurred_at` of a Tombstone must not be earlier than the
+`delete_after` of the label (spec [4.8](../spec/spec.md#48-tombstone)). No rule
+compares a `recorded_at` or a `created_at` with another time. Only the note
+`time-order` says where they disagree with the order of the records
+(spec [3.5](../spec/spec.md#35-the-record-tree)).
+
+Version 0.2 of the spec removed two couplings that this matrix had:
+
+- F7 and F8: a content pointer had the number of a version in an OCFL object. Now it
+  has only the digest. An export numbers the versions of its objects in the order of
+  the records with the pointers (spec
+  [7.2](../spec/spec.md#72-objects-and-their-inventories)), and the cell's own store
+  numbers its own (spec [7.5](../spec/spec.md#75-the-cells-own-store)).
+- F6 and F9: a record had to be later than the last export, so an export had an
+  effect on the time of the next record. Now the positions alone say which records an
+  export covers (spec [6.3](../spec/spec.md#63-scope)).
 
 ## The store
 
@@ -171,24 +178,24 @@ The parts of FR1 to FR5 that `core/` satisfies:
 |---|---|---|---|
 | S1 | FR1 | No program of the cell changes or removes a record. | A database role that can only add, and a store that does not open with a stronger one (`_refuse_a_writer`) |
 | S2 | FR1 | The records have one order with no gap, also when several programs write. | One lock for writers, the last position plus one, and a foreign key to the position before (`_writing`, `tables.sql`) |
-| S3 | FR1 | Each record says when it was written, and these times do not go back. | The clock, or the time of the last record or export if that is later (`_next`) |
-| S4 | FR1 | Each record follows the spec. | The models of the package, and a check of the references (`_check`) |
+| S3 | FR1 | Each record says when it was written. | The clock of the computer, also if it went back (`_next`) |
+| S4 | FR1 | Each record follows the spec. | The models of the package, and a check of the references and of the labels that a `relabeled` Event gives (`_check`) |
 | S5 | FR1 | A change by someone with more rights can be noticed. | The hash of each record, saved with it and compared for each export (`_intact`, `_refuse_another_series`) |
 | S6 | FR2 | Reading a source again adds nothing. | The ids of F2, and one row for each id |
 | S7 | FR2 | A source is continued with nothing left out. | A cursor that is saved last, and only if nothing was skipped (`run`) |
-| S8 | FR3 | A stored file says nothing to someone without the key. | AES-256-GCM with a random key for each content, and a master key outside the database (`sealing.py`, `keys.py`) |
+| S8 | FR3 | The bytes and the name of a stored file say nothing to someone without the key. | AES-256-GCM with a random key for each content, a master key outside the database, and the name `content` for each file (`sealing.py`, `keys.py`, `content.py`) |
 | S9 | FR3 | Anyone can check the stored files for damage without the key. | OCFL objects whose digests are those of the encrypted bytes (`content.py`) |
 | S10 | FR3 | A content is in the store exactly when its record is. | The file first, then the record and the key in one transaction, and a note that the next writer uses to clean up (`content.py`, `vault.py`) |
 | S11 | FR4 | Nobody can read a destroyed content, also not with an older copy of the database. | The other keys are encrypted with a new master key, and the old one is destroyed (`vault.py`) |
 | S12 | FR4 | Content under a hold stays. Before the end of its retention, only a deletion request destroys it. | The labels at that moment, from the records, and the clock (`_check_destruction`) |
-| S13 | FR5 | An export has everything up to one moment, and fits the exports before it. | The end of the export is chosen under the lock for writers, and saved (`export`) |
+| S13 | FR5 | An export has every record that the cell had when it began, and fits the exports before it. | The end of the export is chosen under the lock for writers, and saved (`export`) |
 
 | | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | S1 no change | X | | | | | | | | | | | | |
 | S2 order | x | X | | | | | | | | | | | |
-| S3 time | | x | X | | | | | | | | | | (x) |
-| S4 follows the spec | | x | | X | | | | | (x) | | | | |
+| S3 time | | | X | | | | | | | | | | |
+| S4 follows the spec | | x | | X | | | | | | | | | |
 | S5 change noticed | | x | | | X | | | | | | | | |
 | S6 nothing twice | | x | | | | X | | | | | | | |
 | S7 nothing left out | | | | | | x | X | | | | | | |
@@ -197,9 +204,10 @@ The parts of FR1 to FR5 that `core/` satisfies:
 | S10 both or none | | x | | | | | | x | x | X | | | |
 | S11 destroyed | | x | | | | | | x | | x | X | | (x) |
 | S12 held | | x | x | | | | | | | | | X | |
-| S13 complete | | x | x | | x | | | x | x | | x | | X |
+| S13 complete | | x | | | x | | | x | x | | x | | X |
 
-The three marks above the diagonal are the three couplings of the system.
+The mark above the diagonal is the coupling of FR4 and DP5: a destruction waits until
+an export with content has all its files.
 
 - **The column S2** is the widest one here. While a store has the lock, nothing that
   it read can change: a name that a record refers to, an id that exists, a label, the
@@ -207,11 +215,14 @@ The three marks above the diagonal are the three couplings of the system.
   programs write at the same time, check every row with a mark.
 - **S2 and the rights of S1.** A program that could delete the last row would free its
   position, and another record would get it.
-- **S12 and S3.** The time of a Tombstone comes from S3. It is that of the last
-  record if the clock was ahead once, so it does not show that a retention is over.
-  The store reads the clock again for that.
+- **S12 and S3.** The store checks the holds and the retention at the time of S3.
+  That time is the `occurred_at` of the Tombstones, also if they are written later.
+  A clock that is ahead ends a retention too early: see
+  [What must go right outside the code](#what-must-go-right-outside-the-code).
 - **S11 and S10.** One place, `_finish`, finishes what a killed program left, for
   both. It first removes files that have no record, and then finishes a destruction.
+  A store runs it before it writes and before it exports, so an export has the
+  Tombstones of a destruction that a killed program began.
 
 ## An export
 
@@ -259,7 +270,7 @@ one.
 | S8 | Someone keeps a copy of the master key. | The stored content is lost with the disk. The exports with content are the only other copy. |
 | E7 | The reader got a checkpoint from the cell before the question came up. | The export can be valid and still not be the cell's real history. The validator does not say that no checkpoint was given. |
 | S1 | No other software uses the role of the app, and no other role connects to the database. | It can add a row that is no valid record, or keep the lock for writers. |
-| S3 | The clock of the computer is right. | One time in the future stays in all the later records, with no message. |
+| S3, S12 | The clock of each computer that writes to the cell is right. | A record, a Tombstone or an export has a wrong time. `mekoria validate` notes it (`time-order`) only where two times disagree with the order of the records. A clock that is ahead lets a retention policy destroy a content before its end. |
 | S6 | The text that names the account of a source is the same each time. | Every document of the source is there a second time, and cannot be removed. |
 | S7 | Each thing that a connector finds fits the types of records. | The run fails, and so does the next one. What comes after it is never read. |
 | S10, E6 | The disk keeps what it was told to flush. | After a power loss, a record can be there without its content, or an export without all of its files. |
@@ -272,20 +283,20 @@ These come from the matrices and from a review of the design. None is decided.
    and writes other records at positions that an older export has already. The
    validator then says `invalid` for the two together, as it does for a forged one.
    No code makes a store from an export, and decision 0001 promises import tools.
-2. **FR11 has no DP.** An Edge that a rule wrote by mistake stays. A `relabeled` Event
-   can give it a label of the cell's own, such as `x-withdrawn`, but the spec does not
-   say what that means, so another reader still takes the Edge for right. A Decision
-   cannot name an Edge or another Decision. This matters before DP7 writes the first
-   Edge.
-3. **DP8 needs an access list that is up to date.** A Version has the list at the time
+2. **DP8 needs an access list that is up to date.** A Version has the list at the time
    when its record was written. If an access is removed in the source and the source
    makes no new version, the cell does not learn it.
-4. **The first two couplings can only be removed in the spec.** That is cheaper before
-   a cell with real records exists, as it was for the record tree.
-5. **Nothing sends a checkpoint away from the cell.** Without that, E7 depends on a
+3. **Nothing sends a checkpoint away from the cell.** Without that, E7 depends on a
    person who thinks of it.
-6. **"Read-only" after a license ends is not defined.** An export and a destruction
+4. **"Read-only" after a license ends is not defined.** An export and a destruction
    both write to the database. CN6 and CN8 need them to work then too.
+5. **The directory of the content shows which Documents have stored bytes.** S8
+   covers the bytes and the names of the files, not where they are. Each object is
+   in a directory named by the id of its Document. That id is made from the id of
+   the cell, the account and the id of the file in its source, such as its path
+   (spec [3.1](../spec/spec.md#31-identifiers)), and `cell.json` has the id of the
+   cell in the clear. Someone without the key who guesses an account and a path can
+   see whether the cell keeps bytes of that file.
 
 ## When you change something
 
