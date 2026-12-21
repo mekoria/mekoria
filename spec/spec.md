@@ -1,6 +1,6 @@
 # Mekoria spec v0.2
 
-**Status:** draft. The published version is
+**Status:** published with the tag `spec-v0.2`. The previous version is
 [v0.1](https://github.com/mekoria/mekoria/blob/spec-v0.1/spec/spec.md), with the
 tag `spec-v0.1`. This document covers the records (metadata), the export
 (BagIt), the content (OCFL) and how an export is validated. Two kinds of

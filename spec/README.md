@@ -1,9 +1,8 @@
 # Mekoria spec
 
-The open format. It defines the record types, the export, the content layer and
-the checks a validator makes. Encryption is not specified. The files here are a
-draft of version 0.2. The published version is
-[0.1](https://github.com/mekoria/mekoria/tree/spec-v0.1/spec).
+The open format. Version 0.2 defines the record types, the export, the content
+layer and the checks a validator makes. Encryption is not specified. The previous
+version is [0.1](https://github.com/mekoria/mekoria/tree/spec-v0.1/spec).
 
 | File | Contents |
 |---|---|

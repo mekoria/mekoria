@@ -3,10 +3,11 @@
 Changes to the Mekoria open format, by spec version. Software releases have
 their own release notes.
 
-## v0.2 (draft)
+## v0.2
 
-Records, exports and checkpoints that follow v0.1 do not conform to v0.2, and
-those that follow v0.2 do not conform to v0.1.
+The second published version, with the tag `spec-v0.2`. Records, exports and
+checkpoints that follow v0.1 do not conform to v0.2, and those that follow v0.2
+do not conform to v0.1.
 
 ### A wrong claim can be withdrawn
 
