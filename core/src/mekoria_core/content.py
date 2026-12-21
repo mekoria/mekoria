@@ -11,9 +11,12 @@ The directory of the content has:
     work/          files that are not finished
     .lock          what one writer at a time locks
 
-The storage root has the layout and the names of section 7 of the spec. Its files are
-encrypted, and its digests are those of the encrypted bytes, so any OCFL tool can check
-it without a key. Section 7.5 has the rules for it.
+The storage root has the layout of section 7.1 of the spec, and the objects have the
+identifiers of section 7.2. The versions of an object are numbered in the order in which
+the cell kept them, and the database has their numbers. Each file is named `content`:
+the names that the sources gave would be in the clear here. Section 7.5 leaves both to
+the cell. The files are encrypted, and the digests are those of the encrypted bytes, so
+any OCFL tool can check the storage root without a key.
 
 A file is encrypted in `work/` first. A writer that has the lock then moves it into the
 object of its Document, and only after that the database gets the record. If the writer
@@ -48,6 +51,8 @@ from mekoria_core.sealing import Sealer, new_key, open_sealed
 
 _INVENTORY = "inventory.json"
 _SIDECAR = "inventory.json.sha512"
+_FILE = "content"
+"""The name of every file in an OCFL version."""
 
 
 @dataclass(frozen=True)
@@ -70,7 +75,6 @@ class Placed:
     number: int
     """That of the OCFL version."""
     version_id: str
-    path: str
     created: str
     """The `recorded_at` of the pointer record."""
     staged: Staged
@@ -289,8 +293,8 @@ class ContentStore:
             if held != versions[0].number - 1:
                 message = f"{self._object(document)} has {held} versions, and the"
                 raise RuntimeError(
-                    f"{message} records name {versions[0].number - 1}: one of the two "
-                    "comes from an older backup, or was changed"
+                    f"{message} database has {versions[0].number - 1} for it: one of "
+                    "the two comes from an older backup, or was changed"
                 )
         note = {"documents": list(objects), "size": size}
         self._write(self._changing, [_json(note)])
@@ -301,7 +305,7 @@ class ContentStore:
         for document, versions in objects.items():
             part, inventory = build / document, inventories[document]
             for one in versions:
-                place = content_place(f"v{one.number}", one.path)
+                place = content_place(f"v{one.number}", _FILE)
                 (part / place).parent.mkdir(parents=True)
                 os.rename(one.staged.file, part / place)
                 _add_version(inventory, one, place)
@@ -365,7 +369,7 @@ class ContentStore:
             inventory = self._inventory(document, check=False)
             if f"v{number}" not in inventory["versions"]:
                 message = f"{target} does not have version v{number}"
-                raise RuntimeError(f"{message}, which a record names")
+                raise RuntimeError(f"{message}, which the database has for it")
             for name in list(inventory["versions"]):
                 if int(name[1:]) > number:
                     del inventory["versions"][name]
@@ -406,9 +410,9 @@ class ContentStore:
 
     # Reading, which needs no lock
 
-    def open(self, document: str, number: int, path: str, key: bytes) -> BinaryIO:
+    def open(self, document: str, number: int, key: bytes) -> BinaryIO:
         """Open a content to read its plain bytes, as `open_sealed` does."""
-        place = content_place(f"v{number}", path)
+        place = content_place(f"v{number}", _FILE)
         return open_sealed(self._object(document) / place, key)
 
     def _object(self, document: str) -> Path:
@@ -481,5 +485,5 @@ def _add_version(inventory: dict[str, Any], one: Placed, place: str) -> None:
     inventory["versions"][f"v{one.number}"] = {
         "created": one.created,
         "message": one.version_id,
-        "state": {digest: [one.path]},
+        "state": {digest: [_FILE]},
     }

@@ -25,7 +25,7 @@ import pytest
 from conftest import APP, CELL, conninfo
 from drafts import document, person, scene, source, version
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
-from test_export import read
+from test_export import exports_in, read
 from test_run import Fixed, found
 
 from mekoria import ids
@@ -43,6 +43,7 @@ from mekoria.models import (
 )
 from mekoria.sdk import Draft
 from mekoria.sdk.fs import FsConnector
+from mekoria.validate import validate
 from mekoria.values import instant, sha512, timestamp
 from mekoria_core import Store, create_store
 from mekoria_core.content import ContentStore, _try_lock
@@ -105,18 +106,23 @@ def files_in(directory: Path) -> dict[str, bytes]:
 
 
 def check_content(store: Store, directory: Path) -> dict[str, bytes]:
-    """Check every file of the content store against the records, as section 7 and OCFL
-    say, and return the content that can be read, by the id of the Version."""
+    """Check every file of the content store against the records, as OCFL and the module
+    `content` say, and return the content that can be read, by the id of the Version.
+
+    The versions of an object are in the order of the pointer records, and each file
+    is named `content`.
+    """
     content = directory / "content"
     records = list(store.records())
     destroyed = {one.target_id for one in records if isinstance(one, Tombstone)}
+    documents = {one.id: one.document_id for one in records if isinstance(one, Version)}
     expected: dict[str, list] = {}
     for record in records:
         pointer = record.content if isinstance(record, Version | Event) else None
         if isinstance(pointer, Embedded):
             target = record.id if isinstance(record, Version) else record.target_id
             place = (target, pointer, record.recorded_at)
-            expected.setdefault(pointer.document_id, []).append(place)
+            expected.setdefault(documents[target], []).append(place)
 
     files = files_in(content / "ocfl")
     directories = {path for path in (content / "ocfl").rglob("*") if path.is_dir()}
@@ -133,16 +139,18 @@ def check_content(store: Store, directory: Path) -> dict[str, bytes]:
         assert files.pop(f"{root}/inventory.json.sha512") == sidecar
         assert files.pop(f"{root}/0=ocfl_object_1.1") == b"ocfl_object_1.1\n"
         manifest, blocks = {}, {}
-        for number, (target, pointer, recorded_at) in enumerate(versions, 1):
-            assert pointer.version == f"v{number}"
-            place = f"v{number}/content/{pointer.path}"
+        for number, (target, _, recorded_at) in enumerate(versions, 1):
+            kept = store._kept_content().find(target)
+            assert kept is not None
+            assert (kept.document_id, kept.number) == (document_id, number)
+            place = f"v{number}/content/content"
             stored = hashlib.sha512(files.pop(f"{root}/{place}")).hexdigest()
             assert stored not in manifest, "two files are encrypted in the same way"
             manifest[stored] = [place]
             blocks[f"v{number}"] = {
                 "created": recorded_at,
                 "message": target,
-                "state": {stored: [pointer.path]},
+                "state": {stored: ["content"]},
             }
         assert inventory == {
             "id": f"urn:uuid:{document_id}",
@@ -197,17 +205,28 @@ def test_a_folder(keeping, tmp_path):
     (folder / "見積書_v3.xlsx").write_bytes(b"three")
     keeping.run(connector, keeps=lambda one: one.filename in keeps)
 
-    versions = [one for one in keeping.records() if isinstance(one, Version)]
-    pointers = {
-        (one.filename, getattr(one.content, "version", None)): one.content
-        for one in versions
+    pointers: dict[str, list] = {}
+    for one in keeping.records():
+        if isinstance(one, Version):
+            pointers.setdefault(one.filename, []).append(one.content)
+    assert pointers == {
+        "b.txt": [Fingerprint(digest=sha512(b"b"))],
+        "CON.txt": [Embedded(digest=sha512(b"a name that Windows has not"))],
+        "見積書_v3.xlsx": [
+            Embedded(digest=sha512(b"one")),
+            Embedded(digest=sha512(b"three")),
+        ],
     }
-    assert pointers[("b.txt", None)] == Fingerprint(digest=sha512(b"b"))
-    assert pointers[("CON.txt", "v1")].path == "content"
-    assert pointers[("見積書_v3.xlsx", "v1")].path == "見積書_v3.xlsx"
-    assert pointers[("見積書_v3.xlsx", "v2")].digest == sha512(b"three")
     found = check_content(keeping, tmp_path)
     assert set(found.values()) == {b"one", b"three", b"a name that Windows has not"}
+    # The writer of the export names the files (section 7.3), and the store does not.
+    keeping.export(tmp_path / "exports")
+    series = read(tmp_path / "exports")
+    names = set()
+    for one in series.records(Version):
+        if path := series.content_path(one):
+            names.add((one.filename, path.name))
+    assert names == {("CON.txt", "content"), ("見積書_v3.xlsx", "見積書_v3.xlsx")}
 
 
 def test_no_content_is_kept_without_a_choice(keeping, tmp_path):
@@ -241,8 +260,8 @@ def test_several_versions_in_one_batch(keeping, tmp_path, monkeypatch):
     keep(keeping, b"of another file", name="b.txt")
     second = keep(keeping, b"", b"0")
 
-    pointers = [one.content.version for one in first + second]
-    assert pointers == [f"v{number}" for number in range(1, 15)]
+    numbers = [keeping._vault.find(one.id).number for one in first + second]
+    assert numbers == list(range(1, 15))
     readable = check_content(keeping, tmp_path)
     assert [readable[one.id] for one in first + second] == [*data, b"", b"0"]
 
@@ -436,10 +455,17 @@ def test_a_content_that_is_copied_later(keeping, tmp_path):
         "embedded",
         two,
     )
-    assert [event.content.version for event in (later, last)] == ["v1", "v2"]
+    assert [event.content for event in (later, last)] == [
+        Embedded(digest=sha512(b"two")),
+        Embedded(digest=sha512(b"one")),
+    ]
     assert keeping.embed(one, b"one", actor_id=SOMEONE.id) is None
     assert check_content(keeping, tmp_path) == {one: b"one", two: b"two"}
     assert contents_of(read(tmp_path / "exports")) == {one: b"one", two: b"two"}
+    # The cell writes a Tombstone to give up the bytes (section 3.4).
+    message = "an Event with the action embedded cannot be withdrawn"
+    with pytest.raises(ValueError, match=message):
+        keeping.append([relabeled(later.id, set={"withdrawn": True})])
 
 
 def test_what_embed_refuses(keeping, tmp_path):
@@ -501,9 +527,11 @@ def test_reading_needs_no_permission_to_write(keeping, app, tmp_path):
 
 
 def stored_file(store: Store, version: Version, directory: Path) -> Path:
-    id, pointer = version.document_id, version.content
+    kept = store._kept_content().find(version.id)
+    assert kept is not None
+    id = kept.document_id
     root = directory / "content" / "ocfl" / id[:4] / id[4:8] / id
-    return root / pointer.version / "content" / pointer.path
+    return root / f"v{kept.number}" / "content" / "content"
 
 
 @pytest.mark.parametrize("damage", ["changed", "cut", "another", "gone"])
@@ -635,6 +663,7 @@ def test_a_store_without_the_directories_only_reads(keeping, app, tmp_path):
             lambda: other.append([FILE]),
             lambda: other.run(Fixed()),
             lambda: other.export(tmp_path / "exports"),
+            lambda: other.export(tmp_path / "plain", content=False),
         ):
             with pytest.raises(ValueError, match="the cell keeps content: open"):
                 write()
@@ -787,7 +816,7 @@ def test_a_master_key_that_is_another(keeping, opened, tmp_path):
 
     # Before the old one is destroyed, too.
     with keeping._vault.alone(), keeping._writing():
-        keeping._vault.begin_destruction([one.id], "[]", 0)
+        keeping._vault.begin_destruction([one.id], "[]")
     [new] = set(master_keys(tmp_path)) - {current}
     other = tmp_path / "keys" / CELL / f"{new}.key"
     new_key = other.read_bytes()
@@ -919,7 +948,7 @@ def after(method: Callable, error: type[BaseException]) -> Callable:
     return failing
 
 
-def test_an_object_that_does_not_fit_the_records(keeping, owner, tmp_path):
+def test_an_object_that_does_not_fit_the_database(keeping, owner, tmp_path):
     """As after a backup of only one of the two was restored."""
     [one] = keep(keeping, b"one")
     content = tmp_path / "content"
@@ -929,7 +958,8 @@ def test_an_object_that_does_not_fit_the_records(keeping, owner, tmp_path):
     (tmp_path / "before").rename(content / "ocfl")
     size = keeping.size()
 
-    with pytest.raises(RuntimeError, match="has 1 versions, and the records name 2"):
+    message = "has 1 versions, and the database has 2 for it"
+    with pytest.raises(RuntimeError, match=message):
         keep(keeping, b"three")
     assert keeping.size() == size
     assert keeping.read_content(one.id) == b"one"
@@ -1100,25 +1130,29 @@ def test_more_keys_than_one_page(keeping, tmp_path, monkeypatch):
 def test_the_clock_goes_back_while_a_content_is_destroyed(
     keeping, tmp_path, monkeypatch
 ):
-    """The Tombstone is not earlier than the end of the retention."""
+    """The Tombstone occurred when the retention was checked, and is not earlier than
+    its end. It is recorded with the time of the clock."""
     now = time.time_ns()
     after = timestamp(now + 10**9)
     over = retained(keeping, "over", delete_after=after)
-    # It is read once for the Tombstone, and once for the end of the retention.
-    times = iter([now + 2 * 10**9] * 2)
+    # It is read once for the check, and later for the Tombstone.
+    times = iter([now + 2 * 10**9])
     monkeypatch.setattr(time, "time_ns", lambda: next(times, now))
 
     policy = Policy(kind="retention", reference="7-years")
     [tombstone] = keeping.destroy([over], actor_id=SOMEONE.id, policy=policy)
 
-    assert instant(tombstone.occurred_at) >= instant(after)
+    assert tombstone.occurred_at == timestamp(now + 2 * 10**9)
+    assert tombstone.recorded_at == timestamp(now)
     keeping.export(tmp_path / "exports")
-    read(tmp_path / "exports")
+    report = validate(exports_in(tmp_path / "exports"))
+    assert report.result == "valid", report.failed
+    assert "time-order" in {note.name for note in report.notes}
 
 
 def test_a_clock_that_was_wrong_once_ends_no_retention(keeping, tmp_path, monkeypatch):
-    """A record that was written then is later than the end, and so is all that comes
-    after it."""
+    """The records have the time of the clock, so a later one is not later than the
+    wrong one."""
     now, hour = time.time_ns(), 3600 * 10**9
     over = retained(keeping, "over", delete_after=timestamp(now - hour))
     later = retained(keeping, "later", delete_after=timestamp(now + hour))
@@ -1170,6 +1204,8 @@ def test_a_destruction_waits_for_an_export(keeping, opened, tmp_path):
         export = keeping.export(tmp_path / "exports")
         waiting.result()
 
+    # It comes after the export (section 6.3), and its time does not disagree.
+    assert done[0].seq >= export.manifest.tree.size
     assert instant(done[0].occurred_at) > instant(export.manifest.created_at)
     assert export.read_content(next(iter(export.records(Version)))) == b"one"
     keeping.export(tmp_path / "exports")
@@ -1207,6 +1243,7 @@ def test_a_destruction_waits_for_an_export_that_lost_its_connection(
         export = keeping.export(tmp_path / "exports")
         assert export.path.name in waiting.result()
 
+    assert done[0].seq >= export.manifest.tree.size
     assert instant(done[0].occurred_at) > instant(export.manifest.created_at)
     with pytest.raises(psycopg.OperationalError):
         keeping.size()
@@ -1272,6 +1309,41 @@ def test_a_destruction_that_is_tried_again(keeping, stop_destruction, tmp_path):
     assert check_content(keeping, tmp_path) == {two.id: b"two"}
 
 
+def test_an_export_finishes_a_destruction_that_was_begun(
+    keeping, stop_destruction, tmp_path
+):
+    """The key is gone, so the export has the Tombstone, and not the content."""
+    one, two = keep(keeping, b"one", b"two")
+    stop_destruction(keeping, one.id)
+
+    export = keeping.export(tmp_path / "exports")
+
+    assert export is not None
+    last = list(export.records())[-1]
+    assert isinstance(last, Tombstone) and last.target_id == one.id
+    assert contents_of(read(tmp_path / "exports")) == {two.id: b"two"}
+    assert len(master_keys(tmp_path)) == 1
+
+
+def test_the_times_of_a_tombstone_that_the_next_writer_writes(
+    keeping, stop_destruction, tmp_path, monkeypatch
+):
+    """It occurred when the destruction began, and is recorded with the time of the
+    clock when it is written, also if that is earlier."""
+    [one] = keep(keeping, b"one")
+    now = time.time_ns()
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    stop_destruction(keeping, one.id)
+    monkeypatch.setattr(time, "time_ns", lambda: now - 10**12)
+
+    keeping.append([FILE])
+
+    [tombstone] = [found for found in keeping.records() if isinstance(found, Tombstone)]
+    assert tombstone.occurred_at == timestamp(now)
+    assert tombstone.recorded_at == timestamp(now - 10**12)
+    assert check_content(keeping, tmp_path) == {}
+
+
 @pytest.mark.parametrize("how", ["run", "embed"])
 def test_a_writer_that_is_stopped_while_it_finishes_a_destruction(
     how, keeping, stop_destruction, tmp_path, monkeypatch
@@ -1321,7 +1393,7 @@ def test_the_wrong_keys_do_not_finish_a_destruction(keeping, app, tmp_path):
     keys = tmp_path / "keys"
     vault = keeping._vault
     with vault.alone(), keeping._writing():
-        vault.begin_destruction([one.id], "[]", 0)
+        vault.begin_destruction([one.id], "[]")
     assert len(master_keys(tmp_path)) == 2
     keys.rename(tmp_path / "away")
     keys.mkdir()

@@ -19,7 +19,7 @@ from mekoria.errors import ExportError
 from mekoria.export import Series, series_in
 from mekoria.sdk.fs import FsConnector
 from mekoria.validate import validate
-from mekoria.values import instant
+from mekoria.values import timestamp
 from mekoria_core import Store, create_store
 
 FILE = document(source(CELL))
@@ -108,28 +108,33 @@ def test_the_last_export_is_removed(store, tmp_path):
     assert in_order(read(tmp_path)) == list(store.records())
 
 
-# The cut point
+# Times
 
 
-def test_a_record_is_later_than_the_export_before_it(store, tmp_path, monkeypatch):
+def test_the_records_and_the_exports_have_the_time_of_the_clock(
+    store, tmp_path, monkeypatch
+):
+    """The positions say which records an export covers, and not the times (sections
+    3.5 and 6.3)."""
     now = time.time_ns()
+    clock = []
     for step in (0, 0, -(10**15), 1, 10**9, -5):
         monkeypatch.setattr(time, "time_ns", lambda now=now + step: now)
+        clock.append(timestamp(now + step))
         store.append([source(CELL), person(source(CELL), ids.uuid7())])
-        # This one also has no other time than the records before it.
         store.export(tmp_path)
 
     series = read(tmp_path)
-    assert len(series.exports) == 6
-    for number, export in enumerate(series.exports):
-        created = instant(export.manifest.created_at)
-        times = [instant(record.recorded_at) for record in export.records()]
-        assert max(times) <= created
-        if number:
-            assert min(times) > instant(series.exports[number - 1].manifest.created_at)
+    assert [export.manifest.created_at for export in series.exports] == clock
+    for export, created_at in zip(series.exports, clock, strict=True):
+        assert {record.recorded_at for record in export.records()} == {created_at}
+    assert in_order(series) == list(store.records())
+    report = validate(exports_in(tmp_path))
+    assert report.result == "valid", report.failed
+    assert "time-order" in {note.name for note in report.notes}
 
 
-def test_an_export_that_fails_after_its_cut_point(store, tmp_path, monkeypatch):
+def test_an_export_that_fails_after_it_began(store, tmp_path, monkeypatch):
     now = time.time_ns()
     monkeypatch.setattr(time, "time_ns", lambda: now)
     store.append(scene())
@@ -144,7 +149,8 @@ def test_an_export_that_fails_after_its_cut_point(store, tmp_path, monkeypatch):
     assert exports_in(tmp_path) == []
 
     [late] = store.append([version(FILE, "2")])
-    assert instant(late.recorded_at) - instant("1970-01-01T00:00:00Z") == now + 1
+    assert late.recorded_at == timestamp(now)
+    # The list of exports has the one that failed, with the same time.
     store.export(tmp_path)
     assert in_order(read(tmp_path)) == list(store.records())
 
@@ -186,7 +192,8 @@ def test_other_stores_write_at_the_same_time(store, app, tmp_path):
 def test_a_store_writes_while_another_one_writes_the_files(
     store, app, tmp_path, monkeypatch
 ):
-    """The lock is held only for the cut point, not while the files are written."""
+    """The lock is held only while the export fixes its records, not while the files
+    are written."""
     store.append(scene())
     intact = Store._intact
 
@@ -354,17 +361,21 @@ def test_the_app_cannot_change_the_list_of_exports(statement, store, tmp_path):
         store._connection.execute(statement)
 
 
-def test_the_database_refuses_two_exports_of_one_time(store, tmp_path):
+def test_two_exports_at_the_same_time(store, tmp_path, monkeypatch):
+    """A clock can give the same time twice."""
+    now = time.time_ns()
+    monkeypatch.setattr(time, "time_ns", lambda: now)
     store.append(scene())
-    store.export(tmp_path)
-    with pytest.raises(errors.UniqueViolation):
-        store._connection.execute(
-            """
-            INSERT INTO mekoria.export
-            SELECT %s, created_ns, size FROM mekoria.export
-            """,
-            [ids.uuid7()],
-        )
+    first = store.export(tmp_path / "one")
+    second = store.export(tmp_path / "two")
+    store.append([version(FILE, "2")])
+    third = store.export(tmp_path / "one")
+
+    exports = [first, second, third]
+    assert {one.manifest.created_at for one in exports if one} == {timestamp(now)}
+    for name in ("one", "two"):
+        assert validate(exports_in(tmp_path / name)).result == "valid"
+    assert in_order(read(tmp_path / "one")) == list(store.records())
 
 
 # All together

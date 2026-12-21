@@ -9,7 +9,7 @@ import socket
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import wraps
 from importlib.resources import files
 from pathlib import Path
@@ -42,7 +42,7 @@ from mekoria.models import (
     Version,
     read_record,
 )
-from mekoria.rules import references, target_types
+from mekoria.rules import can_be_withdrawn, references, target_types
 from mekoria.sdk import (
     Connector,
     Content,
@@ -50,20 +50,19 @@ from mekoria.sdk import (
     FoundVersion,
     Skipped,
     cursor_text,
-    embedded_pointer,
     make_drafts,
     read_content,
 )
 from mekoria.tree import Piece, leaf_hash, roots, to_text
 from mekoria.values import instant, sha512, timestamp
-from mekoria_core.content import Placed, Staged
+from mekoria_core.content import Staged
 from mekoria_core.sealing import Damaged
-from mekoria_core.vault import Vault
+from mekoria_core.vault import NewContent, Vault
 
-_TABLES_VERSION = 3
+_TABLES_VERSION = 4
 _WRITING = int.from_bytes(b"mekoria")
 """The key of the advisory lock that a transaction holds while it adds records or
-chooses the cut point of an export."""
+fixes the records that an export covers."""
 _UNIX_EPOCH = instant("1970-01-01T00:00:00Z")
 _PAGE = 1000
 """How many records are read at a time."""
@@ -492,15 +491,16 @@ class Store:
         self._vault.repair(size)
         begun = self._vault.finish_destruction()
         if begun is not None:
-            text, not_before = begun
             seq, now = self._next()
-            recorded_at = timestamp(max(now, not_before))
+            # Their fields have the time of the destruction as the occurred_at.
             self._insert(
                 [
                     Draft(Tombstone, one["id"], one["fields"]).write(
-                        cell_id=self.cell_id, recorded_at=recorded_at, seq=seq + number
+                        cell_id=self.cell_id,
+                        recorded_at=timestamp(now),
+                        seq=seq + number,
                     )
-                    for number, one in enumerate(json.loads(text))
+                    for number, one in enumerate(json.loads(begun))
                 ]
             )
 
@@ -515,9 +515,8 @@ class Store:
         """Write records, and return those that were added.
 
         Either all of them are written or none. They get the next positions of the
-        record tree, in the order given, and the same `recorded_at`: the time now. If
-        the clock went back, it is that of the last record, or one nanosecond after
-        the last export.
+        record tree, in the order given, and the same `recorded_at`: what the clock says
+        now, also if the clock went back (section 3.5).
 
         A draft with the id of a record that the cell has is left out, whatever
         else it says. So the same drafts can be given again, for example if the
@@ -537,9 +536,7 @@ class Store:
         """Write records, and put the contents of those that embed a Version into the
         content store.
 
-        staged has these contents by the id of the Version. The number of the OCFL
-        version in a draft's pointer is replaced by the right one, which is not known
-        before no other store can write.
+        staged has these contents by the id of the Version.
         """
         drafts = list(drafts)
         wanted = [UUID(draft.id) for draft in drafts]
@@ -547,7 +544,6 @@ class Store:
             seq, now = self._next()
             recorded_at = timestamp(now)
             held = self._types(wanted)
-            number = self._numbering(drafts, staged)
             records = []
             for draft in drafts:
                 if draft.id in held:
@@ -556,79 +552,43 @@ class Store:
                         message = f"{draft.id} is the id of a {held[draft.id]}"
                         raise ValueError(f"{message}, and cannot be that of a {name}")
                     continue
-                record = number(draft).write(
+                record = draft.write(
                     cell_id=self.cell_id, recorded_at=recorded_at, seq=seq
                 )
                 held[record.id] = record.type
                 records.append(record)
                 seq += 1
             self._check(records)
-            placed = []
+            versions = {one.id: one for one in records if isinstance(one, Version)}
+            contents = []
             for record in records:
                 target, pointer = _embedded(record)
                 if isinstance(record, Tombstone) or (pointer and target not in staged):
                     message = "only run, embed and destroy change the content"
                     raise ValueError(f"{record.type} {record.id}: {message}")
                 if pointer:
-                    one = Placed(
-                        document=pointer.document_id,
-                        number=int(pointer.version.removeprefix("v")),
+                    version = versions.get(target) or self._version(target)
+                    one = NewContent(
+                        pointer_seq=record.seq,
+                        document_id=version.document_id,
                         version_id=target,
-                        path=pointer.path,
                         created=record.recorded_at,
                         staged=staged[target],
                     )
-                    placed.append((record.seq, one))
+                    contents.append(one)
             self._insert(records)
-            if placed:
-                self._kept_content().add(placed, size)
+            if contents:
+                self._kept_content().add(contents, size)
         return records
 
-    def _numbering(
-        self, drafts: list[Draft], staged: Mapping[str, Staged]
-    ) -> Callable[[Draft], Draft]:
-        """Return a function that gives the pointer of a draft its OCFL version: the
-        next one of the Document. Call it for each draft that is written, in order."""
-
-        def staged_pointer(draft: Draft) -> Embedded | None:
-            pointer = draft.fields.get("content")
-            target = draft.fields.get("target_id", draft.id)
-            is_staged = isinstance(pointer, Embedded) and target in staged
-            return pointer if is_staged else None
-
-        documents = {one.document_id for one in map(staged_pointer, drafts) if one}
-        last = self._kept_content().numbers(documents) if documents else {}
-
-        def number(draft: Draft) -> Draft:
-            pointer = staged_pointer(draft)
-            if pointer is None:
-                return draft
-            last[pointer.document_id] = last.get(pointer.document_id, 0) + 1
-            version = f"v{last[pointer.document_id]}"
-            pointer = pointer.model_copy(update={"version": version})
-            return replace(draft, fields={**draft.fields, "content": pointer})
-
-        return number
-
     def _next(self) -> tuple[int, int]:
-        """Return the position of the next record, and the time of what is written
-        now, in nanoseconds since 1970.
+        """Return the position of the next record, and what the clock says now, in
+        nanoseconds since 1970.
 
-        That is the time of the clock. If the clock went back, it is not earlier than
-        the last record, and later than the last export (section 3.5).
+        The time can be earlier than that of a record before (section 3.5).
         """
-        now = time.time_ns()
-        row = self._connection.execute(
-            """
-            SELECT seq, body, (SELECT max(created_ns) FROM mekoria.export)
-            FROM mekoria.record ORDER BY seq DESC LIMIT 1
-            """
-        ).fetchone()
-        if row is None:
-            return 0, now
-        seq, body, cut = row
-        now = max(now, instant(json.loads(body)["recorded_at"]) - _UNIX_EPOCH)
-        return seq + 1, now if cut is None else max(now, cut + 1)
+        [size] = self._one("SELECT coalesce(max(seq) + 1, 0) FROM mekoria.record")
+        return size, time.time_ns()
 
     def _types(self, wanted: Iterable[UUID]) -> dict[str, str]:
         """Return the type of each record that the cell has, by its id."""
@@ -645,6 +605,8 @@ class Store:
         bodies = [record.to_dict() for record in records]
         named = {target for body in bodies for _, target in references(body)}
         types = self._types(map(UUID, named))
+        earlier: dict[str, dict] = {}
+        """The records before this one in records, by their ids."""
         for record, body in zip(records, bodies, strict=True):
             place = f"{record.type} {record.id}"
             for path, target in references(body):
@@ -655,11 +617,27 @@ class Store:
                 if types[target] not in target_types(body, path):
                     message = f"{path} names a record of type {types[target]}"
                     raise ValueError(f"{place}: {message}")
-            if "hold" in body.get("changes", {}).get("set", {}):
+            given = body.get("changes", {}).get("set", {})
+            if "hold" in given:
                 if types[body["target_id"]] not in ("version", "document"):
                     message = "only a Version or a Document can have a hold"
                     raise ValueError(f"{place}: {message}")
+            if "withdrawn" in given:
+                target = earlier.get(body["target_id"])
+                if target is None:
+                    found = self._record(body["target_id"])
+                    assert found is not None, "types has its type"
+                    target = found.to_dict()
+                if not can_be_withdrawn(target):
+                    action = target.get("action")
+                    kind = (
+                        f"an Event with the action {action}"
+                        if action
+                        else f"a record of type {target['type']}"
+                    )
+                    raise ValueError(f"{place}: {kind} cannot be withdrawn")
             types[record.id] = record.type
+            earlier[record.id] = body
 
     def _insert(self, records: list[Record]) -> None:
         rows = []
@@ -709,7 +687,7 @@ class Store:
         something else than `FoundVersion` objects, or a cursor that is not a JSON
         value; ValueError if keeps is given and the store was opened without the
         directories of the content; what `append` raises; and RuntimeError if an object
-        of the content does not have the versions that the records name.
+        of the content does not have the versions that the database has for it.
         """
         vault = None if keeps is None else self._kept_content()
         staged: dict[str, Staged] = {}
@@ -726,8 +704,7 @@ class Store:
             if isinstance(content, OSError):
                 return content
             staged[version] = content
-            # The right number is not known before the record is written.
-            return embedded_pointer(document, 1, one.filename, content.digest)
+            return Embedded(digest=content.digest)
 
         def write(batch: list[Draft]) -> int:
             written = self._append(batch, staged)
@@ -807,14 +784,11 @@ class Store:
             if staged.digest != version.content.digest:
                 message = f"these are not the bytes of Version {version_id}"
                 raise ValueError(f"{message}: their digest is {staged.digest}")
-            pointer = embedded_pointer(
-                version.document_id, 1, version.filename, staged.digest
-            )
             fields = {
                 "action": "embedded",
                 "actor_id": actor_id,
                 "target_id": version_id,
-                "content": pointer,
+                "content": Embedded(digest=staged.digest),
             }
             draft = Draft(Event, ids.embedded_id(self.cell_id, version_id), fields)
             written = self._append([draft], {version_id: staged})
@@ -886,17 +860,14 @@ class Store:
         targets = list(dict.fromkeys(version_ids))
         if not targets:
             return []
-        fields = {"method": "key_deleted", "actor_id": actor_id, "policy": policy}
-        drafts = []
-        for target in targets:
-            # Section 3.1: a retention job is software, and a person asks for the other.
-            is_retention = policy.kind == "retention"
-            id = (
-                ids.tombstone_id(self.cell_id, "key_deleted", target)
-                if is_retention
-                else ids.uuid7()
-            )
-            drafts.append(Draft(Tombstone, id, {**fields, "target_id": target}))
+        # Section 3.1: a retention job is software, and a person asks for the other.
+        is_retention = policy.kind == "retention"
+        tombstone_ids = [
+            ids.tombstone_id(self.cell_id, "key_deleted", target)
+            if is_retention
+            else ids.uuid7()
+            for target in targets
+        ]
         with vault.alone():
             # If a destruction was begun before, this writes its Tombstones. An error
             # below must not undo that, such as that this content is destroyed already.
@@ -904,11 +875,20 @@ class Store:
                 pass
             with self._writing():
                 seq, now = self._next()
-                # If the clock was wrong once, the last record can be in the future,
-                # and `now` too. That does not end a retention.
-                clock = min(now, time.time_ns())
                 for target in targets:
-                    self._check_destruction(vault, target, policy, clock)
+                    self._check_destruction(vault, target, policy, now)
+                # The retention was checked at this time, so it is the occurred_at, also
+                # if the Tombstones are written later or the clock goes back.
+                fields = {
+                    "method": "key_deleted",
+                    "actor_id": actor_id,
+                    "policy": policy.to_dict(),
+                    "occurred_at": timestamp(now),
+                }
+                drafts = [
+                    Draft(Tombstone, id, {**fields, "target_id": target})
+                    for id, target in zip(tombstone_ids, targets, strict=True)
+                ]
                 # What can be wrong with a Tombstone must show before the keys are gone.
                 tombstones = [
                     draft.write(
@@ -922,15 +902,9 @@ class Store:
                 for tombstone in tombstones:
                     read_record(tombstone.to_json().encode("utf-8"))
                 text = json.dumps(
-                    [
-                        {
-                            "id": draft.id,
-                            "fields": {**draft.fields, "policy": policy.to_dict()},
-                        }
-                        for draft in drafts
-                    ]
+                    [{"id": draft.id, "fields": draft.fields} for draft in drafts]
                 )
-                vault.begin_destruction(targets, text, now)
+                vault.begin_destruction(targets, text)
             # A store that writes finishes what was begun before, and so does this one.
             with self._writing():
                 pass
@@ -1013,18 +987,21 @@ class Store:
         content says whether the exports have the content that the cell keeps. It is in
         the clear there. All the exports of a series have it or none has (section 6.3).
         If content is None, an export is like those before it, and the first one has the
-        content if the store was opened with its directories.
+        content if the store was opened with its directories. A store that was opened
+        without them exports only a cell that keeps no content, as it writes only then.
 
         Other stores can write meanwhile. The export has the records that the cell has
-        when this chooses its `created_at`, and every later record gets a later
-        `recorded_at`. No store destroys a content while an export with content is
+        when this begins, and its `created_at` is what the clock said then. A record
+        that a store writes later comes after the export, whatever its `recorded_at`
+        (section 6.3). No store destroys a content while an export with content is
         written.
 
         check is that of `mekoria.export.write_export`: the new export is validated
         with all the earlier ones before it gets its name. This reads all of them, and
         takes about 3 kB of memory for each record, if the records are short. Without
-        it, the memory is about 400 bytes for each new record, and 220 for each one of
-        the export before. Both also hold up to 1,000 whole records at a time.
+        it, the memory is about 300 bytes for each new record, 11 kB more for each new
+        content, and 230 bytes for each record of the export before. Both also hold up
+        to 1,000 whole records at a time.
 
         One export at a time is written into a directory: see
         `mekoria.export.series_in`. If this raises an error, the directory has no new
@@ -1061,9 +1038,9 @@ class Store:
                     stop, now = self._next()
                     if start == stop:
                         return None
-                    # Before the files are written: from now on, every record is later.
-                    # If writing the files fails, this row names an export that is
-                    # nowhere, which does no harm.
+                    # Before the files are written, so that the store knows the export
+                    # if they are. If writing them fails, this row names an export that
+                    # is nowhere, which does no harm.
                     added = self._connection.execute(
                         """
                         INSERT INTO mekoria.export (id, created_ns, size)

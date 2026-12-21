@@ -2,7 +2,7 @@
 
 The store of one Mekoria cell. It keeps the cell's records in PostgreSQL and the
 content of files in an encrypted directory. It writes both as exports, as version
-0.1 of the [spec](../spec/) describes them.
+0.2 of the [spec](../spec/) describes them.
 
 **Status:** the store works on one computer with Linux or macOS, with the content on
 a local disk. It cannot filter an export. There is no way yet to change the tables
@@ -44,7 +44,8 @@ with Store("dbname=mekoria user=app") as store:
   [`mekoria` package](../python/). It writes only what the cell does not have.
 - `append` writes records that do not come from a connector, such as a Decision.
   It takes a `Draft` for each one, and gives the record its `seq`, its `salt` and
-  its `recorded_at`.
+  its `recorded_at`. To take back a wrong claim, such as an Edge that a rule wrote by
+  mistake, append a `relabeled` Event that sets the label `withdrawn` on it.
 - `export` writes what is new into a new directory under the one that you give. The
   first export there is a full one. Each later one has the records since the one
   before, so keep all of them there. If some are gone, give another directory: a new
@@ -90,10 +91,12 @@ with Store(
   the Person who asked for it, and a `Policy`: a deletion request, or the retention
   policy that a label of the Version names. It refuses a Version with a hold, and one
   whose Document has a hold. With a retention policy, it also refuses a Version whose
-  retention is not over. A deletion request does not wait for that. `destroy` destroys
-  all the contents that you name, or none. If it says that one of them was destroyed
-  before, the others can still be there: call it again without that Version. Do this
-  too when you make a call again that Ctrl-C stopped.
+  retention is not over. A deletion request does not wait for that. The `occurred_at`
+  of each Tombstone is the time when `destroy` checked the holds and the retention,
+  and its `recorded_at` is the time when the Tombstone was written. `destroy`
+  destroys all the contents that you name, or none. If it says that one of them was
+  destroyed before, the others can still be there: call it again without that
+  Version. Do this too when you make a call again that Ctrl-C stopped.
 - An export of a store with content has the files as they were, not encrypted. All
   the exports in one directory have the content, or none has.
 
@@ -126,12 +129,12 @@ content. [Decision 0005](../docs/decisions/0005-content-keys.md) has the reasons
   disk can still have the bytes of a file that was removed.
 - **Back up the database and `content` together,** while no program writes to the
   cell. If the two do not fit, the store refuses to add a content to a Document
-  whose files are not the ones that the records name. If a program was killed while it
-  added content, and the database has fewer records than the cell had before the last
-  transaction of that program, the store refuses every write, because it cannot tell
-  which files are right. If it has the same number, it looks as if that transaction
-  had written nothing, and the next write removes the files that it added. `run`
-  writes many records in several transactions.
+  whose object does not have the number of versions that the database has for it. If
+  a program was killed while it added content, and the database has fewer records
+  than the cell had before the last transaction of that program, the store refuses
+  every write, because it cannot tell which files are right. If it has the same
+  number, it looks as if that transaction had written nothing, and the next write
+  removes the files that it added. `run` writes many records in several transactions.
 - **Make a new backup after each `destroy`.** An older one has the keys of all the
   contents only under the old master key. `content/wrapped-keys` has a copy of them
   under the new one, but there is no command yet that puts it back.
@@ -147,6 +150,12 @@ content. [Decision 0005](../docs/decisions/0005-content-keys.md) has the reasons
 
 `content/ocfl` is an OCFL storage root whose digests are those of the encrypted
 files. Any OCFL tool that knows its layout can check it for damage without the key.
+Every file there is named `content`, so the names that the sources gave are not in
+the clear. The `message` of each OCFL version is the id of its Version. The
+directory of each object is named by the id of its Document. That id is made from
+the id of the cell, which `cell.json` has, the account, and the id of the file in
+its source, such as its path. So someone who can read `content` and guesses the
+account and the path can see whether the cell keeps that file.
 
 ## What the store guarantees
 
@@ -161,12 +170,18 @@ files. Any OCFL tool that knows its layout can check it for damage without the k
 - **A record is written once.** A draft with an id that the cell has is left out,
   so reading a source again adds nothing.
 - **A record follows the spec.** The store refuses a record that names one that
-  does not come before it, or one of the wrong type.
-- **An export has every record up to its time.** Each later record gets a later
-  `recorded_at`, also if other programs write while the export is made. The store
-  continues only a series whose last export it wrote itself. So after the database
-  is restored from a backup, it refuses a directory whose last export is newer than
-  the backup.
+  does not come before it, or one of the wrong type. It also refuses a `relabeled`
+  Event that gives a record a label which that record cannot have, such as a hold on
+  a Person or `withdrawn` on a Version.
+- **An export has every record that the cell had when it began.** A record that
+  another program writes while the files are written is in the next export. The
+  store continues only a series whose last export it wrote itself. So after the
+  database is restored from a backup, it refuses a directory whose last export is
+  newer than the backup.
+- **Times are those of the clock.** A record and an export get the time of the
+  computer's clock, also if it went back. `mekoria validate` then gives the note
+  `time-order`, and the export is still valid. Several computers that write to one
+  cell need clocks that agree, or the note appears for this reason too.
 - **A content is there before its record.** The encrypted file is on the disk before
   the database commits the record. If a program is killed in between, the next one
   that writes removes the file.

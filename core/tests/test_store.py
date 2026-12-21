@@ -32,7 +32,7 @@ from mekoria.errors import LimitReached
 from mekoria.models import Document, Embedded, Labels, Person
 from mekoria.sdk import Draft
 from mekoria.tree import to_text
-from mekoria.values import instant
+from mekoria.values import instant, timestamp
 from mekoria_core import Store, create_store
 
 # What the store writes
@@ -130,13 +130,14 @@ def test_records_added_while_they_are_read(store, monkeypatch):
 
 
 def test_the_clock_goes_back(store, tmp_path, monkeypatch):
-    [share, *others] = store.append(scene())
-    now = time.time_ns()
-    monkeypatch.setattr(time, "time_ns", lambda: now - 10**15)
+    """A record has the time of the clock, also if it is earlier (section 3.5)."""
+    store.append(scene())
+    earlier = time.time_ns() - 10**15
+    monkeypatch.setattr(time, "time_ns", lambda: earlier)
 
     [late] = store.append([version(document(source(CELL)), "2")])
 
-    assert late.recorded_at == share.recorded_at
+    assert late.recorded_at == timestamp(earlier)
     check_store(store, tmp_path)
 
 
@@ -397,6 +398,44 @@ def test_only_a_version_or_a_document_gets_a_hold(store, tmp_path):
     check_store(store, tmp_path)
 
 
+def test_only_some_records_can_be_withdrawn(store, tmp_path):
+    """An Edge, a Decision, or an Event that is neither relabeled nor embedded, and only
+    through a relabeled Event (section 3.4)."""
+    share, someone, file, one = scene()
+    two = version(file, "2", b"2")
+    sent = event(someone, one, "sent_external", recipients=[someone.id])
+    link = edge(CELL, two, one, [sent])
+    why = decision(someone, sent)
+    held = relabel(someone, one, set={"hold": ["case 7"]})
+    store.append([share, someone, file, one, two, sent, link, why, held])
+    withdrawn = {"withdrawn": True}
+    pointer = Embedded(digest=two.fields["content"].digest)
+    embedded = Draft(
+        event(someone, two).model,
+        ids.embedded_id(CELL, two.id),
+        {**event(someone, two, "embedded").fields, "content": pointer},
+    )
+
+    for target in (share, someone, file, one):
+        message = f"a record of type {target.model.model_fields['type'].default} cannot"
+        refused(store, [relabel(someone, target, set=withdrawn)], message)
+    message = "an Event with the action relabeled cannot be withdrawn"
+    refused(store, [relabel(someone, held, set=withdrawn)], message)
+    # The target can come before the Event in the same call.
+    message = "an Event with the action embedded cannot be withdrawn"
+    refused(store, [embedded, relabel(someone, embedded, set=withdrawn)], message)
+    as_written = version(file, "3", labels=Labels(withdrawn=True))
+    refused(store, [as_written], "only a relabeled Event can give the label withdrawn")
+
+    for target in (link, why, sent):
+        store.append([relabel(someone, target, set=withdrawn)])
+    approved = event(someone, two)
+    store.append([approved, relabel(someone, approved, set=withdrawn)])
+    store.append([relabel(someone, link, unset=["withdrawn"])])
+    store.append([relabel(someone, share, unset=["withdrawn"])])
+    check_store(store, tmp_path)
+
+
 def test_an_id_that_a_record_of_another_type_has(store):
     share, someone, *_ = scene()
     store.append([share, someone])
@@ -408,10 +447,7 @@ def test_an_id_that_a_record_of_another_type_has(store):
 def test_append_does_not_change_the_content(store):
     share, someone, file, one = scene()
     store.append([share, someone, file, one])
-    digest = one.fields["content"].digest
-    pointer = Embedded(
-        ocfl_object=f"urn:uuid:{file.id}", version="v1", path="a", digest=digest
-    )
+    pointer = Embedded(digest=one.fields["content"].digest)
     embedded = Draft(
         event(someone, one).model,
         ids.embedded_id(CELL, one.id),
@@ -700,8 +736,8 @@ def test_no_search_reads_the_whole_table(store, owner):
 
 
 def test_a_store_does_not_open_tables_of_another_version(owner, app):
-    owner.execute("UPDATE mekoria.cell SET tables_version = 1")
-    with pytest.raises(ValueError, match="version 1, not 3"):
+    owner.execute("UPDATE mekoria.cell SET tables_version = 3")
+    with pytest.raises(ValueError, match="version 3, not 4"):
         Store(app)
 
 

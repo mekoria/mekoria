@@ -23,7 +23,7 @@ from uuid import UUID
 import psycopg
 
 from mekoria.models import Embedded, Event, Version, read_record
-from mekoria_core.content import ContentStore, Placed
+from mekoria_core.content import ContentStore, Placed, Staged
 from mekoria_core.keys import KeyDirectory
 
 _IN_USE = int.from_bytes(b"content")
@@ -34,11 +34,26 @@ _PAGE = 10_000
 
 
 @dataclass(frozen=True)
+class NewContent:
+    """A content whose pointer record is written in this transaction."""
+
+    pointer_seq: int
+    document_id: str
+    version_id: str
+    created: str
+    """The `recorded_at` of the pointer record."""
+    staged: Staged
+
+
+@dataclass(frozen=True)
 class Kept:
     """A content that the cell keeps, or that it kept and destroyed."""
 
     version_id: str
     pointer: Embedded
+    document_id: str
+    number: int
+    """That of the version in the object of the Document."""
     master_key_id: str | None
     wrapped: bytes | None
     """The encrypted key, or None if it was destroyed."""
@@ -171,15 +186,22 @@ class Vault:
         )
         return {str(document): number for document, number in rows}
 
-    def add(self, placed: list[tuple[int, Placed]], size: int) -> None:
-        """Keep contents whose pointer records are written in this transaction, each
-        with the `seq` of its pointer record.
+    def add(self, contents: list[NewContent], size: int) -> None:
+        """Keep contents, in the order of their pointer records.
 
-        size is the number of records that the cell had before the transaction. If the
-        transaction is undone, the cell has this number again, and `repair` compares it.
+        Each one gets the next number of its Document. size is the number of records
+        that the cell had before the transaction. If the transaction is undone, the
+        cell has this number again, and `repair` compares it.
         """
-        if not placed:
+        if not contents:
             return
+        last = self.numbers({one.document_id for one in contents})
+        placed = []
+        for one in contents:
+            number = last[one.document_id] = last.get(one.document_id, 0) + 1
+            placed.append(
+                Placed(one.document_id, number, one.version_id, one.created, one.staged)
+            )
         master_key_id = self._master_key_id()
         master = self._keys.open(master_key_id)
         with self._connection.cursor() as cursor:
@@ -190,8 +212,8 @@ class Vault:
                 VALUES (%s, %s, %s, %s)
                 """,
                 [
-                    (one.document, one.number, one.version_id, seq)
-                    for seq, one in placed
+                    (one.document, one.number, one.version_id, new.pointer_seq)
+                    for one, new in zip(placed, contents, strict=True)
                 ],
             )
             cursor.executemany(
@@ -205,11 +227,11 @@ class Vault:
                         master_key_id,
                         master.wrap(one.version_id, one.staged.key),
                     )
-                    for _, one in placed
+                    for one in placed
                 ],
             )
         # Last: if the database refuses a row, no file was moved.
-        self.files.add((one for _, one in placed), size)
+        self.files.add(placed, size)
 
     def repair(self, size: int) -> None:
         """Remove the files of a killed writer whose records were not written.
@@ -244,7 +266,7 @@ class Vault:
         """Return what the cell keeps of a Version, or None if it never kept it."""
         row = self._connection.execute(
             """
-            SELECT body, master_key_id, wrapped
+            SELECT body, document_id, number, master_key_id, wrapped
             FROM mekoria.content JOIN mekoria.record ON seq = pointer_seq
             LEFT JOIN mekoria.content_key USING (version_id)
             WHERE version_id = %s
@@ -253,12 +275,12 @@ class Vault:
         ).fetchone()
         if row is None:
             return None
-        body, master_key_id, wrapped = row
+        body, document_id, number, master_key_id, wrapped = row
         record = read_record(body.encode("utf-8"))
         assert isinstance(record, Version | Event)
         assert isinstance(record.content, Embedded)
         id = None if master_key_id is None else str(master_key_id)
-        return Kept(version_id, record.content, id, wrapped)
+        return Kept(version_id, record.content, str(document_id), number, id, wrapped)
 
     def open(self, kept: Kept) -> BinaryIO:
         """Open a content to read its plain bytes. The caller is `in_use`.
@@ -271,19 +293,15 @@ class Vault:
             raise RuntimeError(message)
         master = self._keys.open(kept.master_key_id)
         key = master.unwrap(kept.version_id, kept.wrapped)
-        pointer = kept.pointer
-        number = int(pointer.version.removeprefix("v"))
-        return self.files.open(pointer.document_id, number, pointer.path, key)
+        return self.files.open(kept.document_id, kept.number, key)
 
     # Destroying contents
 
-    def begin_destruction(
-        self, version_ids: list[str], tombstones: str, not_before: int
-    ) -> None:
+    def begin_destruction(self, version_ids: list[str], tombstones: str) -> None:
         """Remove the keys of contents from the database, and change the master key.
 
         The caller is `alone` and writing. tombstones is what `finish_destruction`
-        gives back, with not_before, the time of this in nanoseconds since 1970.
+        gives back.
         """
         old = self._master_key_id()
         self._connection.execute(
@@ -294,11 +312,7 @@ class Vault:
         try:
             self._change_master_key(old, new)
             self._connection.execute(
-                """
-                INSERT INTO mekoria.destruction (not_before_ns, tombstones)
-                VALUES (%s, %s)
-                """,
-                [not_before, tombstones],
+                "INSERT INTO mekoria.destruction (tombstones) VALUES (%s)", [tombstones]
             )
         except BaseException:
             # The transaction is not committed, so no row names the new key. If the
@@ -327,19 +341,18 @@ class Vault:
             "UPDATE mekoria.content_store SET master_key_id = %s", [new]
         )
 
-    def finish_destruction(self) -> tuple[str, int] | None:
+    def finish_destruction(self) -> str | None:
         """Destroy the old master key of a destruction that was begun.
 
-        Returns the Tombstones to write in this transaction, and the time that they are
-        not earlier than, or None if none was begun. This can be done again if it was
-        interrupted.
+        Returns the Tombstones to write in this transaction, or None if none was begun.
+        This can be done again if it was interrupted.
         """
         row = self._connection.execute(
-            "SELECT not_before_ns, tombstones FROM mekoria.destruction"
+            "SELECT tombstones FROM mekoria.destruction"
         ).fetchone()
         if row is None:
             return None
-        not_before, tombstones = row
+        [tombstones] = row
         new = self._master_key_id()
         # The old key can be gone already. But if the new one is not there, this is not
         # the directory of the keys, and the old one can still be in another.
@@ -349,7 +362,7 @@ class Vault:
         )
         self._keys.destroy_others(new)
         self._connection.execute("DELETE FROM mekoria.destruction")
-        return tombstones, not_before
+        return tombstones
 
     def _master_key_id(self) -> str:
         row = self._connection.execute(

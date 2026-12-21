@@ -33,9 +33,9 @@ CREATE INDEX ON mekoria.record (target_id, seq) WHERE target_id IS NOT NULL;
 -- change or remove one.
 CREATE TABLE mekoria.export (
     id uuid PRIMARY KEY,
-    -- Its created_at, in nanoseconds since 1970. A timestamptz has microseconds
-    -- only. Every record that the cell writes later has a later recorded_at.
-    created_ns bigint NOT NULL UNIQUE,
+    -- Its created_at, in nanoseconds since 1970: what the clock said when the
+    -- store began the export. A timestamptz has microseconds only.
+    created_ns bigint NOT NULL,
     -- The number of records that the cell had then. The hashes of these records
     -- give the root of the export.
     size bigint NOT NULL CHECK (size >= 0)
@@ -57,11 +57,13 @@ CREATE TABLE mekoria.content_store (
     is_only boolean PRIMARY KEY DEFAULT true CHECK (is_only)
 );
 
--- Every Version whose bytes the cell has copied. The app can add a row, and cannot
--- change or remove one, also after the content was destroyed.
+-- Every Version whose bytes the cell has copied, and where they are. No record says
+-- that (section 7.5). The app can add a row, and cannot change or remove one, also
+-- after the content was destroyed.
 CREATE TABLE mekoria.content (
     document_id uuid NOT NULL REFERENCES mekoria.record (id),
-    -- The number of the version in the OCFL object of the Document.
+    -- The number of the version in the OCFL object of the Document, in the
+    -- directory of the content. An export numbers its versions itself.
     number integer NOT NULL CHECK (number > 0),
     version_id uuid NOT NULL UNIQUE REFERENCES mekoria.record (id),
     -- The record with the pointer: the Version itself, or an embedded Event.
@@ -80,9 +82,7 @@ CREATE TABLE mekoria.content_key (
 -- A destruction of content that was begun and not finished: one row, or none. The
 -- next writer finishes it.
 CREATE TABLE mekoria.destruction (
-    -- The Tombstones get no earlier time, in nanoseconds since 1970.
-    not_before_ns bigint NOT NULL,
-    -- Their ids and fields, as JSON.
+    -- The ids and the fields of the Tombstones, as JSON.
     tombstones text NOT NULL,
     is_only boolean PRIMARY KEY DEFAULT true CHECK (is_only)
 );
