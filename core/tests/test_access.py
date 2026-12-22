@@ -777,7 +777,7 @@ def test_a_reader_goes_by_the_role_that_logs_in(owner, server, database):
 
 def test_a_reader_does_not_open_tables_of_another_version(owner, server, database):
     owner.execute("UPDATE mekoria.cell SET tables_version = 4")
-    with pytest.raises(ValueError, match="version 4, not 5"):
+    with pytest.raises(ValueError, match="version 4, not 6"):
         Reader(conninfo(server, database, READER))
 
 

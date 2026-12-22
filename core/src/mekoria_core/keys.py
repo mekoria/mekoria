@@ -9,6 +9,7 @@ gone from every older copy of the database too.
 import hashlib
 import os
 import secrets
+from collections.abc import Iterable
 from pathlib import Path
 from uuid import UUID
 
@@ -22,29 +23,81 @@ _SIZE = 32
 _NONCE = 12
 
 
-class MasterKey:
-    """A master key that was read, to encrypt keys and to decrypt them.
+class _Cipher:
+    """Encrypts short texts with one key.
 
-    An encrypted key is a random nonce of 12 bytes, and then the key, encrypted with
-    AES-256-GCM, with its tag of 16 bytes. The tag also covers the id of the Version,
-    so the key of one Version is not taken for that of another.
+    An encrypted text is a random nonce of 12 bytes, and then the text, encrypted with
+    AES-256-GCM, with its tag of 16 bytes. The tag also covers an id, so a text that
+    belongs to one id is not taken for that of another.
     """
 
     def __init__(self, key: bytes) -> None:
         self._cipher = AESGCM(key)
 
-    def wrap(self, version_id: str, key: bytes) -> bytes:
+    def seal(self, id: str, text: bytes) -> bytes:
         nonce = secrets.token_bytes(_NONCE)
-        return nonce + self._cipher.encrypt(nonce, key, UUID(version_id).bytes)
+        return nonce + self._cipher.encrypt(nonce, text, UUID(id).bytes)
 
-    def unwrap(self, version_id: str, wrapped: bytes) -> bytes:
-        nonce, sealed = wrapped[:_NONCE], wrapped[_NONCE:]
+    def unseal(self, id: str, sealed: bytes) -> bytes | None:
+        """Return the text, or None if it was not encrypted with this key for this id,
+        or was changed since."""
+        nonce, rest = sealed[:_NONCE], sealed[_NONCE:]
         try:
-            return self._cipher.decrypt(nonce, sealed, UUID(version_id).bytes)
+            return self._cipher.decrypt(nonce, rest, UUID(id).bytes)
         # ValueError: there are not even enough bytes for the nonce.
         except InvalidTag, ValueError:
-            message = f"the key of Version {version_id} is damaged"
-            raise Damaged(f"{message}, or the master key is another") from None
+            return None
+
+
+class MasterKey:
+    """A master key that was read, to encrypt keys and to decrypt them.
+
+    The key of a content belongs to the id of its Version, and the key of the log to the
+    id of the directory that it is in.
+    """
+
+    def __init__(self, key: bytes) -> None:
+        self._cipher = _Cipher(key)
+
+    def wrap(self, id: str, key: bytes) -> bytes:
+        return self._cipher.seal(id, key)
+
+    def unwrap(self, version_id: str, wrapped: bytes) -> bytes:
+        return self._unwrap(version_id, wrapped, f"Version {version_id}")
+
+    def is_right(self, version_id: str, wrapped: bytes) -> bool:
+        """Tell whether this master key encrypted the key, and nobody changed it."""
+        return self._cipher.unseal(version_id, wrapped) is not None
+
+    def unwrap_records_key(self, directory_id: str, wrapped: bytes) -> bytes:
+        return self._unwrap(directory_id, wrapped, "the log of the records")
+
+    def _unwrap(self, id: str, wrapped: bytes, owner: str) -> bytes:
+        key = self._cipher.unseal(id, wrapped)
+        if key is None:
+            message = f"the key of {owner} is damaged, or the master key is another"
+            raise Damaged(message)
+        return key
+
+
+class RecordsKey:
+    """The key of the log in one directory of content. It never changes, so whoever has
+    an older master key and an older copy of the directory can read a newer log."""
+
+    def __init__(self, directory_id: str, key: bytes) -> None:
+        self._directory_id = directory_id
+        self._cipher = _Cipher(key)
+
+    def seal(self, bodies: Iterable[str]) -> bytes:
+        """Encrypt records, which are given as JSON."""
+        text = "\n".join(bodies)
+        return self._cipher.seal(self._directory_id, text.encode("utf-8"))
+
+    def unseal(self, sealed: bytes) -> list[bytes] | None:
+        """Return the records, or None if they are damaged or were encrypted with
+        another key."""
+        text = self._cipher.unseal(self._directory_id, sealed)
+        return None if text is None else text.split(b"\n")
 
 
 def _id(key: bytes) -> str:

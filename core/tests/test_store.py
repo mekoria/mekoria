@@ -35,6 +35,7 @@ from mekoria.sdk import Draft
 from mekoria.tree import to_text
 from mekoria.values import instant, timestamp
 from mekoria_core import Store, create_store
+from mekoria_core import store as store_module
 
 # What the store writes
 
@@ -165,14 +166,14 @@ def test_a_draft_given_twice_is_written_once(store, tmp_path):
 
 
 def test_the_connection_is_lost_before_the_end(store, owner, app, monkeypatch):
-    insert = Store._insert
+    insert = store_module._insert
 
-    def insert_and_lose(self, records):
-        insert(self, records)
-        process = self._connection.info.backend_pid
+    def insert_and_lose(connection, records):
+        insert(connection, records)
+        process = connection.info.backend_pid
         owner.execute("SELECT pg_terminate_backend(%s, 10000)", [process])
 
-    monkeypatch.setattr(Store, "_insert", insert_and_lose)
+    monkeypatch.setattr(store_module, "_insert", insert_and_lose)
     drafts = scene()
     with pytest.raises(psycopg.OperationalError):
         store.append(drafts)
@@ -193,13 +194,13 @@ def test_the_connection_is_lost_before_the_end(store, owner, app, monkeypatch):
     ],
 )
 def test_the_store_is_closed_before_the_end(close, message, store, app, monkeypatch):
-    insert = Store._insert
+    insert = store_module._insert
 
-    def insert_and_close(self, records):
-        insert(self, records)
-        close(self)
+    def insert_and_close(connection, records):
+        insert(connection, records)
+        close(store)
 
-    monkeypatch.setattr(Store, "_insert", insert_and_close)
+    monkeypatch.setattr(store_module, "_insert", insert_and_close)
     drafts = scene()
     with pytest.raises(psycopg.OperationalError, match=message):
         store.append(drafts)
@@ -633,6 +634,7 @@ def test_the_permissions_of_the_app_and_the_reader(owner):
         (APP, "content_store", "SELECT"),
         (APP, "content_store", "INSERT"),
         (APP, "content_store.master_key_id", "UPDATE"),
+        (APP, "content_store.records_key", "UPDATE"),
         (APP, "content_key", "SELECT"),
         (APP, "content_key", "INSERT"),
         (APP, "content_key", "DELETE"),
@@ -792,7 +794,7 @@ def test_no_search_reads_the_whole_table(store, owner):
 
 def test_a_store_does_not_open_tables_of_another_version(owner, app):
     owner.execute("UPDATE mekoria.cell SET tables_version = 3")
-    with pytest.raises(ValueError, match="version 3, not 5"):
+    with pytest.raises(ValueError, match="version 3, not 6"):
         Store(app)
 
 

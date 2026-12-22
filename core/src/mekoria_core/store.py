@@ -7,7 +7,14 @@ import json
 import os
 import socket
 import time
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import (
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import timedelta
@@ -60,7 +67,7 @@ from mekoria.values import instant, timestamp
 from mekoria_core.content import Staged
 from mekoria_core.vault import NewContent, Vault, holding
 
-_TABLES_VERSION = 5
+_TABLES_VERSION = 6
 _SECURED = ("record", "content", "content_key")
 """The tables with row-level security: what a reader sees of them depends on who
 reads."""
@@ -301,6 +308,24 @@ def create_store(
     cell_id = ids.uuid7() if cell_id is None else cell_id
     if UUID(cell_id).version != 7 or str(UUID(cell_id)) != cell_id:
         raise ValueError(f"{cell_id} is not a version 7 UUID in its canonical form")
+    _make_tables(conninfo, cell_id, app_role, reader_role, access_max_age)
+    return cell_id
+
+
+def _make_tables(
+    conninfo: str,
+    cell_id: str,
+    app_role: str,
+    reader_role: str | None,
+    access_max_age: timedelta,
+    fill: Callable[[psycopg.Connection], None] = lambda connection: None,
+) -> None:
+    """Make the tables of a cell, as `create_store` says. fill gets the connection of
+    their owner, and fills them in the same transaction.
+
+    This is no context manager: if an interrupt came right before the block of its
+    `with` statement, the transaction would stay open.
+    """
     max_age_ns = access_max_age // timedelta(microseconds=1) * 1000
     if max_age_ns <= 0:
         raise ValueError(f"access_max_age is {access_max_age}, and must be positive")
@@ -324,7 +349,8 @@ def create_store(
             "SELECT ON mekoria.cell",
             "SELECT, INSERT ON mekoria.record, mekoria.export, mekoria.content",
             "SELECT, INSERT, UPDATE ON mekoria.connector_cursor",
-            "SELECT, INSERT, UPDATE (master_key_id) ON mekoria.content_store",
+            "SELECT, INSERT ON mekoria.content_store",
+            "UPDATE (master_key_id, records_key) ON mekoria.content_store",
             "SELECT, INSERT, DELETE ON mekoria.content_key, mekoria.destruction",
             "SELECT, INSERT, UPDATE ON mekoria.access, mekoria.access_check",
             "SELECT, INSERT, DELETE ON mekoria.access_entry",
@@ -343,12 +369,12 @@ def create_store(
         _refuse_a_writer(connection, app_role)
         if reader_role is not None:
             _refuse_a_wide_reader(connection, reader_role)
+        fill(connection)
         connection.commit()
     finally:
         # This undoes the transaction if it was not committed. A rollback could wait for
         # ever: see `_writing`.
         connection.close()
-    return cell_id
 
 
 @dataclass(frozen=True)
@@ -450,7 +476,8 @@ class Store:
         `pg_write_server_files`; and a member of one of these. Also raises ValueError
         if one of the two directories is in the other, if content is not the directory
         that the cell uses, or if it has content and the database is from an older
-        backup that has none; and RuntimeError if keys does not have the master key.
+        backup that has none; and RuntimeError if keys does not have the master key, or
+        if content is made ready for the cell and has records that the database lacks.
         """
         if (content is None) != (keys is None):
             raise ValueError("give both content and keys, or none of them")
@@ -483,8 +510,8 @@ class Store:
                 self._vault = Vault(self._connection, self.cell_id, *directories)
                 if not self._vault.is_begun():
                     directory_id = self._vault.files.create(self.cell_id)
-                    with self._writing():
-                        self._vault.begin(directory_id)
+                    with self._writing() as size:
+                        self._vault.begin(directory_id, size)
         except BaseException:
             self.close()
             raise
@@ -638,6 +665,8 @@ class Store:
                         size = self.size()
                         self._finish(size)
                         yield size
+                        if vault:
+                            vault.log(size)
                     except BaseException as error:
                         if not isinstance(error, Exception):
                             # If the interrupt came when the driver had just taken its
@@ -671,21 +700,18 @@ class Store:
                 message = "the cell keeps content: open the store with its directories"
                 raise ValueError(f"{message}, content and keys, to write")
             return
-        self._vault.repair(size)
-        begun = self._vault.finish_destruction()
+        begun = self._vault.begun_destruction()
         if begun is not None:
             seq, now = self._next()
-            # Their fields have the time of the destruction as the occurred_at.
-            self._insert(
-                [
-                    Draft(Tombstone, one["id"], one["fields"]).write(
-                        cell_id=self.cell_id,
-                        recorded_at=timestamp(now),
-                        seq=seq + number,
-                    )
-                    for number, one in enumerate(json.loads(begun))
-                ]
-            )
+            tombstones = []
+            for number, one in enumerate(json.loads(begun)):
+                # Its fields have the time of the destruction as the occurred_at.
+                tombstone = Draft(Tombstone, one["id"], one["fields"]).write(
+                    cell_id=self.cell_id, recorded_at=timestamp(now), seq=seq + number
+                )
+                tombstones.append(tombstone)
+            _insert(self._connection, tombstones)
+        self._vault.repair(size)
 
     def _kept_content(self) -> Vault:
         if self._vault is None:
@@ -708,8 +734,9 @@ class Store:
         Raises ValueError if a record breaks a rule of the spec, or if it embeds or
         destroys content, which `run`, `embed` and `destroy` do; LimitReached if a
         reader with the default limits could not read it; and RuntimeError if the
-        database left one out, as a trigger can make it do, or if a store was killed
-        while it kept content and the database is from an older backup than that.
+        database left one out, as a trigger can make it do, or if the directory of the
+        content has records that the database lacks. The database is from an older
+        backup then: see `restore_store`.
 
         This changes no access list that a `Reader` goes by, also if a Version has
         `access`: only `run` does.
@@ -733,7 +760,7 @@ class Store:
         """
         drafts = list(drafts)
         wanted = [UUID(draft.id) for draft in drafts]
-        with self._writing() as size:
+        with self._writing():
             seq, now = self._next()
             recorded_at = timestamp(now)
             held = self._types(wanted)
@@ -769,13 +796,13 @@ class Store:
                         staged=staged[target],
                     )
                     contents.append(one)
-            self._insert(records)
+            _insert(self._connection, records)
             if run is not None:
                 source_id, lists = run
                 documents = {one.document_id for one in versions.values()}
                 self._replace_lists(source_id, {one: lists[one] for one in documents})
             if contents:
-                self._kept_content().add(contents, size)
+                self._kept_content().add(contents)
         return records
 
     def _next(self) -> tuple[int, int]:
@@ -835,51 +862,6 @@ class Store:
                     raise ValueError(f"{place}: {kind} cannot be withdrawn")
             types[record.id] = record.type
             earlier[record.id] = body
-
-    def _insert(self, records: list[Record]) -> None:
-        targets = [
-            UUID(record.target_id)
-            for record in records
-            if isinstance(record, Event | Tombstone)
-        ]
-        found = self._connection.execute(
-            "SELECT id, document_id FROM mekoria.record WHERE id = ANY(%s)", [targets]
-        )
-        documents: dict[str, str | None] = {
-            str(id): None if document is None else str(document)
-            for id, document in found
-        }
-        """The Document of each record that is a target, by its id."""
-        rows = []
-        for record in records:
-            body = record.to_json()
-            # The records are read again with these limits.
-            read_record(body.encode("utf-8"))
-            leaf = leaf_hash(record.to_dict())
-            target = record.target_id if isinstance(record, Event | Tombstone) else None
-            if isinstance(record, Document):
-                document = record.id
-            elif isinstance(record, Version):
-                document = record.document_id
-            else:
-                # A target comes before the record, in the table or in records.
-                document = None if target is None else documents[target]
-            documents[record.id] = document
-            rows.append(
-                (record.seq, record.id, record.type, body, leaf, target, document)
-            )
-        with self._connection.cursor() as cursor:
-            cursor.executemany(
-                """
-                INSERT INTO mekoria.record
-                    (seq, id, type, body, leaf_hash, target_id, document_id)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """,
-                rows,
-            )
-            if rows and cursor.rowcount != len(rows):
-                message = f"the database added {cursor.rowcount} of {len(rows)} records"
-                raise RuntimeError(message)
 
     @_closing
     def run(
@@ -1167,7 +1149,7 @@ class Store:
 
         The cell destroys the key of each content, and all its copies, and keeps the
         encrypted bytes, which nobody can read then. An export that has the content
-        still has it.
+        still has it: `exports_with` names those.
 
         actor_id is the Person who ordered this, or the one who is responsible for the
         policy. With a policy of the kind `retention`, each Version needs a `retention`
@@ -1239,6 +1221,34 @@ class Store:
                 pass
         found = [self._record(draft.id) for draft in drafts]
         return [one for one in found if isinstance(one, Tombstone)]
+
+    @_closing
+    def exports_with(self, version_ids: Iterable[str]) -> list[str]:
+        """Return the ids of the exports that can have the content of a Version, in the
+        clear, the oldest first. The directory of an export has its id as the name.
+
+        After `destroy`, remove these exports. A series needs all of its exports, so
+        write a new one first, and remove the whole series.
+
+        The store knows each export that it began to write, and not whether the export
+        still exists, nor whether a filter left the Version out. A store that
+        `restore_store` made knows only the exports of the series that it was given.
+        """
+        rows = self._connection.execute(
+            """
+            SELECT id::text FROM mekoria.export WHERE has_content AND EXISTS (
+                SELECT FROM mekoria.content
+                WHERE version_id = ANY(%s) AND pointer_seq >= base
+                AND pointer_seq < size AND NOT EXISTS (
+                    SELECT FROM mekoria.record
+                    WHERE target_id = version_id AND type = 'tombstone' AND seq < size
+                )
+            )
+            ORDER BY created_ns, id
+            """,
+            [[UUID(id) for id in version_ids]],
+        )
+        return [id for [id] in rows]
 
     def _check_destruction(
         self, vault: Vault, version_id: str, policy: Policy, now: int
@@ -1406,10 +1416,11 @@ class Store:
                     # is nowhere, which does no harm.
                     added = self._connection.execute(
                         """
-                        INSERT INTO mekoria.export (id, created_ns, size)
-                        VALUES (%s, %s, %s)
+                        INSERT INTO mekoria.export
+                            (id, created_ns, base, size, has_content)
+                        VALUES (%s, %s, %s, %s, %s)
                         """,
-                        [export_id, now, stop],
+                        [export_id, now, start, stop, has_content],
                     )
                     if added.rowcount != 1:
                         raise RuntimeError("the database did not add the export's row")
@@ -1549,6 +1560,50 @@ class Store:
             if leaf_hash(record.to_dict()) != saved:
                 raise RuntimeError(f"{message}: its hash is not the one saved with it")
             yield record
+
+
+def _insert(connection: psycopg.Connection, records: Sequence[Record]) -> None:
+    """Add records, which are in the order of their positions."""
+    targets = [
+        UUID(record.target_id)
+        for record in records
+        if isinstance(record, Event | Tombstone)
+    ]
+    found = connection.execute(
+        "SELECT id, document_id FROM mekoria.record WHERE id = ANY(%s)", [targets]
+    )
+    documents: dict[str, str | None] = {
+        str(id): None if document is None else str(document) for id, document in found
+    }
+    """The Document of each record that is a target, by its id."""
+    rows = []
+    for record in records:
+        body = record.to_json()
+        # The records are read again with these limits.
+        read_record(body.encode("utf-8"))
+        leaf = leaf_hash(record.to_dict())
+        target = record.target_id if isinstance(record, Event | Tombstone) else None
+        if isinstance(record, Document):
+            document = record.id
+        elif isinstance(record, Version):
+            document = record.document_id
+        else:
+            # A target comes before the record, in the table or in records.
+            document = None if target is None else documents[target]
+        documents[record.id] = document
+        rows.append((record.seq, record.id, record.type, body, leaf, target, document))
+    with connection.cursor() as cursor:
+        cursor.executemany(
+            """
+            INSERT INTO mekoria.record
+                (seq, id, type, body, leaf_hash, target_id, document_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            rows,
+        )
+        if rows and cursor.rowcount != len(rows):
+            message = f"the database added {cursor.rowcount} of {len(rows)} records"
+            raise RuntimeError(message)
 
 
 def _embedded(record: Record) -> tuple[str, Embedded | None]:

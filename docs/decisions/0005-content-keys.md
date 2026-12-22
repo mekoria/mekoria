@@ -24,7 +24,8 @@ The order of the steps matters, because the process can be killed between them:
 
 1. In one transaction, the store deletes the row, encrypts the other keys with the
    new master key, and notes the Tombstone to write.
-2. It saves a copy of the encrypted keys next to the content.
+2. It puts the Tombstone into the log next to the content, and then saves a copy of the
+   encrypted keys there.
 3. It destroys the old master key.
 4. In a second transaction, it writes the Tombstone and removes the note.
 
@@ -62,10 +63,10 @@ search through the backups.
 ## Consequences
 
 - Each destruction writes all the keys of the cell again. With 1,000,000 keys this
-  took 9 seconds on a laptop, and other programs that write to the cell wait for it.
-  So it is better to destroy many contents at once.
+  took 10 to 15 seconds on a laptop, and other programs that write to the cell wait for
+  it. So it is better to destroy many contents at once.
 - If the master key is lost, nobody can read any stored content. The exports with
-  content are not encrypted, so they are the backup that does not need it.
+  content are not encrypted, so they are the only copy that does not need it.
 - The rule is broken by any copy of an old master key. The directory of the master
   key must not be in a backup that keeps old files, or on a volume that has
   snapshots. A copy of the key has to be replaced after each destruction.
@@ -74,10 +75,10 @@ search through the backups.
 - The store overwrites the old master key before it removes the file. Many disks
   write the new bytes to another place, so the old ones can stay for a while. An
   encrypted disk makes them useless to someone who takes the disk.
-- A backup of the database from before a destruction has all its keys under a
-  master key that is gone. The copy of step 2 has them under the new one, except the
-  key that was destroyed. There is no command yet that puts the copy back, so each
-  destruction needs a new backup after it.
+- A backup of the database or of the content from before a destruction has all its
+  keys under a master key that is gone. The copy of step 2 has them under the new
+  one, except the key that was destroyed, and `restore_store` uses it
+  ([0007](0007-restore.md)). So each destruction needs a new backup after it.
 - The encrypted bytes of a destroyed content stay on the disk, and anyone can check
   their digests without a key. The store does not write `content_purged`, which
   would remove them.

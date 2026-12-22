@@ -46,9 +46,13 @@ CREATE TABLE mekoria.export (
     -- Its created_at, in nanoseconds since 1970: what the clock said when the
     -- store began the export. A timestamptz has microseconds only.
     created_ns bigint NOT NULL,
+    -- The first position that it covers.
+    base bigint NOT NULL CHECK (base >= 0),
     -- The number of records that the cell had then. The hashes of these records
     -- give the root of the export.
-    size bigint NOT NULL CHECK (size >= 0)
+    size bigint NOT NULL CHECK (size >= base),
+    -- Whether it has the content that the cell kept, in the clear.
+    has_content boolean NOT NULL
 );
 
 -- What each connector said last, to continue from there. This is no record, and
@@ -64,6 +68,8 @@ CREATE TABLE mekoria.content_store (
     directory_id uuid NOT NULL,
     -- The key that the rows of content_key are encrypted with. It is in a file.
     master_key_id uuid NOT NULL,
+    -- The key of the log in the directory, encrypted with the master key too.
+    records_key bytea NOT NULL,
     is_only boolean PRIMARY KEY DEFAULT true CHECK (is_only)
 );
 

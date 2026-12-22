@@ -5,10 +5,11 @@ content of files in an encrypted directory. It writes both as exports, as versio
 0.2 of the [spec](../spec/) describes them.
 
 **Status:** the store works on one computer with Linux or macOS, with the content on
-a local disk. There is no way yet to change the tables of an older version of this
-package: make a new store then. No connector gives access lists yet, so a reader sees
-nothing. The triage core, the policy checks and the verification of update signatures
-are not implemented.
+a local disk. This version does not open the tables of an older one, and cannot change
+them. A cell that keeps no content can move if the older version writes exports of spec
+0.2: export it there, and [restore](#restore-a-cell) it here. A cell that keeps content
+cannot move. No connector gives access lists yet, so a reader sees nothing. The triage
+core, the policy checks and the verification of update signatures are not implemented.
 
 ## Use
 
@@ -123,7 +124,10 @@ with Store(
   destroyed before, the others can still be there: call it again without that
   Version. Do this too when you make a call again that Ctrl-C stopped.
 - An export of a store with content has the files as they were, not encrypted. All
-  the exports in one directory have the content, or none has.
+  the exports in one directory have the content, or none has. With `content=False`,
+  `export` writes only the records.
+- `exports_with` returns the ids of the exports that can have the content of the
+  Versions that you name. The directory of an export has its id as the name.
 
 ### Readers
 
@@ -207,32 +211,24 @@ content. [Decision 0005](../docs/decisions/0005-content-keys.md) has the reasons
   whole volume from Time Machine with `sudo tmutil addexclusion -v /Volumes/name`, in
   a terminal that has Full Disk Access. Otherwise an old master key can be read until
   the last snapshot with it is gone.
-- **Keep one copy of the master key in another place,** such as a password
-  manager, and replace it after each `destroy`. The directory of the cell in `keys`
-  then has one file. If it has more, a program was killed during a `destroy`.
-  `SELECT master_key_id FROM mekoria.content_store` gives the name of the current
-  one. The next write removes the others if that program had destroyed a content, and
-  the next `destroy` does if it had not.
+- **Keep a copy of the master key in another place,** such as a password manager. Its
+  name is `keys/<id of the cell>/<id of the key>.key`. No backup and no snapshot may
+  keep an older one there either. The directory of the cell has one file. If it has
+  more, a program was killed during a `destroy` or while it opened the cell with `keys`
+  for the first time, or the cell was restored and has written nothing since. The first
+  line of `content/wrapped-keys.jsonl` names the one that a copy of `content` needs.
+  After a restore, or if a content was destroyed, the next write removes the others.
+  Otherwise the next `destroy` does.
 - **Keep both directories on an encrypted disk,** such as with FileVault or LUKS. A
   disk can still have the bytes of a file that was removed.
-- **Back up the database and `content` together,** while no program writes to the
-  cell. If the two do not fit, the store refuses to add a content to a Document
-  whose object does not have the number of versions that the database has for it. If
-  a program was killed while it added content, and the database has fewer records
-  than the cell had before the last transaction of that program, the store refuses
-  every write, because it cannot tell which files are right. If it has the same
-  number, it looks as if that transaction had written nothing, and the next write
-  removes the files that it added. `run` writes many records in several transactions.
-- **Make a new backup after each `destroy`.** An older one has the keys of all the
-  contents only under the old master key. `content/wrapped-keys` has a copy of them
-  under the new one, but there is no command yet that puts it back.
-- **Keep the exports with content.** They need no key, so they are a backup of
-  everything. Protect them like the files themselves.
-- **After a `destroy`, remove the exports that were written before.** They still have
-  the file, and the store does not change them. Write a new series into another
-  directory first: it has all the records, and only the content that is left. Then
-  remove the whole old directory. An export that was killed leaves files in a hidden
-  directory there, with a name such as `.mekoria-bbxuxoqp`.
+- **An export with content is the only copy that needs no key.** Protect it like the
+  files themselves. A copy that is kept for this reason also keeps what you destroy.
+- **After a `destroy`, remove the exports that still have the file.** The store does
+  not change them. `exports_with` names those that it knows of. A series needs all of
+  its exports, so write a new one into another directory first: it has all the records,
+  and only the content that is left. Then remove the whole old directory. An export
+  that was killed leaves files in a hidden directory there, with a name such as
+  `.mekoria-bbxuxoqp`.
 - **Do not open a copy of the cell with the same `keys`.** A `destroy` in the copy
   would destroy the master key of the cell.
 
@@ -244,6 +240,144 @@ directory of each object is named by the id of its Document. That id is made fro
 the id of the cell, which `cell.json` has, the account, and the id of the file in
 its source, such as its path. So someone who can read `content` and guesses the
 account and the path can see whether the cell keeps that file.
+
+Two more files are there for a restore. `content/wrapped-keys.jsonl` has a copy of the
+encrypted key of each content. `content/records.jsonl` is a log of every record of the
+cell, encrypted too. The store writes to both before the database commits.
+
+### Back up a cell
+
+A backup is a series of exports with no filter. If the cell has a directory `content`,
+it is also a copy of that directory and of its master key. This holds even if the cell
+has kept no file yet, because the log there has the records that no export has. Make the
+backup on another computer, in this order:
+
+1. Call `export` with `content=False` on the directory of the series.
+2. While no program writes to the cell, copy `content` to a new directory. Keep the
+   last copy until step 5.
+3. Copy the master key that the first line of the new `wrapped-keys.jsonl` names, if
+   you do not have it yet. If `keys` does not have it, a content was destroyed after
+   step 2: begin again at step 1.
+4. Copy the exports, up to the one of step 1.
+5. Remove the older copies of `content` and of the master key.
+
+If the cell is lost before step 3 is done, restore it from the last backup. After
+step 3, use the new copy of `content`, with the exports that you have: those of the last
+backup will do. A restore needs an export, so your first backup is of use only after
+step 4.
+
+- **What the cell wrote after the last copy of `content` is lost** with the cell. If it
+  has no `content`, that is what it wrote after the last export. A connector finds its
+  Documents and Versions in the source again. A Decision is gone, and so is a hold.
+- **Do not use a series with content for this.** Its exports have the files in the
+  clear, and the series needs all of them. So after each `destroy`, you would have to
+  begin a new series and remove every copy of the old one.
+- **Make a backup at once after each `destroy`.** Until then, the last backup still has
+  the content and its key, and a restore from it brings the content back, with no
+  Tombstone. Once its master key is gone, nobody can read any content of the old copy.
+- **If the master key or `content` is lost, a cell that kept a file cannot be
+  restored,** also not its records alone. The exports still have the records, and any
+  program that knows the spec can read them.
+- **A backup of the database is of use only if it has everything.** After you put it
+  back, open the store and call `export` on the directory of each series, before
+  anything else. If one of these raises an error, the backup is too old: do not use it,
+  and restore the cell. If you write to it instead, its records get positions that the
+  exports have already used. If the cell has `content`, each write compares the database
+  with the log there, and is refused if the log has more. There is one exception. If a
+  program was killed, the disk was full or the computer lost power right after a
+  transaction, and nothing was written since, a database without this transaction looks
+  as if it had undone it. The next write then removes its records from the log, and can
+  remove its files.
+
+### Restore a cell
+
+`restore_store` makes the store again in an empty database, from a series of exports
+and the directory `content`:
+
+```python
+from mekoria_core import restore_store
+
+restored = restore_store(
+    "dbname=restored user=owner",
+    "path/to/exports",
+    app_role="app",
+    reader_role="reader",
+    content="path/to/content",
+    keys="path/to/keys",
+)
+print(restored.records, restored.from_log, restored.unreadable)
+```
+
+Before you call it:
+
+- **If only the database is lost, use the directories `content` and `keys` of the
+  cell.** They have everything that it wrote, and a backup can be older.
+- **Do not give it your only backup.** The new store goes on in the directories that you
+  give. So copy `content` and the exports from the backup, and put the master key at the
+  place that is described above. Let only the user of the program read `keys`: set the
+  permissions to 700 for the directories and 600 for the file.
+- **If the cell wrote several series, give the one whose last export is the newest,**
+  also if someone else got it. A record that neither this series nor `content` has is
+  lost, and its position gets another record. `mekoria validate` then says `invalid` for
+  the new exports together with those that have the lost record.
+- Give the whole series, with no filter. If the cell had a directory `content`, give it
+  too, also if it kept no file. If it had none, leave out `content` and `keys`.
+- Make the database as in the first example. If your `access_max_age` was not 24 hours,
+  give it again: neither the exports nor `content` have it.
+- **Only one store can go on with a cell.** The restore cannot see whether the old one
+  still writes. If both do, they use the same positions for different records, and their
+  exports do not fit each other.
+
+What it does:
+
+- The records get their old positions, so the store goes on with the same series. Those
+  from after the last export come from the log in `content`. `from_log` is their number.
+- It reads every content once. `unreadable` has the ids of the Versions whose content is
+  damaged or gone. The store works without them, with three limits:
+  - An export that would have the content of one of them raises an error, until you have
+    destroyed it.
+  - If keys are damaged, `destroy` refuses until one call names all the Versions with a
+    damaged key. A call with all of `unreadable` does that.
+  - If the files of a whole Document are gone, the cell cannot keep the content of its
+    later Versions. A `run` that would keep one raises `RuntimeError`, and saves nothing
+    more of its Source until `keeps` leaves out this Document. If all contents of the
+    Document had been destroyed, `unreadable` does not have it, and only the `run` shows
+    that its files are gone.
+- It refuses a `content` if `cell.json`, the log, `wrapped-keys.jsonl` or an inventory
+  is missing or damaged. It also refuses one with a damaged `changing`, the file that a
+  killed program leaves. Use another copy then. Two kinds of damage are no reason to
+  refuse: a line of the log whose records the exports have, and a line of
+  `wrapped-keys.jsonl` after the first. That line is the key of one content, and the
+  Version is in `unreadable` then.
+- It refuses a `content` that lacks a file of the exports, because it is older. If you
+  have no newer copy, remove the last export from a copy of the series, and try again.
+  What only that export has is then lost.
+- It cannot see that the end of the log is missing. That looks like an older copy. So
+  compare `records` with the number that you expect.
+- If it raises an error, the database is as it was, and you can call it again. If you
+  interrupt it at the very end, the cell can be complete. A second call then raises
+  `DuplicateSchema`, and you can open the store.
+
+After it:
+
+- **Write an export, and make a new backup.** The first write removes every other master
+  key of the cell from `keys`. If `content` still had the key of a content that was
+  destroyed, the restore has made a new master key. Your old copies of `content` and of
+  the master key can still open what was destroyed. So remove them when the new backup
+  is complete.
+- Remove `keys` from the old computer.
+- The store knows only the exports of the series that you gave. For another series,
+  start in a new directory. `exports_with` does not name the exports of the other
+  series, so look for them yourself after a `destroy`.
+- The next run of each connector reads its whole source, and writes what the cell does
+  not have. Give the connector exactly the same `account` as before. With another one,
+  the cell gets every record of the source a second time, and cannot remove them. A
+  reader sees no Document of a Source before that run is complete.
+
+[Decision 0007](../docs/decisions/0007-restore.md) has the reasons. On a laptop
+that did other work too, a restore of 20,005 records took 4 to 12 seconds, and one of
+10,006 records with 5,000 small contents 6 to 7 seconds. With 8,000 transactions of one
+record each after the last export, it took 1 to 2 seconds.
 
 ## What the store guarantees
 
@@ -263,9 +397,9 @@ account and the path can see whether the cell keeps that file.
   a Person or `withdrawn` on a Version.
 - **An export has every record that the cell had when it began.** A record that
   another program writes while the files are written is in the next export. The
-  store continues only a series whose last export it wrote itself. So after the
-  database is restored from a backup, it refuses a directory whose last export is
-  newer than the backup.
+  store continues only a series whose last export it wrote itself, or was restored
+  from. So after a backup of the database is put back, it refuses a directory whose
+  last export is newer than the backup.
 - **Times are those of the clock.** A record and an export get the time of the
   computer's clock, also if it went back. `mekoria validate` then gives the note
   `time-order`, and the export is still valid. Several computers that write to one
@@ -280,7 +414,7 @@ account and the path can see whether the cell keeps that file.
   writes finishes the work and writes the Tombstone.
 - **A destruction is refused if another key is damaged.** `destroy` encrypts the keys
   of all the other contents again, and cannot do that with a damaged one. Put this
-  key back from a backup of the database, or destroy its content too.
+  key back from `content/wrapped-keys.jsonl`, or destroy its content in the same call.
 - **A reader sees a Document only by the access list that its source gave last,** by
   the principals that the app gives. That list is as old as the start of the last
   run that read all of the Source, at most, by the clock of the database. A Document

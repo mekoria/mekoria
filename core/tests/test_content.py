@@ -38,9 +38,11 @@ from mekoria.models import (
     Fingerprint,
     Labels,
     Policy,
+    Record,
     Referenced,
     Tombstone,
     Version,
+    read_record,
 )
 from mekoria.sdk import Draft, make_drafts
 from mekoria.sdk.fs import FsConnector
@@ -111,7 +113,7 @@ def check_content(store: Store, directory: Path) -> dict[str, bytes]:
     `content` say, and return the content that can be read, by the id of the Version.
 
     The versions of an object are in the order of the pointer records, and each file
-    is named `content`.
+    is named `content`. The log has every record.
     """
     content = directory / "content"
     records = list(store.records())
@@ -167,16 +169,31 @@ def check_content(store: Store, directory: Path) -> dict[str, bytes]:
     left = [path for path in (content / "work").rglob("*") if path.is_file()]
     assert [path for path in left if path.name not in HIDDEN] == []
 
+    vault = store._kept_content()
+    copies = dict(vault.files.saved_key_lines())
+    assert not expected or vault.files.saved_keys() == vault._current_keys()
+    assert records_in_log(vault) == records
     readable = {}
     for versions in expected.values():
         for target, pointer, _ in versions:
             if target in destroyed:
                 with pytest.raises(ContentUnavailable, match="intentionally destroyed"):
                     store.read_content(target)
+                assert target not in copies
             else:
                 readable[target] = store.read_content(target)
                 assert sha512(readable[target]) == pointer.digest
+                assert copies[target] == vault.find(target).wrapped
     return readable
+
+
+def records_in_log(vault: Vault) -> list[Record]:
+    key = vault.records_key()
+    return [
+        read_record(body)
+        for one, _ in vault.files.logged(0)
+        for body in key.unseal(one.sealed)
+    ]
 
 
 def contents_of(series: Series) -> dict[str, bytes]:
@@ -567,16 +584,22 @@ def test_a_stored_file_that_is_damaged(damage, keeping, tmp_path):
     assert [path.name for path in (tmp_path / "exports").iterdir()] == [".lock"]
 
 
-def test_a_stored_file_with_other_bytes(keeping, tmp_path):
-    """It has the right key, so only the digest in the record shows it."""
-    [one] = keep(keeping, b"one")
-    vault = keeping._vault
-    kept = vault.find(one.id)
-    key = vault._keys.open(kept.master_key_id).unwrap(one.id, kept.wrapped)
-    with open(stored_file(keeping, one, tmp_path), "wb") as file:
+def store_other_bytes(store: Store, version: Version, directory: Path) -> None:
+    """Replace a stored file with one that has the right key."""
+    vault = store._kept_content()
+    kept = vault.find(version.id)
+    assert kept is not None and kept.master_key_id and kept.wrapped
+    key = vault.keys.open(kept.master_key_id).unwrap(version.id, kept.wrapped)
+    with open(stored_file(store, version, directory), "wb") as file:
         sealer = Sealer(file, key)
-        sealer.write(b"two")
+        sealer.write(b"other bytes")
         sealer.finish()
+
+
+def test_a_stored_file_with_other_bytes(keeping, tmp_path):
+    """Only the digest in the record shows it."""
+    [one] = keep(keeping, b"one")
+    store_other_bytes(keeping, one, tmp_path)
 
     with pytest.raises(ContentUnavailable, match="is corrupt$"):
         keeping.read_content(one.id)
@@ -907,7 +930,7 @@ def test_a_database_that_is_older_than_the_files(
     files = files_in(tmp_path / "content")
 
     with Store(old, **directories(tmp_path)) as restored:
-        with pytest.raises(RuntimeError, match="restore the two from the same backup"):
+        with pytest.raises(RuntimeError, match="the database is from an older backup"):
             restored.append([FILE])
         assert restored.read_content(one.id) == b"one"
     assert files_in(tmp_path / "content") == files
@@ -917,6 +940,31 @@ def test_a_database_that_is_older_than_the_files(
     with Store(app, **directories(tmp_path)) as new:
         new.append([FILE])
         assert check_content(new, tmp_path) == expected
+
+
+@pytest.mark.parametrize("is_last", [False, True])
+def test_a_database_from_before_the_directory_was_made(
+    is_last, store, app, backup, tmp_path
+):
+    """There is no content yet, and the log has a record that the database lacks. The
+    cell got it after it had the directory, or it was the last one before that."""
+    store.append([SHARE])
+    store.close()
+    old = backup()
+    if is_last:
+        with Store(app) as new:
+            new.append([SOMEONE])
+    with Store(app, **directories(tmp_path)) as new:
+        if not is_last:
+            new.append([SOMEONE])
+        records = list(new.records())
+    files = files_in(tmp_path)
+
+    with pytest.raises(RuntimeError, match="the database is from an older backup"):
+        Store(old, **directories(tmp_path))
+    assert files_in(tmp_path) == files
+    with Store(app, **directories(tmp_path)) as new:
+        assert records_in_log(new._vault) == records
 
 
 def test_an_older_database_does_not_finish_a_destruction(
@@ -937,7 +985,7 @@ def test_an_older_database_does_not_finish_a_destruction(
 
     keys = tmp_path / "old" / "keys"
     with Store(old, content=tmp_path / "content", keys=keys) as restored:
-        with pytest.raises(RuntimeError, match="restore the two from the same backup"):
+        with pytest.raises(RuntimeError, match="the database is from an older backup"):
             restored.append([FILE])
     assert files_in(tmp_path) == files
     assert len(master_keys(tmp_path / "old")) == 2
@@ -1006,10 +1054,10 @@ def test_a_content_that_is_destroyed(keeping, owner, tmp_path):
         owner.execute("SELECT version_id::text, wrapped FROM mekoria.content_key")
     )
     assert set(rows) == {one.id, three.id}
-    # The copy of the keys is for an older backup of the database.
-    [copy] = (tmp_path / "content" / "wrapped-keys").iterdir()
-    assert copy.stem == new
-    lines = [json.loads(line) for line in copy.read_bytes().splitlines()]
+    # The copy of the keys is for a restore.
+    copy = tmp_path / "content" / "wrapped-keys.jsonl"
+    first, *lines = [json.loads(line) for line in copy.read_bytes().splitlines()]
+    assert first["master_key_id"] == new
     assert {
         line["version_id"]: bytes.fromhex(line["wrapped"]) for line in lines
     } == rows
@@ -1019,6 +1067,50 @@ def test_a_content_that_is_destroyed(keeping, owner, tmp_path):
     series = read(tmp_path / "exports")
     assert contents_of(series) == {one.id: b"one", three.id: b"three"}
     assert contents_of(read(tmp_path / "new")) == contents_of(series)
+
+
+def test_the_exports_with_a_content_that_was_embedded_later(keeping, tmp_path):
+    keeping.append([FILE, draft := version(FILE, data=b"later")])
+    keeping.export(tmp_path / "exports")
+    keeping.embed(draft.id, b"later", actor_id=SOMEONE.id)
+    second = keeping.export(tmp_path / "exports")
+    assert keeping.exports_with([draft.id]) == [second.path.name]
+
+
+def test_the_exports_that_still_have_a_content(keeping, tmp_path):
+    def export(name: str, **options) -> str:
+        return keeping.export(tmp_path / name, **options).path.name
+
+    [one] = keep(keeping, b"one")
+    first = export("a")
+    export("records only", content=False)
+    [two] = keep(keeping, b"two")
+    second = export("a")
+    both = export("b")
+    keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
+    export("a")
+    after = export("c")
+
+    def having(*versions: Version) -> set[str]:
+        """Read the exports themselves."""
+        found = set()
+        for name in "abc":
+            series = read(tmp_path / name)
+            for wanted in versions:
+                path = series.content_path(
+                    next(one for one in series.records(Version) if one == wanted)
+                )
+                if path is not None and path.exists():
+                    found |= {one for one in path.parts if one in known}
+        return found
+
+    known = {first, second, both, after}
+    assert keeping.exports_with([one.id]) == [first, both]
+    assert keeping.exports_with([two.id]) == [second, both, after]
+    assert keeping.exports_with([one.id, two.id]) == [first, second, both, after]
+    assert having(one) == {first, both}
+    assert having(two) == {second, both, after}
+    assert keeping.exports_with([ids.uuid7()]) == keeping.exports_with([]) == []
 
 
 def test_a_key_that_the_database_leaves_out(keeping, owner, tmp_path):
@@ -1154,8 +1246,6 @@ def test_more_keys_than_one_page(keeping, tmp_path, monkeypatch):
         policy=REQUEST,
     )
     assert check_content(keeping, tmp_path) == {}
-    copies = (tmp_path / "content" / "wrapped-keys").iterdir()
-    assert [path.stem for path in copies] == master_keys(tmp_path)
     [last] = keep(keeping, b"after")
     assert check_content(keeping, tmp_path) == {last.id: b"after"}
 
@@ -1590,7 +1680,7 @@ def test_a_process_that_is_killed_while_it_destroys_content(
 
         was_killed = killed_at(tmp_path, number, work)
         is_destroyed = keeping._vault.find(one.id).is_destroyed
-        current = keeping._vault._master_key_id()
+        current, _ = keeping._vault._current_keys()
         has_others = master_keys(tmp_path) != [current]
         is_written = isinstance(list(keeping.records())[-1], Tombstone)
         states.add((is_destroyed, has_others, is_written))
@@ -2433,17 +2523,21 @@ def test_the_order_in_which_files_reach_the_disk(app, tmp_path, monkeypatch):
     with Store(app, **directories(tmp_path)) as store:
         check(content, keys)
         store.append([SHARE, SOMEONE])
+        # The log says that a content is there, and what its key is.
+        check_first(ContentStore, "add", content / "ocfl", after=True)
         # The database has the records after this one.
-        check_first(ContentStore, "add", content, keys, after=True)
+        check_first(ContentStore, "log", content, keys, after=True)
         check_first(KeyDirectory, "destroy_others", content, keys)
         [one, _] = keep(store, b"one", b"two")
-        assert steps == ["rename", "add"]
+        assert steps == ["rename", "add", "log"]
         keep(store, b"three")
         keep(store, b"of another file", name="b.txt")
-        assert steps == ["rename", "add"] * 3
+        assert steps == ["rename", "add", "log"] * 3
         store.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
-        assert steps[6:] == ["destroy_others"]
+        # The transaction ends with the log again, which has the Tombstone already.
+        assert steps[9:] == ["log", "destroy_others", "log"]
         check(keys)
+        steps.clear()
 
         # What a killed writer left is removed before the note about it.
         check_first(ContentStore, "cut", content / "ocfl", after=True)
@@ -2454,7 +2548,11 @@ def test_the_order_in_which_files_reach_the_disk(app, tmp_path, monkeypatch):
                 with pytest.raises(ConnectionError):
                     keep(store, b"not written", name=name)
             store.append([person(SHARE, ids.uuid7())])
-        assert steps[7:] == ["rename", "add", "cut"] * 2
+        # A new object is moved away as a whole.
+        assert steps == [
+            *("rename", "add", "cut", "log"),
+            *("rename", "add", "cut", "log"),
+        ]
 
 
 # All together
