@@ -66,33 +66,35 @@ one of these.
 | FR1 | Keep what the cell learned, in an order, so that a later change to any of it can be noticed. | DP1: eight types of records, each with a position in one record tree (spec 2 to 5, [0002](decisions/0002-record-tree.md)) | CN1, CN2 | works |
 | FR2 | Learn from the sources which versions exist, and what people did with them. | DP2: connectors that say what they found, and one SDK that makes the records (`mekoria.sdk`) | CN1 | versions in a folder only |
 | FR3 | Keep the bytes of the versions that matter. | DP3: an OCFL store in which each content has a key of its own (spec 7.5) | CN1, CN8 | works on a local disk |
-| FR4 | Destroy the bytes of a version, only when that is allowed, and say so. | DP4: a new master key for all the other contents, and a Tombstone ([0005](decisions/0005-content-keys.md)) | CN8 | works for the store, not for its exports |
+| FR4 | Destroy the bytes that the cell keeps of a version, only when that is allowed, and say so. | DP4: a new master key for all the other contents, and a Tombstone ([0005](decisions/0005-content-keys.md)) | CN8 | works for the store; a person removes the exports and the backups that have the file |
 | FR5 | Give all of it, or a part, to someone in a form that they can read without Mekoria. | DP5: exports, which are BagIt bags with JSON Lines and OCFL (spec 6 and 7) | CN2, CN4, CN6 | works from Python; there is no command |
 | FR6 | Let that person check it without trusting the one who gave it. | DP6: a validator that reads exports only, and checkpoints that the reader keeps elsewhere (spec 8 and 3.6) | CN2 | works; a checkpoint is not signed |
 | FR7 | Say which version was sent, and why. | DP7: rules that connect versions with events, and questions to a person for the rest | CN1 | not built |
 | FR8 | Show each person only what the sources let them see. | DP8: the access list that each source gave last, kept by the store, and row-level security for the role of the readers ([0006](decisions/0006-access-lists.md)) | CN9 | works in the store; no connector gives access lists, and no app gives principals |
 | FR9 | Change the software only when the customer decides, and show which public source it was built from. | DP9: releases that the customer pulls, with an attestation ([releasing](releasing.md)) | CN7 | the Python package only |
-| FR10 | Continue a cell from a copy of it. | none | CN6, CN10 | open |
+| FR10 | Continue a cell from a copy of it. | DP10: a series of exports, and a copy of the directory of the content, which also has the keys and a log of every record ([0007](decisions/0007-restore.md)) | CN6, CN10 | works from Python; there is no command, and nothing makes the copies |
 | FR11 | Take back a claim that was wrong. | DP11: the label `withdrawn`, which only a `relabeled` Event gives, and only to an Edge, a Decision or an Event (spec [3.4](../spec/spec.md#34-labels)) | CN1, CN2 | works in the format and the store |
 
 ### Matrix
 
-| | DP1 records | DP2 connectors | DP3 content | DP4 destruction | DP5 exports | DP6 validator | DP11 withdrawn | DP7 answers | DP8 access | DP9 releases |
-|---|---|---|---|---|---|---|---|---|---|---|
-| FR1 keep | X | | | | | | | | | |
-| FR2 learn | x | X | | | | | | | | |
-| FR3 bytes | x | x | X | | | | | | | |
-| FR4 destroy | x | | x | X | (x) | | | | | |
-| FR5 give | x | | x | x | X | | | | | |
-| FR6 check | x | | | | x | X | | | | |
-| FR11 take back | x | | | | x | | X | | | |
-| FR7 answer | x | x | x | | | | x | X | | |
-| FR8 show | x | x | x | | x | | | x | X | |
-| FR9 change | | | | | | | | | | X |
+| | DP1 records | DP2 connectors | DP3 content | DP4 destruction | DP5 exports | DP6 validator | DP10 copies | DP11 withdrawn | DP7 answers | DP8 access | DP9 releases |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| FR1 keep | X | | | | | | | | | | |
+| FR2 learn | x | X | | | | | | | | | |
+| FR3 bytes | x | x | X | | | | | | | | |
+| FR4 destroy | x | | x | X | (x) | | (x) | | | | |
+| FR5 give | x | | x | x | X | | | | | | |
+| FR6 check | x | | | | x | X | (x) | | | | |
+| FR10 continue | x | x | x | x | x | x | X | | | | |
+| FR11 take back | x | | | | x | | x | X | | | |
+| FR7 answer | x | x | x | | | | | x | X | | |
+| FR8 show | x | x | x | | x | | | | x | X | |
+| FR9 change | | | | | | | | | | | X |
 
-The design has one coupling, and is decoupled apart from it. FR11 comes before FR7,
-because DP7 reads the label of DP11. The row FR7 is what we expect, because DP7 does
-not exist yet. FR10 is not in the matrix: see [Open points](#open-points).
+The design has three couplings, and is decoupled apart from them. FR10 comes after FR6,
+because a restore takes only exports that the validator calls valid. FR11 comes before
+FR7, because DP7 reads the label of DP11. The row FR7 is what we expect, because DP7
+does not exist yet.
 
 - **The column DP1** is the widest one. Every part reads or writes records, so a
   change to the format can reach all of them. This follows from C3.
@@ -102,6 +104,20 @@ not exist yet. FR10 is not in the matrix: see [Open points](#open-points).
   the same key. Two versions with the same bytes are therefore stored twice.
 - **FR5 and DP4.** An export leaves out the content that was destroyed, and no
   content is destroyed while an export reads it.
+- **The row FR10** has a mark for every DP before it. A change to any of them can make
+  a cell that cannot go on from its copies. So test a restore after such a change.
+- **FR10 and DP2.** No copy has the cursors, so each connector reads its source from the
+  start after a restore. It finds again what the cell wrote after the last copy, if the
+  source still has it.
+- **FR10 and DP4.** A destruction makes every older copy of the keys useless. So a copy
+  of the content must be made again after each one.
+- **FR11 and DP10.** A restore has what the last copy has. If a claim was taken back
+  since then, it is there again, with no label.
+- **FR8 and DP10.** After a restore, a person sees no Document of a Source until a run
+  has read all of it. Nobody sees more than the source allows, so FR8 has no mark in
+  this column. But no copy has the maximum age of a list. If that was less than 24
+  hours, and the person who restores the cell does not give it again, a list counts for
+  up to 24 hours.
 - **FR11 and DP5.** A filtered export keeps each `relabeled` Event with its target
   (spec [6.3](../spec/spec.md#63-scope)), so its reader also sees that a claim was
   taken back.
@@ -119,13 +135,35 @@ not exist yet. FR10 is not in the matrix: see [Open points](#open-points).
   gives a version again when its list changes. A connector that does not do this
   keeps old lists in force for as long as it runs.
 
-### The coupling
+### The couplings
+
+CN8 asks for the end of a file, and FR4 covers only the bytes that the cell keeps. The
+first two couplings are about the bytes that a person keeps for the cell.
 
 **An export keeps what was destroyed later (FR4 and DP5).** An export is not
 encrypted, and cannot change. The exports with content that the cell wrote before a
-destruction still have the file, and a series needs all of its exports. So FR4 is
-satisfied only when someone starts a new series after the destruction and removes the
-old one. The store does not say which exports have the file.
+destruction still have the file, and a series needs all of its exports. So while the
+cell keeps such exports, FR4 is satisfied only when someone starts a new series after
+the destruction and removes the old one. The store names the exports that can have the
+file (`exports_with`).
+
+A cell does not need to keep them. DP10 needs only exports without content, which a
+destruction does not change. An export with content is then for the person who gets it.
+
+**A backup keeps what was destroyed later (FR4 and DP10).** A copy of the content from
+before a destruction has the file and its key, and the copy of the old master key opens
+it. A restore from the two brings the content back, with no Tombstone. It also lacks a
+hold that was set since, so the cell can then destroy what the hold covers. FR4 is
+satisfied only when a person has replaced both copies after the destruction. The store
+cannot do this, because it does not know where the copies are.
+
+**A restore can contradict an export that someone has (FR6 and DP10).** The cell goes on
+from one series and a copy of the content. A record that only another series has is
+lost, and its position gets another record. The validator then says `invalid` for the
+new exports together with those of that series, and the checkpoint of their reader no
+longer fits. Nobody changed a record, but the reader cannot see that. FR6 is satisfied
+only when a person restores the cell from the series whose last export is the newest, or
+from a copy of the content that is at least as new.
 
 Version 0.2 of the spec removed two other couplings, of FR1 with DP3 and of FR1 with
 DP5: see [The format](#the-format).
@@ -179,7 +217,7 @@ Version 0.2 of the spec removed two couplings that this matrix had:
 
 ## The store
 
-The parts of FR1 to FR5 and of FR8 that `core/` satisfies:
+The parts of FR1 to FR5, of FR8 and of FR10 that `core/` satisfies:
 
 | | Part of | Requirement | Design parameter |
 |---|---|---|---|
@@ -198,27 +236,33 @@ The parts of FR1 to FR5 and of FR8 that `core/` satisfies:
 | S13 | FR5 | An export has every record that the cell had when it began, and fits the exports before it. | The end of the export is chosen under the lock for writers, and saved (`export`) |
 | S14 | FR8 | A person sees a Document only by the list that its source gave last, and only if that list is not older than the maximum age. | The list of the last version that the connector gave, written with each new Version and at the end of a run that read all; a time for each Source, saved with the cursor; and row-level security for the role of the readers (`_append`, `_end_run`, `may_read`, `Reader`) |
 | S15 | FR5 | An export of a filtered series adds no content that the first export of a new series with the same filter would leave out. | A question to the filter for each Version whose content the export would hold, for its Document and for its Source, and a refusal (`_refuse_hidden_content`) |
+| S16 | FR10 | The directory of the content has every record and every key that the database has, and no older database writes to it, except in the case that [0007](decisions/0007-restore.md) names. | An encrypted copy of each key, and an encrypted log with a line for each transaction, on the disk before the database commits; and a comparison of the end of the log and of the first line of that copy with the database before each write (`add_keys`, `log`, `repair`) |
+| S17 | FR10 | A new store has every record at its position, and each content or its Tombstone. | One transaction that takes the records from the exports, and the later ones and the keys from the directory of S16, and refuses what does not fit (`restore_store`) |
 
-| | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 | S14 | S15 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| S1 no change | X | | | | | | | | | | | | | | |
-| S2 order | x | X | | | | | | | | | | | | | |
-| S3 time | | | X | | | | | | | | | | | | |
-| S4 follows the spec | | x | | X | | | | | | | | | | | |
-| S5 change noticed | | x | | | X | | | | | | | | | | |
-| S6 nothing twice | | x | | | | X | | | | | | | | | |
-| S7 nothing left out | | | | | | x | X | | | | | | | | |
-| S8 secret | | | | | | | | X | | | | | | | |
-| S9 check without key | | | | | | | | x | X | | | | | | |
-| S10 both or none | | x | | | | | | x | x | X | | | | | |
-| S11 destroyed | | x | | | | | | x | | x | X | | (x) | | |
-| S12 held | | x | x | | | | | | | | | X | | | |
-| S13 complete | | x | | | x | | | x | x | | x | | X | | |
-| S14 by the source | | x | | | | x | x | x | | | x | | | X | |
-| S15 no hidden content | | | | x | | | | | | x | x | | x | | X |
+| | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 | S14 | S15 | S16 | S17 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| S1 no change | X | | | | | | | | | | | | | | | | |
+| S2 order | x | X | | | | | | | | | | | | | | | |
+| S3 time | | | X | | | | | | | | | | | | | | |
+| S4 follows the spec | | x | | X | | | | | | | | | | | | | |
+| S5 change noticed | | x | | | X | | | | | | | | | | | | |
+| S6 nothing twice | | x | | | | X | | | | | | | | | | | |
+| S7 nothing left out | | | | | | x | X | | | | | | | | | | |
+| S8 secret | | | | | | | | X | | | | | | | | | |
+| S9 check without key | | | | | | | | x | X | | | | | | | | |
+| S10 both or none | | x | | | | | | x | x | X | | | | | | | |
+| S11 destroyed | | x | | | | | | x | | x | X | | (x) | | | | (x) |
+| S12 held | | x | x | | | | | | | | | X | | | | | (x) |
+| S13 complete | | x | | | x | | | x | x | | x | | X | | | | |
+| S14 by the source | | x | | | | x | x | x | | | x | | | X | | | |
+| S15 no hidden content | | | | x | | | | | | x | x | | x | | X | | |
+| S16 log and keys | | x | | | x | | | x | | x | x | | | | | X | |
+| S17 made again | | x | | | x | | | x | x | x | x | | x | | | x | X |
 
-The mark above the diagonal is the coupling of FR4 and DP5: a destruction waits until
-an export with content has all its files.
+The marks above the diagonal are the two couplings of FR4. S11 and S13: a destruction
+waits until an export with content has all its files. S11 and S12 with S17: a store that
+was made again from an older copy has a content that was destroyed since, and lacks a
+hold that was set since.
 
 - **S14 and S6.** The id of a Document comes from the account and the id of the file
   in its source, so a run finds the list of a Document that the cell has, also when
@@ -236,6 +280,21 @@ an export with content has all its files.
 - **S15 and S13.** The check reads the records before the end of the export, which
   no store changes after it is chosen. So it runs after the lock for writers is
   released.
+- **S16 and S11.** A destruction puts the Tombstones into the log first, then saves the
+  keys, and then destroys the old master key. In every copy of the directory, a content
+  therefore has its key or its Tombstone. If a copy has both, the destruction was not
+  finished. The restore removes the key and changes the master key, so that the next
+  writer finishes it.
+- **S16 and S10.** The files come first, then the keys, then the line of the log, then
+  the commit. So what the log says is there. `repair` removes the line and the files of
+  a transaction that the database does not have.
+- **S16 and S5.** Each line has the hash of its last record. If the database has another
+  hash at that position, two stores went on with the cell.
+- **S17 and S10.** The log can have one transaction more than the database had, if the
+  program was killed right before the commit. The restore keeps it: its files and keys
+  are there.
+- **S17 and S9.** The restore compares the inventories with the log. A file that no
+  record explains stops it, unless a killed writer left it.
 
 - **The column S2** is the widest one here. While a store has the lock, nothing that
   it read can change: a name that a record refers to, an id that exists, a label, the
@@ -248,7 +307,8 @@ an export with content has all its files.
   A clock that is ahead ends a retention too early: see
   [What must go right outside the code](#what-must-go-right-outside-the-code).
 - **S11 and S10.** One place, `_finish`, finishes what a killed program left, for
-  both. It first removes files that have no record, and then finishes a destruction.
+  both. It first puts the Tombstones of a destruction into the tables and the log. Then
+  it removes files that have no record, saves the keys, and destroys the old master key.
   A store runs it before it writes and before it exports, so an export has the
   Tombstones of a destruction that a killed program began.
 
@@ -294,8 +354,11 @@ one.
 | DP | What must be so | What happens if not |
 |---|---|---|
 | S11 | No backup and no snapshot of the disk has an older master key. A person leaves the directory out of both, and replaces their own copy after each destruction. | Someone with the older key and an older copy of the database can read what was destroyed. |
-| DP4 | A person removes the exports that were written before the destruction. | The file is still there, not encrypted. |
-| S8 | Someone keeps a copy of the master key. | The stored content is lost with the disk. The exports with content are the only other copy. |
+| DP4 | A person removes the exports that still have the file. | It is still there, not encrypted. |
+| DP10 | A person copies the content, the master key and the exports to another computer often, and at once after each destruction. | What the cell wrote after the last copy is lost. A content that was destroyed since is there again, or if the old master key is gone, nobody can read any content of the old copy. |
+| DP10 | A person restores the cell from everything that is left: the newest copy of the content, and the series whose last export is the newest. | Records that someone has in an export are lost, and their positions get other records. |
+| S17 | Only one store goes on with the cell. | Two stores use the same positions for different records, and their exports do not fit each other. The code notices it only when someone gives one of them the directory or the exports of the other. |
+| S8 | Someone keeps a copy of the master key. | If it is lost, a cell that kept a file cannot be restored, also not its records alone. Only the exports still have the records, and those with content the files. |
 | E7 | The reader got a checkpoint from the cell before the question came up. | The export can be valid and still not be the cell's real history. The validator does not say that no checkpoint was given. |
 | S1 | No other software uses the role of the app, and no other role connects to the database. | It can add a row that is no valid record, or keep the lock for writers or that of a run. |
 | S3, S12 | The clock of each computer that writes to the cell is right. | A record, a Tombstone or an export has a wrong time. `mekoria validate` notes it (`time-order`) only where two times disagree with the order of the records. A clock that is ahead lets a retention policy destroy a content before its end. |
@@ -308,10 +371,14 @@ one.
 
 These come from the matrices and from a review of the design. None is decided.
 
-1. **FR10 has no DP.** A store whose database was restored from an older backup works,
-   and writes other records at positions that an older export has already. The
-   validator then says `invalid` for the two together, as it does for a forged one.
-   No code makes a store from an export, and decision 0001 promises import tools.
+1. **FR10 depends on a person who makes the copies.** Nothing exports at fixed times,
+   and nothing copies the exports and the content to another computer. A hold that was
+   set after the last copy is lost with the other records, and the restored store cannot
+   say so. If someone puts back an older backup of the database, a cell that keeps
+   content notices it before it writes, except in the case that
+   [0007](decisions/0007-restore.md) names. One that keeps none works, and writes other
+   records at positions that an older export has already. The validator then says
+   `invalid` for the two together, as it does for a forged one.
 2. **DP8 needs an access list that is up to date.** The store keeps the list that the
    connector gave last, and a run that reads all of the Source makes all its lists
    current. This holds only if the connector gives a version again when its list
