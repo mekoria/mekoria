@@ -62,10 +62,11 @@ class RecordFilter:
     description: str
     """What the filter leaves out, for a person to read. The manifest has it."""
     keeps: Callable[[Record, Labels], bool]
-    """Called once with each record and its effective labels at the time of the
-    export (section 3.4), which are not those of the record if an Event relabeled
-    it. It returns whether the export can hold the record, as True or False:
-    another value raises a TypeError."""
+    """Called with each record and its effective labels at the time of the export
+    (section 3.4), which are not those of the record if an Event relabeled it. It
+    returns whether the export can hold the record, as True or False: another value
+    raises a TypeError. It can be called more than once with a record, and must give
+    the same answer each time."""
 
 
 class _Pointer(NamedTuple):

@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import wraps
 from importlib.resources import files
 from pathlib import Path
@@ -21,17 +22,18 @@ from psycopg import IsolationLevel, sql
 from psycopg.pq import TransactionStatus
 
 from mekoria import ids
-from mekoria.errors import ContentUnavailable
 from mekoria.export import (
     Checkpoint,
-    ContentState,
     Export,
+    RecordFilter,
     Series,
     series_in,
     write_export,
 )
 from mekoria.export.series import Relabels
 from mekoria.models import (
+    AccessEntry,
+    Document,
     Embedded,
     Event,
     Fingerprint,
@@ -54,12 +56,19 @@ from mekoria.sdk import (
     read_content,
 )
 from mekoria.tree import Piece, leaf_hash, roots, to_text
-from mekoria.values import instant, sha512, timestamp
+from mekoria.values import instant, timestamp
 from mekoria_core.content import Staged
-from mekoria_core.sealing import Damaged
-from mekoria_core.vault import NewContent, Vault
+from mekoria_core.vault import NewContent, Vault, holding
 
-_TABLES_VERSION = 4
+_TABLES_VERSION = 5
+_SECURED = ("record", "content", "content_key")
+"""The tables with row-level security: what a reader sees of them depends on who
+reads."""
+_READABLE = ("cell", "content_store", *_SECURED)
+"""The tables that a reader may read."""
+_NOW_NS = "SELECT (extract(epoch FROM statement_timestamp()) * 1000000000)::bigint"
+"""What the clock of the database says, in nanoseconds since 1970. The access lists
+have its times, because the database compares them with its clock."""
 _WRITING = int.from_bytes(b"mekoria")
 """The key of the advisory lock that a transaction holds while it adds records or
 fixes the records that an export covers."""
@@ -69,13 +78,32 @@ _PAGE = 1000
 _BATCH = 200
 """How many records of a connector `run` collects before it writes them. It writes
 them in one transaction, after the next Version."""
+_PATIENCE = 2.0
+"""For how many seconds `run` waits for another run of its Source to end. The server
+can need a moment to see that a program was killed."""
+_LONGEST_PRINCIPAL = 2000
+"""How many bytes a principal of an access list can have. PostgreSQL refuses an entry
+of an index that has over 2,704 bytes after it was compressed."""
+
+type _Lists = Mapping[str, tuple[AccessEntry, ...] | None]
+"""The access lists of Documents, by the ids of these, as their source gave them. It is
+None if the source gave none."""
 
 
 def _connect(conninfo: str, **options: Any) -> psycopg.Connection:
     # Other encodings do not keep every text: that of PostgreSQL for SJIS writes a
     # yen sign as a backslash. This goes before the settings of the environment, of
     # the database and of the role.
-    return psycopg.connect(conninfo, client_encoding="UTF8", **options)
+    connection = psycopg.connect(conninfo, client_encoding="UTF8", **options)
+    try:
+        # Another role can make an operator in a schema such as `public`. If its types
+        # fit better, PostgreSQL takes it instead of its own, and it runs with the
+        # rights of the role that is connected.
+        connection.execute("SET search_path = pg_catalog, pg_temp")
+    except BaseException:
+        connection.close()
+        raise
+    return connection
 
 
 def _refuse_a_writer(connection: psycopg.Connection, role: str) -> None:
@@ -120,7 +148,135 @@ def _refuse_a_writer(connection: psycopg.Connection, role: str) -> None:
         raise ValueError(f"{message}, with the rights of: {rights}")
 
 
-def create_store(conninfo: str, *, app_role: str, cell_id: str | None = None) -> str:
+def _add_reader(connection: psycopg.Connection, role: str) -> None:
+    """Give a role what it needs to read as a person, and the policies that limit it."""
+    reader = sql.Identifier(role)
+    for permission in (
+        "USAGE ON SCHEMA mekoria",
+        "SELECT ON mekoria.cell, mekoria.content_store",
+        "SELECT ON mekoria.record, mekoria.content, mekoria.content_key",
+        "EXECUTE ON FUNCTION mekoria.may_read",
+    ):
+        connection.execute(
+            sql.SQL("GRANT {} TO {}").format(sql.SQL(permission), reader)
+        )
+    may_read = "mekoria.may_read(document_id, mekoria.principals())"
+    # A key is shown with its content, which this role sees with its own policy.
+    has_content = "version_id IN (SELECT c.version_id FROM mekoria.content AS c)"
+    for table, condition in (
+        ("record", may_read),
+        ("content", may_read),
+        ("content_key", has_content),
+    ):
+        connection.execute(
+            sql.SQL("CREATE POLICY reader ON {} FOR SELECT TO {} USING ({})").format(
+                sql.Identifier("mekoria", table), reader, sql.SQL(condition)
+            )
+        )
+
+
+def _refuse_a_wide_reader(connection: psycopg.Connection, role: str) -> None:
+    """Raise ValueError if a role can see more than the policy of the readers allows,
+    or change what it allows.
+
+    It can if row-level security is off for a table, if it is exempt from it, or if
+    another policy applies to it, as that of the app does. It can if it may read
+    another table of the cell, such as those of the access lists, or change any of
+    them: TRUNCATE, REFERENCES and triggers pass by row-level security. It can if it
+    may create objects in the schema, or owns one, or owns the schema or the database.
+    A role that can replicate reads the files of the database. A role that reaches the
+    files or the programs of the server, or that can create roles, can do all of that.
+    And a role can do what those can that it is a member of.
+
+    This does not find what the owner, or a superuser, opened to the role in another
+    way: a view or a function that reads the tables with the rights of its owner, or a
+    function of the server that reads files.
+    """
+    secured = [f"mekoria.{table}" for table in _SECURED]
+    readable = [f"mekoria.{table}" for table in _READABLE]
+    [(off,)] = connection.execute(
+        """
+        SELECT string_agg(oid::regclass::text, ', ' ORDER BY oid::regclass::text)
+        FROM pg_class WHERE oid = ANY(%s::regclass[]) AND NOT relrowsecurity
+        """,
+        [secured],
+    )
+    if off is not None:
+        raise ValueError(f"row-level security is off for {off}")
+    [(rights,)] = connection.execute(
+        """
+        SELECT string_agg(DISTINCT rolname, ', ' ORDER BY rolname)
+        FROM (
+            SELECT oid, rolname, rolsuper, rolbypassrls, rolcreaterole, rolreplication
+            FROM pg_roles
+            -- A policy for PUBLIC names the role 0. The functions that tell what a
+            -- role may do count what PUBLIC may do for every role.
+            UNION ALL SELECT 0, 'PUBLIC', false, false, false, false
+        ) AS roles
+        WHERE CASE oid WHEN 0 THEN true
+            ELSE pg_has_role(%(role)s::name, oid, 'MEMBER') END AND (
+            rolsuper
+            OR rolbypassrls
+            OR rolcreaterole
+            OR rolreplication
+            OR rolname IN (
+                'pg_execute_server_program',
+                'pg_read_server_files',
+                'pg_write_server_files'
+            )
+            OR oid IN (
+                SELECT unnest(polroles) FROM pg_policy
+                WHERE polrelid = ANY(%(secured)s::regclass[]) AND polname <> 'reader'
+                UNION ALL
+                SELECT relowner FROM pg_class
+                WHERE relnamespace = 'mekoria'::regnamespace
+                UNION ALL
+                SELECT proowner FROM pg_proc
+                WHERE pronamespace = 'mekoria'::regnamespace
+                UNION ALL
+                SELECT nspowner FROM pg_namespace WHERE nspname = 'mekoria'
+                UNION ALL
+                SELECT datdba FROM pg_database WHERE datname = current_database()
+            )
+            OR (oid <> 0 AND (
+                has_schema_privilege(oid, 'mekoria', 'CREATE')
+                OR EXISTS (
+                    SELECT FROM pg_class AS t
+                    WHERE t.relnamespace = 'mekoria'::regnamespace
+                    AND t.relkind IN ('r', 'p', 'v', 'm', 'f')
+                    AND (
+                        has_table_privilege(
+                            roles.oid,
+                            t.oid,
+                            'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'
+                        )
+                        OR has_any_column_privilege(
+                            roles.oid, t.oid, 'INSERT, UPDATE, REFERENCES'
+                        )
+                        OR (
+                            t.oid <> ALL(%(readable)s::regclass[])
+                            AND has_any_column_privilege(roles.oid, t.oid, 'SELECT')
+                        )
+                    )
+                )
+            ))
+        )
+        """,
+        {"secured": secured, "readable": readable, "role": role},
+    )
+    if rights is not None:
+        message = f"the role {role} can see more than its policy allows"
+        raise ValueError(f"{message}, with the rights of: {rights}")
+
+
+def create_store(
+    conninfo: str,
+    *,
+    app_role: str,
+    reader_role: str | None = None,
+    access_max_age: timedelta = timedelta(hours=24),
+    cell_id: str | None = None,
+) -> str:
     """Make the tables of a new cell in a database, and return the cell's id.
 
     conninfo is that of a role that can create a schema, and that then owns the
@@ -128,15 +284,26 @@ def create_store(conninfo: str, *, app_role: str, cell_id: str | None = None) ->
     connects with. It can read and add records, and cannot change or remove one.
     A new id is made if cell_id is None.
 
+    reader_role is the role that `Reader` connects with, if there is one. Row-level
+    security shows it a Document, its Versions, and the Events and Tombstones about
+    them, also an Event about such an Event, only if the access list that the source
+    gave last for the Document names the person who reads. It sees no other record. A
+    Document is hidden if its source gave no access list, or if no run of its Source
+    has read all that the connector gave for longer than access_max_age.
+
     Raises ValueError if cell_id is not a version 7 UUID, if the database does not
-    store text as UTF-8, or if app_role could change or remove a record, as the
-    owner of the tables or of the database could. Raises
+    store text as UTF-8, if app_role could change or remove a record, as the
+    owner of the tables or of the database could, if reader_role could see more
+    than its policy allows, or if access_max_age is not positive. Raises
     psycopg.errors.DuplicateSchema if the database has a cell already. Nothing is
     made then.
     """
     cell_id = ids.uuid7() if cell_id is None else cell_id
     if UUID(cell_id).version != 7 or str(UUID(cell_id)) != cell_id:
         raise ValueError(f"{cell_id} is not a version 7 UUID in its canonical form")
+    max_age_ns = access_max_age // timedelta(microseconds=1) * 1000
+    if max_age_ns <= 0:
+        raise ValueError(f"access_max_age is {access_max_age}, and must be positive")
     connection = _connect(conninfo)
     try:
         encoding = connection.info.parameter_status("server_encoding")
@@ -145,9 +312,13 @@ def create_store(conninfo: str, *, app_role: str, cell_id: str | None = None) ->
         tables = files("mekoria_core").joinpath("tables.sql").read_text("utf-8")
         connection.execute(tables.encode())
         connection.execute(
-            "INSERT INTO mekoria.cell (id, tables_version) VALUES (%s, %s)",
-            [cell_id, _TABLES_VERSION],
+            """
+            INSERT INTO mekoria.cell (id, tables_version, access_max_age_ns)
+            VALUES (%s, %s, %s)
+            """,
+            [cell_id, _TABLES_VERSION, max_age_ns],
         )
+        app = sql.Identifier(app_role)
         for permission in (
             "USAGE ON SCHEMA mekoria",
             "SELECT ON mekoria.cell",
@@ -155,13 +326,23 @@ def create_store(conninfo: str, *, app_role: str, cell_id: str | None = None) ->
             "SELECT, INSERT, UPDATE ON mekoria.connector_cursor",
             "SELECT, INSERT, UPDATE (master_key_id) ON mekoria.content_store",
             "SELECT, INSERT, DELETE ON mekoria.content_key, mekoria.destruction",
+            "SELECT, INSERT, UPDATE ON mekoria.access, mekoria.access_check",
+            "SELECT, INSERT, DELETE ON mekoria.access_entry",
         ):
             connection.execute(
-                sql.SQL("GRANT {} TO {}").format(
-                    sql.SQL(permission), sql.Identifier(app_role)
+                sql.SQL("GRANT {} TO {}").format(sql.SQL(permission), app)
+            )
+        for table in _SECURED:
+            connection.execute(
+                sql.SQL("CREATE POLICY app ON {} TO {} USING (true)").format(
+                    sql.Identifier("mekoria", table), app
                 )
             )
+        if reader_role is not None:
+            _add_reader(connection, reader_role)
         _refuse_a_writer(connection, app_role)
+        if reader_role is not None:
+            _refuse_a_wide_reader(connection, reader_role)
         connection.commit()
     finally:
         # This undoes the transaction if it was not committed. A rollback could wait for
@@ -276,6 +457,8 @@ class Store:
         self._process = os.getpid()
         self._running: set[object] = set()
         """One object for each method that runs now: see `_closing`."""
+        self._sources: set[str] = set()
+        """The ids of the Sources that this store runs now: see `_only_run`."""
         self._is_ending = False
         self._vault: Vault | None = None
         self._connection = _connect(conninfo, autocommit=True)
@@ -527,16 +710,26 @@ class Store:
         reader with the default limits could not read it; and RuntimeError if the
         database left one out, as a trigger can make it do, or if a store was killed
         while it kept content and the database is from an older backup than that.
+
+        This changes no access list that a `Reader` goes by, also if a Version has
+        `access`: only `run` does.
         """
         return self._append(drafts, {})
 
     def _append(
-        self, drafts: Iterable[Draft], staged: Mapping[str, Staged]
+        self,
+        drafts: Iterable[Draft],
+        staged: Mapping[str, Staged],
+        *,
+        run: tuple[str, _Lists] | None = None,
     ) -> list[Record]:
         """Write records, and put the contents of those that embed a Version into the
         content store.
 
-        staged has these contents by the id of the Version.
+        staged has these contents by the id of the Version. If a run gave the drafts,
+        run is the id of its Source and the last access list that it has for each
+        Document. The Documents of the new Versions get theirs in the same transaction,
+        so nobody sees a new Version by a list from before the run.
         """
         drafts = list(drafts)
         wanted = [UUID(draft.id) for draft in drafts]
@@ -577,6 +770,10 @@ class Store:
                     )
                     contents.append(one)
             self._insert(records)
+            if run is not None:
+                source_id, lists = run
+                documents = {one.document_id for one in versions.values()}
+                self._replace_lists(source_id, {one: lists[one] for one in documents})
             if contents:
                 self._kept_content().add(contents, size)
         return records
@@ -640,6 +837,19 @@ class Store:
             earlier[record.id] = body
 
     def _insert(self, records: list[Record]) -> None:
+        targets = [
+            UUID(record.target_id)
+            for record in records
+            if isinstance(record, Event | Tombstone)
+        ]
+        found = self._connection.execute(
+            "SELECT id, document_id FROM mekoria.record WHERE id = ANY(%s)", [targets]
+        )
+        documents: dict[str, str | None] = {
+            str(id): None if document is None else str(document)
+            for id, document in found
+        }
+        """The Document of each record that is a target, by its id."""
         rows = []
         for record in records:
             body = record.to_json()
@@ -647,12 +857,23 @@ class Store:
             read_record(body.encode("utf-8"))
             leaf = leaf_hash(record.to_dict())
             target = record.target_id if isinstance(record, Event | Tombstone) else None
-            rows.append((record.seq, record.id, record.type, body, leaf, target))
+            if isinstance(record, Document):
+                document = record.id
+            elif isinstance(record, Version):
+                document = record.document_id
+            else:
+                # A target comes before the record, in the table or in records.
+                document = None if target is None else documents[target]
+            documents[record.id] = document
+            rows.append(
+                (record.seq, record.id, record.type, body, leaf, target, document)
+            )
         with self._connection.cursor() as cursor:
             cursor.executemany(
                 """
-                INSERT INTO mekoria.record (seq, id, type, body, leaf_hash, target_id)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO mekoria.record
+                    (seq, id, type, body, leaf_hash, target_id, document_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 rows,
             )
@@ -683,11 +904,32 @@ class Store:
         batch, and only if no version was skipped: otherwise the next run gets the
         same cursor again.
 
+        A Source has one run at a time, also if several programs write to the cell.
+        Otherwise a run could put back an access list that its source has replaced, or
+        save a cursor that is past a change which another run undid. If another store
+        has a run of the Source, this waits for two seconds, and then raises
+        RuntimeError. If this store has one, as when `sync` calls this, it raises at
+        once.
+
+        The `access` of each version that the connector gives, new or not, becomes the
+        access list of its Document, which a `Reader` goes by. If the connector gives
+        several versions of a Document, the last one that it gives counts, also if it
+        is not the newest one; `access=None` leaves the Document with no list. A batch
+        that has a new Version also writes the last list that the connector has given
+        for its Document by then. After the last batch, the lists of all versions are
+        written. From then on, those of the Source count as those of the moment before
+        `sync` was called, also if a version was skipped. So a connector that gives
+        `access` must give a version again when the access list of its Document
+        changes. A run that fails changes only the lists of the Documents of the
+        Versions that it has written. A principal with the character U+0000 or with more
+        than 2,000 bytes is left out of the list.
+
         Raises what the connector and keeps raise; TypeError if `sync` returns
         something else than `FoundVersion` objects, or a cursor that is not a JSON
         value; ValueError if keeps is given and the store was opened without the
-        directories of the content; what `append` raises; and RuntimeError if an object
-        of the content does not have the versions that the database has for it.
+        directories of the content; what `append` raises; and RuntimeError if another
+        run of the Source goes on, or if an object of the content does not have the
+        versions that the database has for it.
         """
         vault = None if keeps is None else self._kept_content()
         staged: dict[str, Staged] = {}
@@ -707,7 +949,7 @@ class Store:
             return Embedded(digest=content.digest)
 
         def write(batch: list[Draft]) -> int:
-            written = self._append(batch, staged)
+            written = self._append(batch, staged, run=(source, lists))
             discard()
             return len(written)
 
@@ -718,32 +960,69 @@ class Store:
                 if vault is not None:
                     vault.files.discard(content)
 
+        lists: dict[str, tuple[AccessEntry, ...] | None] = {}
+        """The access list of each Document that the connector gave, by its id."""
+
+        def noting(found: Iterable[FoundVersion]) -> Iterator[FoundVersion]:
+            for one in found:
+                # make_drafts refuses anything else.
+                if isinstance(one, FoundVersion):
+                    lists[ids.document_id(source, one.document)] = one.access
+                yield one
+
         source = ids.source_id(self.cell_id, connector.kind, connector.account)
-        found, cursor = connector.sync(self._cursor(source))
-        text = cursor_text(cursor)
-        drafts = make_drafts(connector, source, found, holds=self._holds, keep=keep)
-        written, batch, skipped = 0, [], []
-        try:
-            for one in drafts:
-                if isinstance(one, Skipped):
-                    skipped.append(one)
-                    continue
-                batch.append(one)
-                if len(batch) >= _BATCH and one.model is Version:
-                    written += write(batch)
-                    batch = []
-            written += write(batch)
-        finally:
-            discard()
-        if not skipped:
-            self._connection.execute(
-                """
-                INSERT INTO mekoria.connector_cursor (source_id, value) VALUES (%s, %s)
-                ON CONFLICT (source_id) DO UPDATE SET value = excluded.value
-                """,
-                [source, text],
+        with self._only_run(source):
+            [began_ns] = self._one(_NOW_NS)
+            found, cursor = connector.sync(self._cursor(source))
+            text = cursor_text(cursor)
+            drafts = make_drafts(
+                connector, source, noting(found), holds=self._holds, keep=keep
             )
+            written, batch, skipped = 0, [], []
+            try:
+                for one in drafts:
+                    if isinstance(one, Skipped):
+                        skipped.append(one)
+                        continue
+                    batch.append(one)
+                    if len(batch) >= _BATCH and one.model is Version:
+                        written += write(batch)
+                        batch = []
+                written += write(batch)
+            finally:
+                discard()
+            self._end_run(source, began_ns, lists, None if skipped else text)
         return RunResult(written, tuple(skipped))
+
+    @contextmanager
+    def _only_run(self, source_id: str) -> Generator[None]:
+        """Let no other run of a Source go on meanwhile.
+
+        The lock belongs to the connection. If that is lost, another run can begin, and
+        this one cannot write any more.
+        """
+        message = f"another run of the Source {source_id} goes on"
+        # The database would give the lock to this connection a second time.
+        if source_id in self._sources:
+            raise RuntimeError(message)
+        # An id of version 5 is never one of the other keys: the digit of its version
+        # is in these 8 bytes, and they have another one there.
+        key = int.from_bytes(UUID(source_id).bytes[:8], signed=True)
+        end = time.monotonic() + _PATIENCE
+        while True:
+            with holding(
+                self._connection, key, "pg_try_advisory_lock", "pg_advisory_unlock"
+            ) as is_held:
+                if is_held:
+                    self._sources.add(source_id)
+                    try:
+                        yield
+                    finally:
+                        self._sources.discard(source_id)
+                    return
+            if time.monotonic() >= end:
+                raise RuntimeError(message)
+            time.sleep(0.05)
 
     def _holds(self, id: str) -> bool:
         return bool(self._types([UUID(id)]))
@@ -754,6 +1033,76 @@ class Store:
             [source_id],
         ).fetchone()
         return None if row is None else json.loads(row[0])
+
+    def _end_run(
+        self,
+        source_id: str,
+        began_ns: int,
+        lists: _Lists,
+        cursor: str | None,
+    ) -> None:
+        """Replace the access lists of Documents, note that those of their Source are
+        as of began_ns, and save the cursor if it is not None, all in one transaction.
+
+        began_ns is when the run began, by the clock of the database. It can be before
+        the time of the last run, if the clock went back.
+        """
+        with self._writing():
+            self._replace_lists(source_id, lists)
+            self._connection.execute(
+                """
+                INSERT INTO mekoria.access_check (source_id, checked_ns)
+                VALUES (%s, %s)
+                ON CONFLICT (source_id) DO UPDATE SET checked_ns = excluded.checked_ns
+                """,
+                [source_id, began_ns],
+            )
+            if cursor is not None:
+                self._connection.execute(
+                    """
+                    INSERT INTO mekoria.connector_cursor (source_id, value)
+                    VALUES (%s, %s)
+                    ON CONFLICT (source_id) DO UPDATE SET value = excluded.value
+                    """,
+                    [source_id, cursor],
+                )
+
+    def _replace_lists(self, source_id: str, lists: _Lists) -> None:
+        """Replace the access lists of Documents of a Source, in the transaction that is
+        open. A Document that has no record gets none: its versions were skipped."""
+        replaced = self._connection.execute(
+            """
+            INSERT INTO mekoria.access (document_id, source_id)
+            SELECT id, %s FROM mekoria.record
+            WHERE id = ANY(%s) AND type = 'document'
+            ON CONFLICT (document_id) DO UPDATE SET source_id = excluded.source_id
+            RETURNING document_id
+            """,
+            [source_id, [UUID(document) for document in lists]],
+        )
+        documents = [str(document) for [document] in replaced]
+        self._connection.execute(
+            "DELETE FROM mekoria.access_entry WHERE document_id = ANY(%s)",
+            [documents],
+        )
+        entries = {
+            (document, entry.principal_kind, principal)
+            for document in documents
+            for entry in lists[document] or ()
+            # PostgreSQL cannot store this character. To leave an entry out can hide the
+            # Document, and an error would stop every run of the Source.
+            if "\x00" not in (principal := entry.principal or "")
+            and len(principal.encode("utf-8")) <= _LONGEST_PRINCIPAL
+        }
+        with self._connection.cursor() as cursor:
+            cursor.executemany(
+                """
+                INSERT INTO mekoria.access_entry
+                    (document_id, principal_kind, principal)
+                VALUES (%s, %s, %s)
+                """,
+                sorted(entries),
+            )
 
     @_closing
     def embed(
@@ -808,27 +1157,7 @@ class Store:
         vault = self._kept_content()
         version = self._version(version_id)
         with vault.in_use():
-            kept = vault.find(version_id)
-            if kept is None:
-                is_fingerprint = isinstance(version.content, Fingerprint)
-                state = (
-                    ContentState.FINGERPRINT
-                    if is_fingerprint
-                    else ContentState.EXTERNAL
-                )
-                raise ContentUnavailable(version, state)
-            if kept.is_destroyed:
-                raise ContentUnavailable(version, ContentState.DESTROYED)
-            try:
-                with vault.open(kept) as file:
-                    data = file.read()
-            except FileNotFoundError:
-                raise ContentUnavailable(version, ContentState.MISSING) from None
-            except Damaged as error:
-                raise ContentUnavailable(version, ContentState.CORRUPT) from error
-        if sha512(data) != kept.pointer.digest:
-            raise ContentUnavailable(version, ContentState.CORRUPT)
-        return data
+            return vault.read(version, vault.find(version_id))
 
     @_closing
     def destroy(
@@ -845,8 +1174,8 @@ class Store:
         label with the policy's reference, and its `delete_after` must be over.
 
         This writes the keys of all the other contents again, so destroy many at once
-        if you can. On a laptop, 1,000,000 of them took 9 seconds. It waits for the
-        exports with content that are being written, and other stores wait for it.
+        if you can. On a laptop, 1,000,000 of them took 10 to 15 seconds. It waits for
+        the exports with content that are being written, and other stores wait for it.
 
         If the process is killed, either nothing is destroyed, or the next store that
         writes finishes it.
@@ -951,14 +1280,15 @@ class Store:
             raise ValueError(f"the cell has no Version {id}")
         return record
 
-    def _labels(self, record: Record) -> Labels:
-        """Return the effective labels of a record (section 3.4)."""
+    def _labels(self, record: Record, stop: int = 2**63 - 1) -> Labels:
+        """Return the effective labels of a record before position stop (section
+        3.4)."""
         rows = self._connection.execute(
             """
             SELECT body FROM mekoria.record
-            WHERE target_id = %s AND type = 'event' ORDER BY seq
+            WHERE target_id = %s AND type = 'event' AND seq < %s ORDER BY seq
             """,
-            [record.id],
+            [record.id, stop],
         )
         relabels = Relabels()
         for [body] in rows:
@@ -973,6 +1303,7 @@ class Store:
         directory: str | os.PathLike,
         *,
         content: bool | None = None,
+        filter: RecordFilter | None = None,
         check: bool = True,
     ) -> Export | None:
         """Write what is new as the next export of the series in a directory, and
@@ -989,6 +1320,22 @@ class Store:
         If content is None, an export is like those before it, and the first one has the
         content if the store was opened with its directories. A store that was opened
         without them exports only a cell that keeps no content, as it writes only then.
+
+        filter makes the exports filtered, as in `mekoria.export.write_export`: each
+        one holds the records that the filter keeps, asked with their labels at the
+        time of the export, and those that section 6.3 requires with them. Give the
+        same filter to every export of a series: the store compares the description,
+        and not what the filter keeps. A record that one export left out is in none of
+        the series.
+
+        A series goes on after a record of it was relabeled. The next export would hold
+        the content of a new Version of a Document of the series, and that of an older
+        Version which got an `embedded` Event. If the filter leaves out the Version, its
+        Document or its Source by then, this raises ValueError: start a new series in
+        another directory. That goes for contents only. A Version does not get the
+        labels of its Document (section 3.4). So if the Document is in the series, the
+        export has the record of each new Version that the filter keeps, also if the
+        filter leaves out the Document by then.
 
         Other stores can write meanwhile. The export has the records that the cell has
         when this begins, and its `created_at` is what the clock said then. A record
@@ -1009,26 +1356,42 @@ class Store:
 
         Raises BlockingIOError if another one is written there; ValueError if the last
         export in the directory is not one that this store wrote, if the hashes in
-        the store no longer give its root, if content is not what the series has, or if
-        the store was opened without the directories of the content and needs them;
-        RuntimeError if a new record does not have the hash that was saved with it, if a
-        stored content or its key is damaged, or if the database did not add the row of
-        the export; FileNotFoundError if a stored content is gone; and what `series_in`
-        and `write_export` raise.
+        the store no longer give its root, if content or filter is not what the series
+        has, if the export would hold the content of a Version and the filter leaves out
+        the Version, its Document or its Source, or if the store was opened without the
+        directories of the content and needs them; RuntimeError if a new record does not
+        have the hash that was saved with it, if a stored content or its key is damaged,
+        or if the database did not add the row of the export; FileNotFoundError if a
+        stored content is gone; and what `series_in`, `write_export` and filter raise.
 
         So this finds damage to the records, but not a change by someone who can also
-        change the saved hashes. It does not look at the records of earlier exports.
+        change the saved hashes. Without a filter, it does not read the records of
+        earlier exports. With one, it reads all of them, to tell which records the
+        series has.
         """
         directory = Path(directory).absolute()
+        if filter is not None and not isinstance(filter, RecordFilter):
+            raise TypeError(f"filter is a {type(filter).__name__}, not a RecordFilter")
         with series_in(directory) as series:
             has_content = self._vault is not None if content is None else content
             if series is not None:
                 self._refuse_another_series(series)
-                before = series.exports[-1].manifest.scope.content == "included"
+                scope = series.exports[-1].manifest.scope
+                before = scope.content == "included"
                 if content is not None and content != before:
                     has = "have" if before else "do not have"
                     raise ValueError(f"the exports in {directory} {has} the content")
                 has_content = before
+                if (filter is None) != (scope.filter is None):
+                    has = "do not have" if scope.filter is None else "have"
+                    raise ValueError(f"the exports in {directory} {has} a filter")
+                if (
+                    filter
+                    and scope.filter
+                    and filter.description != scope.filter.description
+                ):
+                    message = f"the exports in {directory} have another filter"
+                    raise ValueError(f"{message}: {scope.filter.description!r}")
             vault = self._kept_content() if has_content else None
             start = 0 if series is None else series.next_seq
             export_id = ids.uuid7()
@@ -1050,6 +1413,9 @@ class Store:
                     )
                     if added.rowcount != 1:
                         raise RuntimeError("the database did not add the export's row")
+                if filter and vault and series:
+                    # After the transaction, which keeps other stores from writing.
+                    self._refuse_hidden_content(series, filter, start, stop)
                 return write_export(
                     directory / export_id,
                     self._intact(start, stop),
@@ -1058,7 +1424,78 @@ class Store:
                     created_at=timestamp(now),
                     content=None if vault is None else self._open_content,
                     previous=series,
+                    filter=filter,
                     check=check,
+                )
+
+    def _refuse_hidden_content(
+        self, series: Series, filter: RecordFilter, start: int, stop: int
+    ) -> None:
+        """Raise ValueError if an export from position start to stop would hold a
+        content that the first export of a new series would leave out.
+
+        A new series has a Version only if the filter keeps the Version, its Document
+        and its Source (section 6.3). Those that this series holds already stay in it,
+        whatever the filter says of them now.
+        """
+        rows = self._connection.execute(
+            """
+            SELECT v.body, d.body FROM mekoria.content AS c
+            JOIN mekoria.record AS v ON v.id = c.version_id
+            JOIN mekoria.record AS d ON d.id = c.document_id
+            WHERE c.pointer_seq >= %(start)s AND c.pointer_seq < %(stop)s
+            AND NOT EXISTS (
+                SELECT FROM mekoria.record AS t
+                WHERE t.target_id = c.version_id AND t.type = 'tombstone'
+                AND t.seq < %(stop)s
+            )
+            ORDER BY c.pointer_seq
+            """,
+            {"start": start, "stop": stop},
+        ).fetchall()
+        answers: dict[str, bool] = {}
+
+        def is_kept(record: Record) -> bool:
+            if record.id not in answers:
+                answer = filter.keeps(record, self._labels(record, stop))
+                if not isinstance(answer, bool):
+                    given = type(answer).__name__
+                    message = f"the filter gave a {given}, not True or False"
+                    raise TypeError(f"{record.type} {record.id}: {message}")
+                answers[record.id] = answer
+            return answers[record.id]
+
+        sources: dict[str, Record | None] = {}
+        hidden: list[tuple[str, Record, Record]] = []
+        for bodies in rows:
+            version, document = (read_record(body.encode("utf-8")) for body in bodies)
+            assert isinstance(document, Document)
+            if document.source_id not in sources:
+                sources[document.source_id] = self._record(document.source_id)
+            source = sources[document.source_id]
+            assert source is not None, "a Document names its Source"
+            # Each one names the next one, which therefore has the lower `seq`.
+            chain = [version, document, source]
+            earlier = [one for one in chain if one.seq < start]
+            left_out = next((one for one in earlier if not is_kept(one)), None)
+            if left_out is not None and all(
+                is_kept(one) for one in chain if one.seq >= start
+            ):
+                hidden.append((earlier[0].id, left_out, version))
+        if not hidden:
+            return
+        # If an earlier export left out what the new ones belong to, this one leaves
+        # them out too.
+        wanted = {id for id, _, _ in hidden}
+        held = {one.id for one in series.records() if one.id in wanted}
+        for id, left_out, version in hidden:
+            if id in held:
+                name = f"{left_out.type.capitalize()} {left_out.id}"
+                message = f"{name} is in the series, and the filter leaves it out now"
+                raise ValueError(
+                    f"{message}. The export would hold the content of Version"
+                    f" {version.id} (section 6.3): start a new series in another"
+                    " directory"
                 )
 
     def _open_content(self, version: Version) -> BinaryIO:

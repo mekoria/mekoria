@@ -1,18 +1,24 @@
 """A connector of the SDK writes into the store what it found."""
 
 import os
+import threading
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
+import psycopg
 import pytest
-from conftest import CELL
+from conftest import CELL, conninfo
 from drafts import LONG_AGO, check_store
 
+from mekoria import ids
 from mekoria.models import Fingerprint, Version
-from mekoria.sdk import Connector, FoundVersion
+from mekoria.sdk import Connector, FoundVersion, make_drafts
 from mekoria.sdk.fs import FsConnector
 from mekoria.values import sha512
 from mekoria_core import Store
+
+SOURCE = ids.source_id(CELL, "fixed", "a")
 
 
 class Fixed(Connector):
@@ -216,14 +222,80 @@ def test_sync_changes_the_account(store):
     assert store.run(again).written == 0
 
 
-def test_two_runs_of_one_connector_at_the_same_time(store, app, tmp_path):
-    """The second one writes first what the first one has found."""
+def test_a_source_has_one_run_at_a_time(store, app, monkeypatch):
+    monkeypatch.setattr("mekoria_core.store._PATIENCE", 0)
+
+    class During(Fixed):
+        def sync(self, cursor: Any) -> tuple[Any, Any]:
+            with Store(app) as other:
+                for one in (other, store):
+                    with pytest.raises(RuntimeError, match="another run of the Source"):
+                        one.run(Fixed())
+                # Another Source can have a run meanwhile.
+                assert other.run(Fixed("b")).written == 1
+                assert store.run(Fixed("c")).written == 1
+            return super().sync(cursor)
+
+    connector = During()
+    connector.found = [found("a")]
+    assert store.run(connector).written == 3
+    broken = Fixed()
+    broken.cursor = (1, 2)
+    with pytest.raises(TypeError, match="not a JSON value"):
+        store.run(broken)
+    # Both have ended.
+    with Store(app) as other:
+        assert other.run(Fixed()).written == 0
+    assert connector.got == [None]
+
+
+@pytest.mark.parametrize("step", ["_cursor", "_end_run"])
+def test_a_run_has_its_source_from_the_first_step_to_the_last(
+    step, store, app, monkeypatch
+):
+    """Another run in between could save a list or a cursor that this one replaces."""
+    monkeypatch.setattr("mekoria_core.store._PATIENCE", 0)
+    whole, refused = getattr(store, step), []
+
+    def during(*arguments: Any) -> Any:
+        with Store(app) as other:
+            with pytest.raises(
+                RuntimeError, match="another run of the Source"
+            ) as error:
+                other.run(Fixed())
+            refused.append(error)
+        return whole(*arguments)
+
+    monkeypatch.setattr(store, step, during)
+    assert store.run(Fixed()).written == 1
+    assert len(refused) == 1
+
+
+def test_a_run_waits_for_the_lock_of_a_program_that_was_killed(store, server, database):
+    key = int.from_bytes(UUID(SOURCE).bytes[:8], signed=True)
+    with psycopg.connect(conninfo(server, database)) as other:
+        other.execute("SELECT pg_advisory_lock(%s)", [key])
+        timer = threading.Timer(0.3, other.close)
+        timer.start()
+        assert store.run(Fixed()).written == 1
+        assert other.closed
+        timer.join()
+
+
+def test_records_that_another_store_adds_during_a_run(store, app, tmp_path):
+    """It writes first what the run has found."""
+    inner = Fixed()
+    drafts = make_drafts(
+        inner,
+        SOURCE,
+        [found("a"), found("b")],
+        holds=lambda id: False,
+        keep=lambda one, document, version: Fingerprint(digest=sha512(b"a")),
+    )
 
     def some():
         with Store(app) as other:
-            inner = Fixed()
-            inner.found = [found("a"), found("b")]
-            assert other.run(inner).written == 5
+            assert len(other.append(one for one in drafts)) == 5
         yield found("a")
         yield found("c")
 

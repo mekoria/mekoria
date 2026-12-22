@@ -1,5 +1,6 @@
 -- The tables of one cell. create_store runs this file once, as the owner, and
--- then gives the role of the app only the permissions that it needs.
+-- then gives the roles of the app and of the readers only the permissions that
+-- they need, and the policies of row-level security.
 
 CREATE SCHEMA mekoria;
 
@@ -7,6 +8,9 @@ CREATE SCHEMA mekoria;
 CREATE TABLE mekoria.cell (
     id uuid NOT NULL,
     tables_version integer NOT NULL,
+    -- How old the access lists of a Source can be, in nanoseconds, before a reader
+    -- sees none of its Documents. Only the owner can change it.
+    access_max_age_ns bigint NOT NULL CHECK (access_max_age_ns > 0),
     is_only boolean PRIMARY KEY DEFAULT true CHECK (is_only)
 );
 
@@ -23,11 +27,17 @@ CREATE TABLE mekoria.record (
     leaf_hash bytea NOT NULL CHECK (octet_length(leaf_hash) = 64),
     -- The target of an Event or a Tombstone, to find those of a record.
     target_id uuid,
+    -- The Document that the record belongs to: a Document itself, the Document of
+    -- a Version, and that of the target of an Event or a Tombstone. NULL for the
+    -- other records. A reader sees a record only through its Document.
+    document_id uuid,
     -- A row needs the one before it, so the positions have no gap.
     previous_seq bigint GENERATED ALWAYS AS (NULLIF(seq, 0) - 1) STORED
         REFERENCES mekoria.record (seq)
 );
 CREATE INDEX ON mekoria.record (target_id, seq) WHERE target_id IS NOT NULL;
+CREATE INDEX ON mekoria.record (document_id) WHERE document_id IS NOT NULL;
+ALTER TABLE mekoria.record ENABLE ROW LEVEL SECURITY;
 
 -- Every export that the store began to write. The app can add a row, and cannot
 -- change or remove one.
@@ -70,6 +80,7 @@ CREATE TABLE mekoria.content (
     pointer_seq bigint NOT NULL UNIQUE REFERENCES mekoria.record (seq),
     PRIMARY KEY (document_id, number)
 );
+ALTER TABLE mekoria.content ENABLE ROW LEVEL SECURITY;
 
 -- The key of each content that was not destroyed, encrypted with the master key. A
 -- destruction writes all rows again for a new master key, and removes the old ones.
@@ -78,6 +89,7 @@ CREATE TABLE mekoria.content_key (
     master_key_id uuid NOT NULL,
     wrapped bytea NOT NULL
 );
+ALTER TABLE mekoria.content_key ENABLE ROW LEVEL SECURITY;
 
 -- A destruction of content that was begun and not finished: one row, or none. The
 -- next writer finishes it.
@@ -86,3 +98,69 @@ CREATE TABLE mekoria.destruction (
     tombstones text NOT NULL,
     is_only boolean PRIMARY KEY DEFAULT true CHECK (is_only)
 );
+
+-- The access list of each Document as its source gave it last. It is no record, and
+-- the app replaces it: the `access` of a Version says who could read the version
+-- when the record was written, and a source can change the list without a new
+-- version.
+CREATE TABLE mekoria.access (
+    document_id uuid PRIMARY KEY REFERENCES mekoria.record (id),
+    source_id uuid NOT NULL
+);
+
+-- The principals of each access list. A Document whose source gave no list has none.
+CREATE TABLE mekoria.access_entry (
+    document_id uuid NOT NULL REFERENCES mekoria.access (document_id),
+    principal_kind text NOT NULL
+        CHECK (principal_kind IN ('user', 'group', 'domain', 'anyone')),
+    -- The source's identifier of the principal, and '' for anyone.
+    principal text NOT NULL CHECK (principal_kind <> 'anyone' OR principal = ''),
+    PRIMARY KEY (document_id, principal_kind, principal)
+);
+
+-- When the last run of each Source began that read all that its connector gave, in
+-- nanoseconds since 1970, as the clock of the database said. The access lists of the
+-- Source are those of that time, because a connector gives a version again when its
+-- access list changes.
+CREATE TABLE mekoria.access_check (
+    source_id uuid PRIMARY KEY,
+    checked_ns bigint NOT NULL
+);
+
+-- The principals of the person who reads in this transaction, as the app set them
+-- with set_config: a JSON array of objects with the text fields source_id, kind and
+-- principal. NULL if the app set none.
+CREATE FUNCTION mekoria.principals() RETURNS jsonb
+    LANGUAGE sql STABLE
+    RETURN nullif(current_setting('mekoria.principals', true), '')::jsonb;
+
+-- Whether principals may read a Document by the access list that the cell has: the
+-- list has one of them, or `anyone`, and the lists of its Source are not older than
+-- the cell allows. If their time is in the future, the clock was wrong, and nobody
+-- knows how old they are. It reads the tables of the access lists, which a reader
+-- cannot read.
+CREATE FUNCTION mekoria.may_read(document uuid, principals jsonb) RETURNS boolean
+    LANGUAGE sql STABLE STRICT SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
+BEGIN ATOMIC
+    SELECT jsonb_typeof(principals) = 'array' AND EXISTS (
+        SELECT FROM mekoria.access AS a
+        JOIN mekoria.access_check AS c ON c.source_id = a.source_id
+        JOIN mekoria.access_entry AS e ON e.document_id = a.document_id
+        WHERE a.document_id = document
+        AND c.checked_ns >= extract(epoch FROM statement_timestamp()) * 1000000000
+            - (SELECT access_max_age_ns FROM mekoria.cell)
+        AND c.checked_ns <= extract(epoch FROM statement_timestamp()) * 1000000000
+        AND (
+            e.principal_kind = 'anyone'
+            OR EXISTS (
+                SELECT FROM jsonb_to_recordset(principals)
+                    AS p (source_id uuid, kind text, principal text)
+                WHERE p.source_id = a.source_id
+                AND p.kind = e.principal_kind
+                AND p.principal = e.principal
+            )
+        )
+    );
+END;
+REVOKE ALL ON FUNCTION mekoria.may_read FROM PUBLIC;

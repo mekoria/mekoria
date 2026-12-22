@@ -60,7 +60,15 @@ class FoundVersion:
     """The labels of the Version, if the source gives any."""
     access: tuple[models.AccessEntry, ...] | None = None
     """Who can read the version in the source, if the source reports it. An
-    entry cannot have a `person_id`: a connector cannot give a Person yet."""
+    entry cannot have a `person_id`: a connector cannot give a Person yet.
+
+    The store of `mekoria-core` takes it as the list of the document, also for a
+    version that the cell has, and shows the document only to the principals on it.
+    If a sync gives several versions of a document, the list of the last one that it
+    gives counts, also if that version is not the newest one. A connector that gives
+    lists must therefore give a version again, with the new list, when the list of its
+    document changes. The store keeps the list of a document that a sync no longer
+    gives."""
 
 
 @dataclass(frozen=True)

@@ -8,10 +8,11 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import psycopg
 import pytest
-from conftest import APP, CELL, OTHER, OWNER, conninfo
+from conftest import APP, CELL, OTHER, OWNER, READER, conninfo
 from drafts import (
     check_store,
     decision,
@@ -595,10 +596,10 @@ def test_a_record_that_the_database_leaves_out(store, owner):
     assert store.size() == 0
 
 
-def test_the_permissions_of_the_app(owner):
+def test_the_permissions_of_the_app_and_the_reader(owner):
     rows = owner.execute(
         """
-        SELECT name, privilege_type
+        SELECT coalesce(rolname, 'PUBLIC'), name, privilege_type
         FROM (
             SELECT relname, relacl FROM pg_class
             WHERE relnamespace = 'mekoria'::regnamespace
@@ -608,33 +609,87 @@ def test_the_permissions_of_the_app(owner):
             WHERE relnamespace = 'mekoria'::regnamespace
             UNION ALL
             SELECT nspname, nspacl FROM pg_namespace WHERE nspname = 'mekoria'
+            UNION ALL
+            SELECT proname || '()', coalesce(proacl, acldefault('f', proowner))
+            FROM pg_proc WHERE pronamespace = 'mekoria'::regnamespace
         ) AS of (name, acl), aclexplode(acl)
+        LEFT JOIN pg_roles ON pg_roles.oid = grantee
         WHERE grantee <> (SELECT oid FROM pg_roles WHERE rolname = %s)
         """,
         [OWNER],
     )
     assert set(rows) == {
-        ("mekoria", "USAGE"),
-        ("cell", "SELECT"),
-        ("record", "SELECT"),
-        ("record", "INSERT"),
-        ("export", "SELECT"),
-        ("export", "INSERT"),
-        ("connector_cursor", "SELECT"),
-        ("connector_cursor", "INSERT"),
-        ("connector_cursor", "UPDATE"),
-        ("content", "SELECT"),
-        ("content", "INSERT"),
-        ("content_store", "SELECT"),
-        ("content_store", "INSERT"),
-        ("content_store.master_key_id", "UPDATE"),
-        ("content_key", "SELECT"),
-        ("content_key", "INSERT"),
-        ("content_key", "DELETE"),
-        ("destruction", "SELECT"),
-        ("destruction", "INSERT"),
-        ("destruction", "DELETE"),
+        (APP, "mekoria", "USAGE"),
+        (APP, "cell", "SELECT"),
+        (APP, "record", "SELECT"),
+        (APP, "record", "INSERT"),
+        (APP, "export", "SELECT"),
+        (APP, "export", "INSERT"),
+        (APP, "connector_cursor", "SELECT"),
+        (APP, "connector_cursor", "INSERT"),
+        (APP, "connector_cursor", "UPDATE"),
+        (APP, "content", "SELECT"),
+        (APP, "content", "INSERT"),
+        (APP, "content_store", "SELECT"),
+        (APP, "content_store", "INSERT"),
+        (APP, "content_store.master_key_id", "UPDATE"),
+        (APP, "content_key", "SELECT"),
+        (APP, "content_key", "INSERT"),
+        (APP, "content_key", "DELETE"),
+        (APP, "destruction", "SELECT"),
+        (APP, "destruction", "INSERT"),
+        (APP, "destruction", "DELETE"),
+        (APP, "access", "SELECT"),
+        (APP, "access", "INSERT"),
+        (APP, "access", "UPDATE"),
+        (APP, "access_check", "SELECT"),
+        (APP, "access_check", "INSERT"),
+        (APP, "access_check", "UPDATE"),
+        (APP, "access_entry", "SELECT"),
+        (APP, "access_entry", "INSERT"),
+        (APP, "access_entry", "DELETE"),
+        (READER, "mekoria", "USAGE"),
+        (READER, "cell", "SELECT"),
+        (READER, "record", "SELECT"),
+        (READER, "content", "SELECT"),
+        (READER, "content_store", "SELECT"),
+        (READER, "content_key", "SELECT"),
+        (READER, "may_read()", "EXECUTE"),
+        # It gives the setting of the caller's own transaction.
+        ("PUBLIC", "principals()", "EXECUTE"),
     }
+
+
+def test_the_policies_of_row_level_security(owner):
+    rows = owner.execute(
+        """
+        SELECT polrelid::regclass::text, polname, polcmd, rolname,
+            pg_get_expr(polqual, polrelid)
+        FROM pg_policy, unnest(polroles) AS role JOIN pg_roles ON pg_roles.oid = role
+        """
+    )
+    may_read = "mekoria.may_read(document_id, mekoria.principals())"
+    assert sorted(rows) == [
+        ("mekoria.content", "app", "*", APP, "true"),
+        ("mekoria.content", "reader", "r", READER, may_read),
+        ("mekoria.content_key", "app", "*", APP, "true"),
+        (
+            "mekoria.content_key",
+            "reader",
+            "r",
+            READER,
+            "(version_id IN ( SELECT c.version_id\n   FROM mekoria.content c))",
+        ),
+        ("mekoria.record", "app", "*", APP, "true"),
+        ("mekoria.record", "reader", "r", READER, may_read),
+    ]
+    [(secured,)] = owner.execute(
+        """
+        SELECT array_agg(relname::text ORDER BY relname) FROM pg_class
+        WHERE relnamespace = 'mekoria'::regnamespace AND relrowsecurity
+        """
+    ).fetchall()
+    assert secured == ["content", "content_key", "record"]
 
 
 # What makes a role able to change or remove a record, for the role app.
@@ -737,7 +792,7 @@ def test_no_search_reads_the_whole_table(store, owner):
 
 def test_a_store_does_not_open_tables_of_another_version(owner, app):
     owner.execute("UPDATE mekoria.cell SET tables_version = 3")
-    with pytest.raises(ValueError, match="version 3, not 4"):
+    with pytest.raises(ValueError, match="version 3, not 5"):
         Store(app)
 
 
@@ -765,7 +820,11 @@ def test_a_database_has_one_cell(server, database, owner):
         create_store(conninfo(server, database), app_role=APP)
     with pytest.raises(errors.UniqueViolation):
         owner.execute(
-            "INSERT INTO mekoria.cell (id, tables_version) VALUES (%s, 1)", [CELL]
+            """
+            INSERT INTO mekoria.cell (id, tables_version, access_max_age_ns)
+            VALUES (%s, 1, 1)
+            """,
+            [CELL],
         )
 
 
@@ -777,6 +836,10 @@ def test_nothing_is_made_if_the_tables_cannot_be(server, new_database):
         (utf8, {"app_role": "nobody"}, errors.UndefinedObject),
         (utf8, {"app_role": "public"}, errors.UndefinedObject),
         (utf8, {"app_role": OWNER}, ValueError),
+        (utf8, {"app_role": APP, "reader_role": APP}, ValueError),
+        (utf8, {"app_role": APP, "reader_role": OWNER}, ValueError),
+        (utf8, {"app_role": APP, "reader_role": "nobody"}, errors.UndefinedObject),
+        (utf8, {"app_role": APP, "access_max_age": timedelta(0)}, ValueError),
         (utf8, {"app_role": APP, "cell_id": ids.uuid5(CELL, "x")}, ValueError),
         (utf8, {"app_role": APP, "cell_id": CELL.replace("d", "D")}, ValueError),
     ):

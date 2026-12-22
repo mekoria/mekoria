@@ -5,23 +5,30 @@ content of files in an encrypted directory. It writes both as exports, as versio
 0.2 of the [spec](../spec/) describes them.
 
 **Status:** the store works on one computer with Linux or macOS, with the content on
-a local disk. It cannot filter an export. There is no way yet to change the tables
-of an older version of this package: make a new store then. The triage core, the
-policy checks and the verification of update signatures are not implemented.
+a local disk. There is no way yet to change the tables of an older version of this
+package: make a new store then. No connector gives access lists yet, so a reader sees
+nothing. The triage core, the policy checks and the verification of update signatures
+are not implemented.
 
 ## Use
 
-Two roles of PostgreSQL take part. The owner owns the database and the tables, and
-is used only to make them. The app adds and reads records. Make both roles and the
-database first, such as with these statements:
+Three roles of PostgreSQL take part. The owner owns the database and the tables, and
+is used only to make them. The app adds and reads records. A reader reads them as
+one person may see them, and is needed only for that. Make the roles and the database
+first, such as with these statements:
 
 ```sql
 CREATE ROLE owner LOGIN;
 CREATE ROLE app LOGIN;
+CREATE ROLE reader LOGIN;
 CREATE DATABASE mekoria OWNER owner TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C';
 REVOKE CONNECT ON DATABASE mekoria FROM PUBLIC;
-GRANT CONNECT ON DATABASE mekoria TO app;
+GRANT CONNECT ON DATABASE mekoria TO app, reader;
 ```
+
+Connect to PostgreSQL directly. The store keeps its settings and its locks in the
+connection, so do not put a pooler in between that gives the connection to another
+program after each transaction, such as PgBouncer in the mode `transaction`.
 
 `create_store` then makes the tables, once:
 
@@ -29,7 +36,7 @@ GRANT CONNECT ON DATABASE mekoria TO app;
 from mekoria.sdk.fs import FsConnector
 from mekoria_core import Store, create_store
 
-create_store("dbname=mekoria user=owner", app_role="app")
+create_store("dbname=mekoria user=owner", app_role="app", reader_role="reader")
 
 with Store("dbname=mekoria user=app") as store:
     result = store.run(FsConnector("path/to/folder", account="sales-share"))
@@ -41,7 +48,12 @@ with Store("dbname=mekoria user=app") as store:
 ```
 
 - `run` takes any connector that is written with the SDK of the
-  [`mekoria` package](../python/). It writes only what the cell does not have.
+  [`mekoria` package](../python/). It writes only what the cell does not have. A
+  Source has one run at a time: a second one raises `RuntimeError`, after a wait of two
+  seconds if the first one is that of another store. The connection to the database
+  holds the lock. If a program is killed during a run, and it made another process with
+  fork that still runs, the Source has no other run until that process ends too. If a
+  computer dies during a run, it has none until the server ends the connection.
 - `append` writes records that do not come from a connector, such as a Decision.
   It takes a `Draft` for each one, and gives the record its `seq`, its `salt` and
   its `recorded_at`. To take back a wrong claim, such as an Edge that a rule wrote by
@@ -51,6 +63,19 @@ with Store("dbname=mekoria user=app") as store:
   before, so keep all of them there. If some are gone, give another directory: a new
   series starts there, with all the records. Check the exports with
   `mekoria validate`.
+- `export` with a `filter`, a `RecordFilter` of the `mekoria` package, leaves out the
+  records that the filter does not keep, such as those labelled `restricted`. Give
+  the same filter to each export of the directory. A record that one export left out
+  stays out of the series, also if its labels change later. Each Tombstone and each
+  `relabeled` or `embedded` Event about a record of the series is in the series too,
+  also if the filter does not keep it (spec [6.3](../spec/spec.md#63-scope)). If the
+  next export would hold the content of a Version, and the filter leaves out the
+  Version, its Document or its Source by then, `export` refuses: start a new series in
+  another directory. A Version does not get the labels of its Document (spec
+  [3.4](../spec/spec.md#34-labels)). So if a Document of the series is restricted
+  later, the series still gets the record of each new Version of it, if the store does
+  not keep the content. To leave that out too, relabel the Version before the next
+  export.
 - If one of these calls ends with `KeyboardInterrupt`, as after Ctrl-C in a notebook,
   it has closed the store, so open a new one. The call can have done its work before
   that. Make `run` and `export` again as before. If `export` then says that another run
@@ -99,6 +124,69 @@ with Store(
   Version. Do this too when you make a call again that Ctrl-C stopped.
 - An export of a store with content has the files as they were, not encrypted. All
   the exports in one directory have the content, or none has.
+
+### Readers
+
+`Reader` reads the records and the content as one person may see them in the sources.
+It connects as the reader role, and PostgreSQL decides with row-level security what
+it sees, so a query that leaves out a condition shows nothing more.
+
+```python
+from mekoria import ids
+from mekoria_core import Principal, Reader
+
+with Reader(
+    "dbname=mekoria user=reader", content="path/to/content", keys="path/to/keys"
+) as reader:
+    share = ids.source_id(reader.cell_id, "fs", "sales-share")
+    alice = [
+        Principal(share, "user", "alice@example.com"),
+        Principal(share, "group", "sales@example.com"),
+    ]
+    for record in reader.records(alice):
+        print(record.seq, record.type, record.id)
+```
+
+- A person sees a Document, its Versions, and the Events and Tombstones about them,
+  also an Event about such an Event, if the access list of the Document names one of
+  the person's principals, or `anyone`. The person sees no other record: no Source,
+  Person, Edge or Decision, and no Event about one of these.
+- The app gives the principals with each call: the person, their groups and their
+  domain, as each source names them. They are compared character for character.
+  PostgreSQL cannot check them. Row-level security stops a query that forgets the
+  access lists, and not an app that gives the wrong principals.
+- `run` keeps the access list of each Document: the one of the last version of the
+  Document that the connector gave in the run, new or not, also if it is not the
+  newest one. A version with no `access` leaves the Document with no list, and
+  nobody sees it. A new Version gets its list in the transaction that writes it, so
+  nobody sees it by a list from before the run. If the connector gives the Document
+  again after that, the later list counts once the run writes another new Version of
+  it, or else when the run ends. A run that fails changes only the lists of the
+  Documents of the Versions that it wrote, and the next run that reads all replaces
+  them. A principal with the character U+0000 or with more than 2,000 bytes is left
+  out of the list.
+- `append` changes no list, also if a Version has `access`. A person who can see the
+  Document also sees a Version that was appended.
+- A run that has read all that the connector gave makes the lists of its Source
+  current as of its start, also if it skipped a content. So a connector that gives
+  access lists must give a version again when the list of its Document changes.
+- If no run of a Source has read all for longer than `access_max_age` of
+  `create_store`, 24 hours by default, nobody sees its Documents. So a run must take
+  less time than that. Only the owner can change it:
+  `UPDATE mekoria.cell SET access_max_age_ns = …`. The clock of the database decides.
+  If it was ahead during a run and is right again, nobody sees the Documents of the
+  Source until the next run that reads all, or until the clock reaches the time that
+  it showed then. In the second case, the lists count as new from that moment, and a
+  person who lost access since can see a Document until they are too old.
+- A Document that the connector no longer gives keeps the list that it gave last,
+  also if the file was deleted in the source or the account can no longer reach it.
+  A connector cannot say yet that a file is gone.
+- The current lists are no records, and no export has them. The `access` of a
+  Version says who could read it when the record was written.
+- `read_content` returns the bytes of a Version that the person may see. The reader
+  role reads the key of a content only with its Version. The program that reads has
+  the master key and the directory of the content, and with them it can read every
+  content: row-level security limits the role, not the program.
 
 ### The directories and their backup
 
@@ -193,12 +281,32 @@ account and the path can see whether the cell keeps that file.
 - **A destruction is refused if another key is damaged.** `destroy` encrypts the keys
   of all the other contents again, and cannot do that with a damaged one. Put this
   key back from a backup of the database, or destroy its content too.
+- **A reader sees a Document only by the access list that its source gave last,** by
+  the principals that the app gives. That list is as old as the start of the last
+  run that read all of the Source, at most, by the clock of the database. A Document
+  is hidden if its source gave no access list, and if the lists of its Source are
+  older than the maximum age.
+- **`Reader` refuses these roles, which could see more or change what it sees:** a
+  superuser, one exempt from row-level security, one that can replicate, one to which
+  another policy applies, as to the app, or one that may read another table of the
+  cell or change any of them. It also refuses the owner of the schema, of an object in
+  it or of the database, one that may create objects in the schema, one that can
+  create roles, a member of `pg_read_server_files`, `pg_write_server_files` or
+  `pg_execute_server_program`, and a member of one of these roles. It goes by the role
+  that logs in. And it refuses tables whose row-level security is off.
+- **`Reader` does not find every way around the policies.** Give the reader role
+  nothing but what `create_store` gives it. A view or a function that the owner made
+  can read the tables with the rights of the owner, and a function of the server,
+  such as `pg_read_binary_file`, can read their files.
+- **An export of a filtered series adds no content that a new series would leave
+  out.** `export` refuses if the filter leaves out the Version, its Document or its
+  Source by then. What an earlier export gave out stays there.
 
 The store checks a record before it adds it, and the database checks only the
 position and the id. So let no other software use the role of the app. A row that
 other software adds cannot be removed, and it can stop every later write. Let no
-other role connect to the database either: it could hold the lock that a store
-takes to write.
+software but `Reader` use the reader role, and no other role connect to the database:
+it could hold the lock that a store takes to write, or that of a run.
 
 The owner of the tables can change a record. `export` refuses a new record that
 does not have the hash that was saved with it. It does not notice a change if the

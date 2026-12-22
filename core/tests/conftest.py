@@ -23,6 +23,7 @@ from mekoria_core import Store, create_store
 CELL = "0193d5a0-0000-7000-8000-000000000001"
 OWNER = "owner"
 APP = "app"
+READER = "reader"
 OTHER = "other"
 """A role that has no permission until a test gives it one."""
 
@@ -70,9 +71,15 @@ def server() -> Iterator[str]:
             wait_for(directory, process)
             with psycopg.connect(conninfo(directory), autocommit=True) as connection:
                 connection.execute(f"CREATE ROLE {APP} LOGIN")
+                connection.execute(f"CREATE ROLE {READER} LOGIN")
                 connection.execute(f"CREATE ROLE {OTHER} LOGIN")
                 connection.execute("CREATE DATABASE prepared")
-            create_store(conninfo(directory, "prepared"), app_role=APP, cell_id=CELL)
+            create_store(
+                conninfo(directory, "prepared"),
+                app_role=APP,
+                reader_role=READER,
+                cell_id=CELL,
+            )
             yield directory
         finally:
             # A fast shutdown, which does not wait for connections that are open.

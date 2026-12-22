@@ -13,6 +13,7 @@ database. Last, it writes the Tombstones and removes the note, in one transactio
 it is killed after the first transaction, the next writer does the rest.
 """
 
+import os
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -22,15 +23,63 @@ from uuid import UUID
 
 import psycopg
 
-from mekoria.models import Embedded, Event, Version, read_record
+from mekoria.errors import ContentUnavailable
+from mekoria.export import ContentState
+from mekoria.models import Embedded, Event, Fingerprint, Version, read_record
+from mekoria.values import sha512
 from mekoria_core.content import ContentStore, Placed, Staged
 from mekoria_core.keys import KeyDirectory
+from mekoria_core.sealing import Damaged
 
 _IN_USE = int.from_bytes(b"content")
 """The key of the advisory lock that a store shares while it reads contents, and that
 it has alone while it destroys one."""
 _PAGE = 10_000
 """How many keys are read at a time."""
+
+
+@contextmanager
+def holding(
+    connection: psycopg.Connection,
+    key: int,
+    lock: LiteralString,
+    unlock: LiteralString,
+) -> Generator[bool]:
+    """Hold an advisory lock of the database, which outlasts its transactions.
+
+    lock and unlock are the functions of PostgreSQL. Yield whether the connection has
+    the lock: a function that does not wait can say that another one has it.
+
+    If a child process made with fork leaves this, it does nothing: the connection and
+    the lock are those of the parent.
+    """
+    process = os.getpid()
+    is_held = True
+    try:
+        # The database can have given the lock already when an interrupt or another
+        # error comes. To unlock what is not locked does nothing.
+        answer = connection.execute(f"SELECT {lock}(%s)", [key]).fetchone()
+        is_held = answer != (False,)
+        yield is_held
+    except BaseException as error:
+        if not isinstance(error, Exception) and os.getpid() == process:
+            # If the interrupt came when the driver had just taken its own lock, the
+            # statement below would wait for that for ever.
+            connection.close()
+        raise
+    finally:
+        if is_held and os.getpid() == process:
+            try:
+                connection.execute(f"SELECT {unlock}(%s)", [key])
+            except BaseException as error:
+                # The lock ends with the connection. If it stayed, others would wait
+                # for it, such as every destruction. What was done is done, such as an
+                # export, and the next use of the connection raises an error. But a
+                # handler of a signal can raise any error here, and its caller has to
+                # get that one.
+                connection.close()
+                if not isinstance(error, psycopg.Error):
+                    raise
 
 
 @dataclass(frozen=True)
@@ -140,38 +189,16 @@ class Vault:
         Take this before the lock for writers, as a store does that makes an export.
         """
         with (
-            self._holding("pg_advisory_lock", "pg_advisory_unlock"),
+            holding(
+                self._connection, _IN_USE, "pg_advisory_lock", "pg_advisory_unlock"
+            ),
             self.files.in_use(alone=True),
         ):
             yield
 
-    def _sharing(self) -> AbstractContextManager[None]:
-        return self._holding("pg_advisory_lock_shared", "pg_advisory_unlock_shared")
-
-    @contextmanager
-    def _holding(self, lock: LiteralString, unlock: LiteralString) -> Generator[None]:
-        try:
-            # The database can have given the lock already when an interrupt or another
-            # error comes. To unlock what is not locked does nothing.
-            self._connection.execute(f"SELECT {lock}(%s)", [_IN_USE])
-            yield
-        except BaseException as error:
-            if not isinstance(error, Exception):
-                # If the interrupt came when the driver had just taken its own lock, the
-                # statement below would wait for that for ever.
-                self._connection.close()
-            raise
-        finally:
-            try:
-                self._connection.execute(f"SELECT {unlock}(%s)", [_IN_USE])
-            except BaseException as error:
-                # The lock ends with the connection. If it stayed, every destruction
-                # would wait for it. What was done is done, such as an export, and the
-                # next use of the connection raises an error. But a handler of a signal
-                # can raise any error here, and its caller has to get that one.
-                self._connection.close()
-                if not isinstance(error, psycopg.Error):
-                    raise
+    def _sharing(self) -> AbstractContextManager[bool]:
+        lock, unlock = "pg_advisory_lock_shared", "pg_advisory_unlock_shared"
+        return holding(self._connection, _IN_USE, lock, unlock)
 
     # Keeping a content
 
@@ -266,7 +293,7 @@ class Vault:
         """Return what the cell keeps of a Version, or None if it never kept it."""
         row = self._connection.execute(
             """
-            SELECT body, document_id, number, master_key_id, wrapped
+            SELECT body, content.document_id, number, master_key_id, wrapped
             FROM mekoria.content JOIN mekoria.record ON seq = pointer_seq
             LEFT JOIN mekoria.content_key USING (version_id)
             WHERE version_id = %s
@@ -294,6 +321,32 @@ class Vault:
         master = self._keys.open(kept.master_key_id)
         key = master.unwrap(kept.version_id, kept.wrapped)
         return self.files.open(kept.document_id, kept.number, key)
+
+    def read(self, version: Version, kept: Kept | None) -> bytes:
+        """Return the content of a Version, after a check of its digest. kept is what
+        `find` gave for it. The caller is `in_use`.
+
+        Raises ContentUnavailable if the cell does not have the right bytes: its
+        `state` says why (section 6.6).
+        """
+        if kept is None:
+            is_fingerprint = isinstance(version.content, Fingerprint)
+            state = (
+                ContentState.FINGERPRINT if is_fingerprint else ContentState.EXTERNAL
+            )
+            raise ContentUnavailable(version, state)
+        if kept.is_destroyed:
+            raise ContentUnavailable(version, ContentState.DESTROYED)
+        try:
+            with self.open(kept) as file:
+                data = file.read()
+        except FileNotFoundError:
+            raise ContentUnavailable(version, ContentState.MISSING) from None
+        except Damaged as error:
+            raise ContentUnavailable(version, ContentState.CORRUPT) from error
+        if sha512(data) != kept.pointer.digest:
+            raise ContentUnavailable(version, ContentState.CORRUPT)
+        return data
 
     # Destroying contents
 
@@ -331,12 +384,25 @@ class Vault:
                     """,
                     [page[0][0], page[-1][0]],
                 )
-                columns = "(version_id, master_key_id, wrapped)"
-                command = f"COPY mekoria.content_key {columns} FROM STDIN"
-                with cursor.copy(command) as copy:
-                    for id, wrapped in page:
-                        key = before.unwrap(id, wrapped)
-                        copy.write_row((id, new, after.wrap(id, key)))
+                ids = [id for id, _ in page]
+                rewrapped = [
+                    after.wrap(id, before.unwrap(id, wrapped)) for id, wrapped in page
+                ]
+                # Not COPY, which PostgreSQL refuses for a table with row-level
+                # security.
+                cursor.execute(
+                    """
+                    INSERT INTO mekoria.content_key (version_id, master_key_id, wrapped)
+                    SELECT version_id, %s, wrapped
+                    FROM unnest(%s::uuid[], %s::bytea[]) AS new (version_id, wrapped)
+                    """,
+                    [new, ids, rewrapped],
+                )
+                if cursor.rowcount != len(page):
+                    message = (
+                        f"the database added {cursor.rowcount} of {len(page)} keys"
+                    )
+                    raise RuntimeError(message)
         self._connection.execute(
             "UPDATE mekoria.content_store SET master_key_id = %s", [new]
         )

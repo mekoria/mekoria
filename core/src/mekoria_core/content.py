@@ -136,8 +136,9 @@ class ContentStore:
         fcntl.flock(file.fileno(), operation)
 
     def _unlock(self, file: BinaryIO) -> None:
-        # To close it is not enough: a child process can have the open file too.
-        if not file.closed:
+        # To close it is not enough: a child process can have the open file too. If the
+        # child gets here, it leaves the lock, which is that of its parent.
+        if not file.closed and os.getpid() == self._process:
             fcntl.flock(file.fileno(), fcntl.LOCK_UN)
         self._held.discard(file)
 

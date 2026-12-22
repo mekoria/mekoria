@@ -76,9 +76,15 @@ class Connector(ABC):
         reads what was found, and saves it only after it has written all of that.
 
         A cursor only saves work. `run` leaves out each version that the cell
-        has, so returning one again does no harm, and a connector with no
+        has, so returning one again writes no record, and a connector with no
         cursor can return everything each time. Leaving out a version that the
         cell does not have loses it.
+
+        A connector that gives access lists has two more rules, because a version
+        that the cell has can still change who sees its document. Return a version
+        again when the list of its document changes, and return the version with
+        the list of now after the others of its document: see
+        `FoundVersion.access`.
         """
 
     def run(

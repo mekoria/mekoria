@@ -22,16 +22,17 @@ from pathlib import Path
 
 import psycopg
 import pytest
-from conftest import APP, CELL, conninfo
+from conftest import APP, CELL, READER, conninfo
 from drafts import document, person, scene, source, version
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from test_export import exports_in, read
-from test_run import Fixed, found
+from test_run import SOURCE, Fixed, found
 
 from mekoria import ids
 from mekoria.errors import ContentUnavailable
 from mekoria.export import Series, writer
 from mekoria.models import (
+    AccessEntry,
     Embedded,
     Event,
     Fingerprint,
@@ -41,11 +42,11 @@ from mekoria.models import (
     Tombstone,
     Version,
 )
-from mekoria.sdk import Draft
+from mekoria.sdk import Draft, make_drafts
 from mekoria.sdk.fs import FsConnector
 from mekoria.validate import validate
 from mekoria.values import instant, sha512, timestamp
-from mekoria_core import Store, create_store
+from mekoria_core import Reader, Store, create_store
 from mekoria_core.content import ContentStore, _try_lock
 from mekoria_core.keys import KeyDirectory
 from mekoria_core.sealing import Damaged, Sealer
@@ -300,11 +301,20 @@ def test_a_content_that_cannot_be_read(keeping, tmp_path):
 def test_another_store_writes_the_same_version_first(
     keeping, opened, tmp_path, monkeypatch
 ):
+    connector = Fixed()
+    origin = ids.source_id(CELL, connector.kind, connector.account)
+    drafts = make_drafts(
+        connector,
+        origin,
+        [found("a")],
+        holds=lambda id: False,
+        keep=lambda one, document, version: Fingerprint(digest=sha512(b"a")),
+    )
+
     def some() -> Iterator:
         with opened() as other:
-            inner = Fixed()
-            inner.found = [found("a")]
-            assert other.run(inner, keeps=lambda one: True).written == 3
+            [*_, written] = other.append(one for one in drafts)
+            other.embed(written.id, b"a", actor_id=SOMEONE.id)
         yield found("a")
         # The batch is written, and the copy that it did not need is gone.
         work = (tmp_path / "content" / "work").rglob("*")
@@ -312,7 +322,6 @@ def test_another_store_writes_the_same_version_first(
         yield found("a", "2", content=b"two")
 
     monkeypatch.setattr("mekoria_core.store._BATCH", 1)
-    connector = Fixed()
     connector.found = some()
     # It is not held when the content is read: the run asks before that.
     keeping._holds = lambda id: False
@@ -325,11 +334,11 @@ def test_several_stores_keep_versions_of_one_document(opened, keeping, tmp_path)
     def write(number: int) -> None:
         store = opened()
         for step in range(6):
-            connector = Fixed()
             data = f"{number}.{step}".encode()
-            connector.found = [found(version=data.decode(), content=data)]
-            store.run(connector, keeps=lambda one: True)
+            [one] = store.append([version(FILE, data.decode(), data)])
+            store.embed(one.id, data, actor_id=SOMEONE.id)
 
+    keeping.append([FILE])
     with ThreadPoolExecutor(5) as pool:
         list(pool.map(write, range(5)))
 
@@ -1010,6 +1019,30 @@ def test_a_content_that_is_destroyed(keeping, owner, tmp_path):
     series = read(tmp_path / "exports")
     assert contents_of(series) == {one.id: b"one", three.id: b"three"}
     assert contents_of(read(tmp_path / "new")) == contents_of(series)
+
+
+def test_a_key_that_the_database_leaves_out(keeping, owner, tmp_path):
+    """Otherwise a destruction would destroy a content that nobody named."""
+    one, two, three = keep(keeping, b"one", b"two", b"three")
+    owner.execute(
+        f"""
+        CREATE FUNCTION skip() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
+            IF new.version_id = ''{two.id}'' THEN RETURN NULL; END IF;
+            RETURN new;
+        END'
+        """
+    )
+    owner.execute(
+        """
+        CREATE TRIGGER skip BEFORE INSERT ON mekoria.content_key
+        FOR EACH ROW EXECUTE FUNCTION skip()
+        """
+    )
+    with pytest.raises(RuntimeError, match="added 1 of 2 keys"):
+        keeping.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST)
+
+    readable = {one.id: b"one", two.id: b"two", three.id: b"three"}
+    assert check_content(keeping, tmp_path) == readable
 
 
 def relabeled(target: str, **changes: object) -> Draft:
@@ -1699,18 +1732,50 @@ def test_a_child_process_does_not_keep_a_lock(keeping, tmp_path):
             os.waitpid(child, 0)
 
 
-def test_a_child_process_that_leaves_through_a_store(keeping, tmp_path):
-    """The connection and the files that are not stored yet are those of its parent."""
+def test_a_child_process_does_not_release_a_lock(keeping, tmp_path):
+    """It leaves through the `with` statement of its parent, as after `sys.exit()` in
+    the filter of an export."""
     parent = os.getpid()
+    files, content = keeping._vault.files, tmp_path / "content"
+    try:
+        for locked, name in ((files.in_use, "cell.json"), (files.locked, ".lock")):
+            with locked():
+                child = os.fork()
+                if child == 0:
+                    sys.exit()
+                os.waitpid(child, 0)
+                assert not is_free(content / name)
+            assert is_free(content / name)
+    finally:
+        if os.getpid() != parent:
+            os._exit(0)
+
+
+def test_a_child_process_that_leaves_through_a_store(keeping, app, tmp_path):
+    """The connection, its locks and the files that are not stored yet are those of
+    its parent."""
+    parent = os.getpid()
+
+    def locks() -> list[tuple]:
+        with psycopg.connect(app) as other:
+            return other.execute(
+                """
+                SELECT pid, classid, objid, mode FROM pg_locks
+                WHERE locktype = 'advisory' ORDER BY 1, 2, 3, 4
+                """
+            ).fetchall()
 
     class Forks(Fixed):
         def sync(self, cursor):
             def versions():
                 yield found("a.txt", content=b"one")
+                before = locks()
                 child = os.fork()
                 if child == 0:
                     sys.exit()
                 os.waitpid(child, 0)
+                assert before
+                assert locks() == before
                 yield found("b.txt", content=b"two")
 
             return versions(), None
@@ -2011,7 +2076,9 @@ def take_each_lock(app: str, directory: Path) -> None:
     # A connection that was closed can have its locks for a moment.
     patient = make_conninfo(app, options="-c lock_timeout=10s")
     with Store(patient, **directories(directory)) as store:
-        with store._vault.alone(), store._writing():
+        # The Source is that of `Fixed`.
+        run = store._only_run(ids.source_id(CELL, "fixed", "a"))
+        with run, store._vault.alone(), store._writing():
             pass
 
 
@@ -2131,6 +2198,7 @@ def test_an_error_right_after_a_lock(
             "pg_advisory_lock(",
             lambda store: store.destroy([one.id], actor_id=SOMEONE.id, policy=REQUEST),
         ),
+        ("pg_try_advisory_lock", lambda store: store.run(Fixed())),
     ):
         store = opened()
         run = failing(store._connection, lock, error())
@@ -2140,6 +2208,39 @@ def test_an_error_right_after_a_lock(
         assert store._connection.closed == (error is KeyboardInterrupt)
         take_each_lock(app, tmp_path)
     assert check_content(keeping, tmp_path) == {one.id: b"one"}
+
+
+@pytest.mark.parametrize("work", ["records", "content"])
+def test_an_interrupt_closes_a_reader(work, keeping, app, server, database, tmp_path):
+    """It comes at each moment in turn. A reader that stays open could keep the lock of
+    the content, and every destruction would wait."""
+    connector = Fixed()
+    anyone = AccessEntry.model_validate({"principal_kind": "anyone", "principal": None})
+    connector.found = [found("a.txt", content=b"one", access=(anyone,))]
+    keeping.run(connector, keeps=lambda one: True)
+    keeping.close()
+    one = ids.version_id(ids.document_id(SOURCE, "a.txt"), "1")
+
+    def use(reader: Reader) -> object:
+        if work == "records":
+            return len(list(reader.records([])))
+        return reader.read_content([], one)
+
+    for number in itertools.count(1):
+        reader = Reader(conninfo(server, database, READER), **directories(tmp_path))
+        interrupts = Interrupts(number)
+        interrupts.watch(reader._connection)
+        error = interrupts.stop(partial(use, reader))
+        if error is None:
+            break
+        assert not interrupts.is_stuck
+        assert isinstance(error, KeyboardInterrupt)
+        with pytest.raises(psycopg.OperationalError, match="is closed"):
+            use(reader)
+        take_each_lock(app, tmp_path)
+    assert number > 5
+    assert use(reader) == (2 if work == "records" else b"one")
+    reader.close()
 
 
 def test_an_interrupt_while_a_file_is_unlocked(keeping, app, tmp_path, monkeypatch):
