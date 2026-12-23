@@ -10,9 +10,9 @@ cell. `mekoria.sdk.fs` has an example that reads a folder.
 `mekoria.values.timestamp` their timestamps.
 
 Software that keeps the records of a cell in another way than `Connector.run`,
-such as in a database, calls `sync` itself. `make_drafts` then makes the records
-of what it found, and `read_content` reads a content and gives the digest for its
-pointer.
+such as in a database, calls `sync` itself, after `check_directory` with each
+directory that it writes to. `make_drafts` then makes the records of what it found,
+and `read_content` reads a content and gives the digest for its pointer.
 """
 
 from mekoria.sdk.connector import Connector, RunResult, cursor_text

@@ -992,6 +992,128 @@ def test_the_exports_cannot_be_in_the_folder(tmp_path):
     assert run(connector, tmp_path / "folder-exports") is not None
 
 
+def test_a_connector_can_refuse_the_directory(tmp_path):
+    """Before `sync`, and before anything is written."""
+
+    class Local(Fixed):
+        def check_directory(self, directory):
+            asked.append(directory)
+            raise ValueError("this is where I read")
+
+    asked: list[Path] = []
+    connector = Local()
+    with pytest.raises(ValueError, match="where I read"):
+        connector.run(tmp_path / "exports")
+    assert asked == [tmp_path / "exports"]
+    assert connector.cursors == [] and not (tmp_path / "exports").exists()
+
+
+def test_a_connector_can_refuse_an_export(tmp_path):
+    """Before `sync`. Each export can be in another place, with a link to it."""
+
+    class Local(Fixed):
+        def check_directory(self, directory):
+            if directory in refused:
+                raise ValueError("this is where I read")
+
+    refused: list[Path] = []
+    connector = Local()
+    exports = []
+    for version in ("1", "2"):
+        connector.found = [found(version=version)]
+        exports.append(run(connector, tmp_path / "exports").path)
+    for path in exports:
+        refused[:] = [path]
+        with pytest.raises(ValueError, match="where I read"):
+            connector.run(tmp_path / "exports")
+    assert len(connector.cursors) == 2
+    assert exports_in(tmp_path / "exports") == exports
+
+
+def test_an_export_that_is_a_link_into_the_folder(tmp_path):
+    """It can have been moved to a place with more room."""
+    folder, exports = tmp_path / "folder", tmp_path / "exports"
+    write(folder / "a.txt", b"a", 10**18)
+    connector = FsConnector(folder, account="x")
+    path = run(connector, exports).path
+    write(folder / "b.txt", b"b", 10**18)
+    for moved in (folder / "archive", tmp_path / "archive"):
+        Path(os.path.realpath(path)).rename(moved)
+        if path.is_symlink():
+            path.unlink()
+        os.symlink(moved, path, target_is_directory=True)
+        if moved.is_relative_to(folder):
+            with pytest.raises(ValueError, match=f"{path.name} is in the folder"):
+                connector.run(exports)
+    export = run(FsConnector(folder, account="x"), exports)
+    assert [v.filename for v in export.records(Version)] == ["b.txt"]
+
+
+def test_a_folder_that_does_not_exist_takes_no_directory(tmp_path):
+    """The run would make it, if the directory is in it."""
+    connector = FsConnector(tmp_path / "folder", account="x")
+    for directory in (tmp_path / "folder" / "exports", tmp_path / "exports"):
+        with pytest.raises(FileNotFoundError):
+            connector.check_directory(directory)
+        with pytest.raises(FileNotFoundError):
+            connector.run(directory)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_exports_are_in_the_folder_by_another_mount(tmp_path, monkeypatch):
+    """The directories above them do not show it then, but reading the folder does. A
+    test cannot mount anything, so this one hides what is above them."""
+    exports = tmp_path / "folder" / "b" / "exports"
+    write(tmp_path / "folder" / "a.txt", b"a", 10**18)
+    monkeypatch.setattr(mekoria.sdk.fs, "_is_inside", lambda path, directory: False)
+    exports.mkdir(parents=True)
+    os.symlink(exports, tmp_path / "link", target_is_directory=True)
+    for given in (exports, tmp_path / "link"):
+        connector = FsConnector(tmp_path / "folder", account="x")
+        message = f"exports is the directory .*{given.name}, which"
+        with pytest.raises(ValueError, match=message):
+            connector.run(given)
+        assert exports_in(exports) == [] and hidden(exports) == set()
+    # A directory that is gone again hides nothing.
+    exports.joinpath(".lock").unlink(missing_ok=True)
+    exports.rmdir()
+    assert run(connector, tmp_path / "exports") is not None
+
+
+@pytest.mark.parametrize("met", ["content", "keys"])
+def test_one_of_several_directories_is_in_the_folder(met, tmp_path, monkeypatch):
+    monkeypatch.setattr(mekoria.sdk.fs, "_is_inside", lambda path, directory: False)
+    folder = tmp_path / "folder"
+    connector = FsConnector(folder, account="x")
+    folder.mkdir()
+    for name in ("content", "keys"):
+        directory = (folder if name == met else tmp_path) / name
+        directory.mkdir()
+        connector.check_directory(directory)
+    with pytest.raises(ValueError, match=f"{met}, which this program writes to"):
+        connector.sync(None)
+
+
+def test_a_directory_of_another_disk_with_the_same_number(tmp_path, monkeypatch):
+    """Each disk numbers its directories from the start."""
+    folder, exports = tmp_path / "folder", tmp_path / "exports"
+    write(folder / "b" / "c.txt", b"c", 10**18)
+    exports.mkdir()
+    look, number = os.stat, os.stat(exports).st_ino
+
+    def stat(path, **options):
+        status = look(path, **options)
+        if path != folder / "b":
+            return status
+        mode, _, disk, *others = status
+        return os.stat_result((mode, number, disk + 1, *others))
+
+    monkeypatch.setattr(os, "stat", stat)
+    export = run(FsConnector(folder, account="x"), exports)
+    assert export is not None
+    assert [v.filename for v in export.records(Version)] == ["c.txt"]
+
+
 def test_two_spellings_of_the_folder(tmp_path):
     write(tmp_path / "Folder" / "a.txt", b"a", 10**18)
     if not (tmp_path / "folder").exists():
@@ -1100,21 +1222,28 @@ def test_what_a_folder_does_not_let_read_is_left_out(tmp_path):
     write(folder / "a.txt", b"a", 10**18)
     write(folder / "closed.txt", b"closed", 10**18)
     write(folder / "locked" / "b.txt", b"b", 10**18)
+    write(folder / "names" / "only" / "c.txt", b"c", 10**18)
     os.chmod(folder / "closed.txt", 0)
     os.chmod(folder / "locked", 0)
+    os.chmod(folder / "names", 0o400)
     connector = FsConnector(folder, account="x")
     try:
         result = connector.run(exports, cell_id=CELL)
         assert [one.found.document for one in result.skipped] == ["closed.txt"]
-        assert [path for path, _ in connector.unreadable] == [folder / "locked"]
+        assert sorted(path for path, _ in connector.unreadable) == [
+            folder / "locked",
+            folder / "names" / "only",
+        ]
         assert [v.filename for v in result.export.records(Version)] == ["a.txt"]
     finally:
         os.chmod(folder / "closed.txt", 0o644)
         os.chmod(folder / "locked", 0o755)
+        os.chmod(folder / "names", 0o755)
     export = run(connector, exports)
     assert connector.unreadable == []
     assert sorted(v.filename for v in export.records(Version)) == [
         "b.txt",
+        "c.txt",
         "closed.txt",
     ]
     read(exports)

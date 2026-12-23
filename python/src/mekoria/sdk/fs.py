@@ -32,13 +32,14 @@ recorded.
 import os
 import sys
 from collections.abc import Iterator
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from mekoria import __version__
-from mekoria.sdk.connector import Connector, FoundVersion, RunResult
-from mekoria.values import Limits, timestamp
+from mekoria.sdk.connector import Connector, FoundVersion
+from mekoria.values import timestamp
 
 _MOUNT_POINT = 0xA0000003
 """stat.IO_REPARSE_TAG_MOUNT_POINT, which only Windows has."""
@@ -72,6 +73,12 @@ def _is_inside(path: Path, directory: Path) -> bool:
         except OSError:
             pass
     return False
+
+
+def _identity(directory: Path) -> tuple[int, int]:
+    """Return what a directory has by each of its paths, also by another mount."""
+    status = os.stat(directory)
+    return status.st_dev, status.st_ino
 
 
 def encode_name(name: str) -> str:
@@ -128,36 +135,37 @@ class FsConnector(Connector):
         self.unreadable: list[tuple[Path, str]] = []
         """The folders that the last `sync` could not list and the files whose
         size and time it could not get, each with the reason."""
+        self._written: set[Path] = set()
+        """The directories that this program writes to, which `sync` must not meet."""
 
-    def run(
-        self,
-        directory: str | os.PathLike,
-        *,
-        cell_id: str | None = None,
-        check: bool = True,
-        limits: Limits | None = None,
-    ) -> RunResult:
-        """Do what `Connector.run` does. The directory cannot be in the folder:
-        each run would then read the exports of the runs before as new files.
-        The folder cannot be in the directory either, which holds exports only.
+    def check_directory(self, directory: Path) -> None:
+        """Raise ValueError if the directory is in the folder, or the folder in it,
+        and FileNotFoundError if the folder does not exist.
 
-        Raises ValueError if one is in the other, and FileNotFoundError if
-        the folder does not exist, both before anything is written.
+        Each run would read the files of a directory in the folder as new ones. And a
+        directory that a program writes to has only what that program wrote.
+
+        If the folder has the directory by another mount, its path does not show this.
+        So `sync` raises ValueError if it comes to a directory that was given here. By
+        then `run` has made the directory of the exports in the folder, with `.lock` in
+        it. Remove it before you run again with another one, or the run takes `.lock`
+        for a file of the source.
         """
         # A folder that does not exist would be made with the directory, if the
         # directory is in it.
         os.stat(self.root)
-        if _is_inside(Path(directory), self.root):
+        if _is_inside(directory, self.root):
             raise ValueError(f"{directory} is in the folder {self.root} that is read")
-        if _is_inside(self.root, Path(directory)):
+        if _is_inside(self.root, directory):
             raise ValueError(f"the folder {self.root} is in the directory {directory}")
-        return super().run(directory, cell_id=cell_id, check=check, limits=limits)
+        self._written.add(directory)
 
     def sync(self, cursor: Any) -> tuple[list[FoundVersion], dict[str, str]]:
         """Return the files that changed since the cursor, and a new cursor.
 
         The cursor has the Version `native_id` of each file, by the Document
-        `native_id`.
+        `native_id`. Raises ValueError if a directory that `check_directory` was given
+        is in the folder.
         """
         seen = cursor if isinstance(cursor, dict) else {}
         self.unreadable = []
@@ -187,9 +195,16 @@ class FsConnector(Connector):
     def _files(self) -> Iterator[tuple[tuple[str, ...], Path]]:
         """Yield the encoded names under the root and the path of each file."""
         waiting: list[tuple[tuple[str, ...], Path]] = [((), self.root)]
+        written = {}
+        for path in self._written:
+            with suppress(OSError):
+                written[_identity(path)] = path
         while waiting:
             names, directory = waiting.pop()
             try:
+                if written and (path := written.get(_identity(directory))):
+                    message = f"{path}, which this program writes to"
+                    raise ValueError(f"{directory} is the directory {message}")
                 with os.scandir(directory) as listing:
                     entries = list(listing)
             except OSError as error:

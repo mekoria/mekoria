@@ -110,6 +110,17 @@ with Store(
 - `content` is the directory of the encrypted files, and `keys` is that of the
   master key. The store makes both the first time. From then on, every store that
   writes to the cell needs them.
+- Keep `content`, `keys`, the exports and every copy of them out of the folders that a
+  connector reads. Otherwise a run reads those files as new ones, the master key too.
+  If `content`, `keys` or a directory in one of them is in the folder of an
+  `FsConnector`, `run` raises a `ValueError`. It also does so if one of these is a link
+  into the folder, or if the folder has one by a second mount of the same disk.
+- `run` does not notice these in the folder:
+  - an export, because the store does not know where you keep the exports;
+  - the `content` or `keys` of another store, because the store knows only its own;
+  - a copy of `content` or `keys`, such as a backup;
+  - a network share of them, because the computer sees a share as another disk;
+  - what a link to a file in them, or a link deeper in them, points to.
 - `embed` copies the content of a Version later, if the source still has the same
   bytes.
 - `read_content` returns the bytes of a content.

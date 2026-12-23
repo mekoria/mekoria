@@ -541,6 +541,11 @@ print(result.export, result.skipped)
   section 2 of the spec says, before it goes into a `FoundVersion`.
 - `run(directory, limits=Limits(...))` checks and reads the exports with other
   limits, the first one too. No record over the limits is written.
+- If your connector reads files of the computer that it runs on, define
+  `check_directory(directory)` too. It raises a `ValueError` if the directory is
+  among those files. `run` calls it with the directory of the exports and with each
+  export, and a store of [`mekoria-core`](../core/) with its own directories, before
+  they call `sync`. Otherwise each run would read what the runs before wrote.
 - A connector cannot yet give a Person, an Event or an Edge, so an entry of
   `access` cannot have a `person_id`. `run` embeds each new version and writes no
   `embedded` Event.
@@ -560,9 +565,14 @@ Each file is a Document, named by its path under the folder. Each state of a
 file that a run sees is a Version, named by the file's modification time and
 size. The connector does not follow symbolic links, and it writes nothing when a
 file is deleted. A folder that it cannot list, and a file whose size and time
-it cannot get, are left out and listed in `unreadable`. A file that it cannot open, or that changes after it was listed,
-is in `result.skipped`. The exports cannot be in the folder, nor the folder in
-the directory of the exports. Its module says how it encodes names.
+it cannot get, are left out and listed in `unreadable`. A file that it cannot
+open, or that changes after it was listed, is in `result.skipped`. Its module says
+how it encodes names.
+
+The exports cannot be in the folder, nor the folder in the directory of the
+exports: `run` raises a `ValueError`. It does not notice a copy of the exports in
+the folder, a network share of them, or the exports of another cell, and reads those
+files as new Documents. So keep them out of the folder too.
 
 ## Errors
 

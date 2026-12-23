@@ -87,6 +87,21 @@ class Connector(ABC):
         `FoundVersion.access`.
         """
 
+    # Not abstract: a connector that reads no local files has nothing to check.
+    def check_directory(self, directory: Path) -> None:  # noqa: B027
+        """Raise ValueError if the account cannot be read while the program that runs
+        the connector writes its files into a directory.
+
+        `run` calls this with the directory of the exports, which need not exist, before
+        it writes anything there. Then it calls this with each export in it, as that can
+        be a link to another place. A store of the package `mekoria-core` calls this
+        with each directory of its own. All these calls come before `sync`.
+
+        This accepts every directory. A connector that reads files of this computer
+        refuses one that has them or is among them: each run would read what the runs
+        before wrote.
+        """
+
     def run(
         self,
         directory: str | os.PathLike,
@@ -135,10 +150,11 @@ class Connector(ABC):
         ValueError if cell_id is not the cell of the series, or if something
         found cannot be a record; LimitReached if a record is over a limit;
         TypeError if `sync` returns something else than `FoundVersion` objects,
-        or a cursor that is not a JSON value; and what `Series` and
-        `write_export` raise.
+        or a cursor that is not a JSON value; and what `check_directory`, `sync`,
+        `Series` and `write_export` raise.
         """
         directory = Path(directory).absolute()
+        self.check_directory(directory)
         limits = Limits() if limits is None else limits
         with (
             series_in(directory, limits) as series,
@@ -151,6 +167,9 @@ class Connector(ABC):
                 raise ValueError(message)
             else:
                 cell_id = series.cell_id
+            for one in () if series is None else series.exports:
+                # It can be a link to another place, or a disk of its own.
+                self.check_directory(one.path)
             source_id = ids.source_id(cell_id, self.kind, self.account)
             saved = directory / _CURSORS / f"{source_id}.json"
 

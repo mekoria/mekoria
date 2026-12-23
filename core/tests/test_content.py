@@ -59,6 +59,7 @@ SOMEONE = person(SHARE)
 FILE = document(SHARE)
 REQUEST = Policy(kind="deletion_request", reference="DR-1")
 HIDDEN = {".lock", ".DS_Store"}
+OTHER_CELL = "0193d5a0-0000-7000-8000-000000000002"
 
 
 @pytest.fixture
@@ -245,6 +246,96 @@ def test_a_folder(keeping, tmp_path):
         if path := series.content_path(one):
             names.add((one.filename, path.name))
     assert names == {("CON.txt", "content"), ("見積書_v3.xlsx", "見積書_v3.xlsx")}
+
+
+@pytest.mark.parametrize("inside", ["content", "keys"])
+def test_a_folder_with_a_directory_of_the_store(inside, app, tmp_path):
+    """A run would read the files of the store as new ones, and so the master key."""
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "a.txt").write_bytes(b"a")
+    places = {name: tmp_path / name for name in ("content", "keys")}
+    places[inside] = folder / inside
+    connector = FsConnector(folder, account="share")
+    with Store(app, **places) as store:
+        for keeps in (None, lambda one: True):
+            with pytest.raises(ValueError, match="is in the folder"):
+                store.run(connector, keeps=keeps)
+        # Several cells can have their master keys in one directory.
+        other_cell = places["keys"] / OTHER_CELL
+        other_cell.mkdir()
+        for part in (places["content"] / "ocfl", places["keys"] / CELL, other_cell):
+            with pytest.raises(ValueError, match="is in the (folder|directory)"):
+                store.run(FsConnector(part, account="part"))
+        assert store.size() == 0
+        (tmp_path / "other").mkdir()
+        assert store.run(FsConnector(tmp_path / "other", account="other")).written == 1
+
+
+@pytest.mark.parametrize(
+    "linked", ["content/ocfl", f"keys/{CELL}", f"keys/{OTHER_CELL}"]
+)
+def test_a_folder_with_a_linked_directory_of_the_store(linked, opened, tmp_path):
+    """A directory in `content` or `keys` can be a link to a place with more room, or
+    to a safer one."""
+    folder, link = tmp_path / "folder", tmp_path / linked
+    folder.mkdir()
+    store = opened()
+    link.mkdir(exist_ok=True)
+    link.rename(folder / "moved")
+    link.symlink_to(folder / "moved", target_is_directory=True)
+
+    for root in (folder, folder / "moved"):
+        with pytest.raises(ValueError, match="is in the (folder|directory)"):
+            store.run(FsConnector(root, account="share"))
+    assert store.size() == 0
+
+
+@pytest.mark.parametrize("part", ["content/ocfl", f"keys/{OTHER_CELL}"])
+def test_a_folder_with_a_mounted_directory_of_the_store(
+    part, opened, tmp_path, monkeypatch
+):
+    """A directory in `content` or `keys` can be a disk of its own, which the folder has
+    by another path. A test cannot mount anything, so this one hides the paths."""
+    store = opened()
+    (tmp_path / part).mkdir(exist_ok=True)
+    monkeypatch.setattr("mekoria.sdk.fs._is_inside", lambda path, directory: False)
+    with pytest.raises(ValueError, match="which this program writes to"):
+        store.run(FsConnector(tmp_path / part, account="share"))
+    assert store.size() == 0
+
+
+def test_a_folder_with_linked_keys_that_cannot_be_listed(opened, tmp_path):
+    """Another user can have made `keys`, for several cells."""
+    folder, keys = tmp_path / "folder", tmp_path / "keys"
+    folder.mkdir()
+    (tmp_path / "other").mkdir()
+    store = opened()
+    (keys / CELL).rename(folder / "moved")
+    (keys / CELL).symlink_to(folder / "moved", target_is_directory=True)
+    keys.chmod(0o300)
+    try:
+        with pytest.raises(ValueError, match="is in the folder"):
+            store.run(FsConnector(folder, account="share"))
+        assert store.run(FsConnector(tmp_path / "other", account="other")).written == 1
+    finally:
+        keys.chmod(0o700)
+
+
+@pytest.mark.parametrize("refused", ["content", "keys"])
+def test_a_connector_can_refuse_a_directory_of_the_store(refused, opened, tmp_path):
+    """Before its source is read, and before anything is written."""
+
+    class Local(Fixed):
+        def check_directory(self, directory: Path) -> None:
+            if directory == tmp_path / refused:
+                raise ValueError("this is where I read")
+
+    connector = Local()
+    store = opened()
+    with pytest.raises(ValueError, match="where I read"):
+        store.run(connector)
+    assert connector.got == [] and store.size() == 0
 
 
 def test_no_content_is_kept_without_a_choice(keeping, tmp_path):

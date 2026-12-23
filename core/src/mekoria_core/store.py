@@ -905,6 +905,12 @@ class Store:
         Versions that it has written. A principal with the character U+0000 or with more
         than 2,000 bytes is left out of the list.
 
+        Before this calls `sync`, the connector can refuse the directories content and
+        keys, and those in them, with `check_directory`. An `FsConnector` refuses a
+        folder with one of them in it, whose files it would read as new ones. The store
+        does not know where the exports of the cell are, so do not keep those in the
+        folder either.
+
         Raises what the connector and keeps raise; TypeError if `sync` returns
         something else than `FoundVersion` objects, or a cursor that is not a JSON
         value; ValueError if keeps is given and the store was opened without the
@@ -913,6 +919,9 @@ class Store:
         versions that the database has for it.
         """
         vault = None if keeps is None else self._kept_content()
+        if self._vault is not None:
+            for directory in self._vault.directories():
+                connector.check_directory(directory)
         staged: dict[str, Staged] = {}
         """The contents of the batch, by the id of the Version."""
 

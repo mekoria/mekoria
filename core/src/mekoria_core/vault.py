@@ -161,6 +161,20 @@ class Vault:
         self.keys = KeyDirectory(keys / cell_id)
         self.files = ContentStore(directory)
 
+    def directories(self) -> list[Path]:
+        """Return `content` and `keys`, and the directories in each of them.
+
+        One of those can be a link to another place, or a disk of its own. `keys` can
+        have the master keys of other cells too.
+        """
+        content, keys = self.files.directory, self.keys.directory.parent
+        found = [content, keys, self.keys.directory]
+        for directory in (content, keys):
+            # If another user made `keys`, this process may not be allowed to list it.
+            with suppress(PermissionError):
+                found += filter(Path.is_dir, directory.iterdir())
+        return found
+
     # Opening
 
     def is_begun(self) -> bool:
