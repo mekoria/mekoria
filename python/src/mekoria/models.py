@@ -8,8 +8,8 @@ rules of the spec for one record. The rules that compare records need
     line = record.to_json()
 
 Identifiers, timestamps and digests are the text that the record has, so a record
-that is read and written again keeps its hash. `mekoria.values.instant` gives a
-timestamp as a number to compare.
+that is read and written again keeps its hash. `mekoria.values.instant` gives the
+nanoseconds since 1970 of a timestamp.
 """
 
 import json

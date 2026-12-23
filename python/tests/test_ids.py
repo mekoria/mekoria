@@ -116,12 +116,11 @@ def test_timestamps(unix_ns, offset, text):
 
 def test_timestamps_name_the_instant_and_models_take_them():
     rng = random.Random(3)
-    epoch = instant("1970-01-01T00:00:00Z")
     source = next(Export(GOLDEN_BAG).records(Source))
     for _ in range(2000):
         unix_ns = rng.randrange(-(10**19), 2 * 10**20)
         text = timestamp(unix_ns, rng.randrange(-1439, 1440))
-        assert instant(text) - epoch == unix_ns, text
+        assert instant(text) == unix_ns, text
         changed = {**source.to_dict(), "occurred_at": text, "recorded_at": text}
         assert Source.model_validate(changed).recorded_at == text
 

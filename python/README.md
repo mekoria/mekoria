@@ -334,6 +334,8 @@ write_export(
   about 300 bytes in memory for each record, about 11 kB more for each Version whose
   content it writes, and about 230 bytes for each record of the last export of
   `previous`.
+- `limits=Limits(...)` validates and opens the export with other limits. With
+  `previous`, the limits are those of the series.
 - It never replaces anything: if there is something at the path, it raises a
   `FileExistsError`. The path cannot be inside an export of `previous`. While it
   works, the files are in a directory beside the path whose name starts with
@@ -537,8 +539,8 @@ print(result.export, result.skipped)
 - If a field of the source can give text that I-JSON forbids, such as a file
   name with bytes that are not UTF-8, encode every text from that field as
   section 2 of the spec says, before it goes into a `FoundVersion`.
-- `run(directory, limits=Limits(...))` reads the exports with other limits. No
-  record over the limits is written.
+- `run(directory, limits=Limits(...))` checks and reads the exports with other
+  limits, the first one too. No record over the limits is written.
 - A connector cannot yet give a Person, an Event or an Edge, so an entry of
   `access` cannot have a `person_id`. `run` embeds each new version and writes no
   `embedded` Event.

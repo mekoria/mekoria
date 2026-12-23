@@ -2057,15 +2057,13 @@ def places(s: SimpleNamespace, paths: list[Path], report) -> list[str]:
     return sorted(found)
 
 
-@pytest.mark.parametrize(
-    ("function", "checks"),
-    # To seal a bag again repairs what the checks of the bag look for.
-    [
-        one
-        for one in FAULTS
-        if not all(name.startswith("bag-") for name in one.values[1])
-    ],
-)
+FAULTS_OF_THE_EXPORT = [
+    one for one in FAULTS if not all(name.startswith("bag-") for name in one.values[1])
+]
+"""Without those of the bag alone: to seal it again repairs what its checks look for."""
+
+
+@pytest.mark.parametrize(("function", "checks"), FAULTS_OF_THE_EXPORT)
 def test_no_check_is_silent_without_a_manifest(function, checks, tmp_path):
     """Section 8.1: a check that is not made is reported, with the reason."""
     paths = function(scene(tmp_path))
@@ -2076,6 +2074,66 @@ def test_no_check_is_silent_without_a_manifest(function, checks, tmp_path):
 
     said = {one.name for one in [*report.failed, *report.not_made]}
     assert {name for name in checks if not name.startswith("bag-")} <= said
+
+
+def cut_a_record(path: Path) -> None:
+    change_file(path, "data/records/person.jsonl", lambda data: data + b"{\n")
+
+
+def repeat_a_record(path: Path) -> None:
+    """Repeat the last Person. A few of the exports have none, and stay as they are."""
+
+    def repeat(data: bytes) -> bytes:
+        return b"".join([data, *data.splitlines(keepends=True)[-1:]])
+
+    change_file(path, "data/records/person.jsonl", repeat)
+
+
+@pytest.mark.parametrize("spoil", [cut_a_record, repeat_a_record])
+@pytest.mark.parametrize(("function", "checks"), FAULTS_OF_THE_EXPORT)
+def test_no_check_is_silent_after_a_second_fault(function, checks, spoil, tmp_path):
+    """Section 8.1, for the checks that need every record, or each one once. The second
+    fault is in the first export, and then in the last one instead."""
+    paths = function(scene(tmp_path))
+    for number in {0, len(paths) - 1}:
+        copy = tmp_path / f"copy{number}"
+        shutil.copytree(paths[number], copy, symlinks=True)
+        spoil(copy)
+
+        report = validate([*paths[:number], copy, *paths[number + 1 :]])
+
+        said = {one.name for one in [*report.failed, *report.not_made]}
+        assert {name for name in checks if not name.startswith("bag-")} <= said
+
+
+def test_a_hold_is_not_checked_on_a_document_that_is_not_given(tmp_path):
+    """Its Version is, so the other checks of the Tombstone are made."""
+    s = scene(tmp_path)
+    _, path = series(s, lambda: s.cell.destroy(s.sato, s.quote_2))
+
+    report = validate([path])
+
+    assert report.failed == []
+    skipped = {one.name for one in report.not_made}
+    assert {name for name in skipped if name.startswith("tombstone-")} == {
+        "tombstone-hold"
+    }
+
+
+def test_the_first_of_two_embedded_events_gives_the_pointer(tmp_path):
+    """The content is compared with its digest, and not with that of the second."""
+    s = scene(tmp_path)
+    embed(s)
+    s.cell.event(s.sato, s.draft, action="embedded")
+    path = s.cell.export().path
+    other = {"kind": "embedded", "digest": DIGEST}
+    change_lines(path, "records/event.jsonl", lambda e: e[-1].update(content=other))
+
+    report = validate([path])
+
+    assert "embed-target" in {one.name for one in report.failed}
+    said = {one.name for one in [*report.failed, *report.not_made]}
+    assert not said & {"content-missing", "content-corrupt"}
 
 
 def test_checks_not_made_on_an_embedded_event_for_another_type(tmp_path):

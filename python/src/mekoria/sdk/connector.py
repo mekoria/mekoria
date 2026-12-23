@@ -171,10 +171,8 @@ class Connector(ABC):
                     cell_id=cell_id if series is None else None,
                     previous=series,
                     check=check,
+                    limits=limits,
                 )
-                if series is None:
-                    # The writer opens a first export with the default limits.
-                    export = Export(export.path, limits)
             last = export or (series.exports[-1] if series else None)
             if last is not None and not writing.skipped:
                 _write_cursor(saved, last.manifest.export_id, text)

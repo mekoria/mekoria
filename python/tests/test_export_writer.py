@@ -524,6 +524,34 @@ def test_the_limits_of_the_series(cell, tmp_path):
         list(written.records(Version))
 
 
+def test_the_limits_of_a_first_export(cell, tmp_path):
+    cell.version(cell.quote, "1", b"one", labels={"x-a": "a" * 10_000})
+    path = tmp_path / "bag"
+    small, large = Limits(json_bytes=5_000), Limits(json_bytes=20_000)
+    message = "not valid.* was not made: .* over 5000 bytes"
+    is_refused(cell, path, ExportError, message, limits=small)
+
+    export = cell.send(path, limits=large)
+
+    assert export.limits == large
+    assert cell.send(tmp_path / "default").limits == Limits()
+
+
+def test_limits_that_are_not_those_of_the_series(cell, tmp_path):
+    limits = Limits(json_bytes=20_000)
+    first = cell.send(tmp_path / "first", limits=limits)
+    cell.clock += DAY
+    cell.version(cell.quote, "1", b"one")
+    records, series = cell.after(first), Series([first.path], limits)
+    path, message = tmp_path / "bag", "limits are not those of previous"
+    is_refused(
+        cell, path, ValueError, message, records, previous=series, limits=Limits()
+    )
+
+    same = Limits(json_bytes=20_000)
+    assert cell.send(path, records, previous=series, limits=same).limits == limits
+
+
 class EmptySeries(Series):
     """A series that is false as a list with nothing in it is."""
 
@@ -778,6 +806,29 @@ def test_a_manifest_over_a_limit_of_the_series(cell, tmp_path):
     options = {"previous": series, "check": False}
     message = f"^{re.escape(str(path / 'data/manifest.json'))}"
     is_refused(cell, path, LimitReached, message, [], **options)
+
+
+def test_the_limit_that_the_validator_does_not_use(cell, tmp_path):
+    """Only the models use it: that of the manifest here, and later those of records."""
+    cell.version(cell.quote, "1", b"one", labels={"x-a": [1] * 1_000})
+    path = tmp_path / "bag"
+    small, large = Limits(model_items=5), Limits(model_items=1_000)
+    is_refused(
+        cell, path, LimitReached, "manifest.json: .* over 5 commas", limits=small
+    )
+
+    written = cell.send(path, limits=large)
+
+    message = "version.jsonl:1: .* over 1000 commas"
+    with pytest.raises(LimitReached, match=message):
+        list(written.records(Version))
+    # So no export can follow it with these limits.
+    records = cell.after(Export(path))
+    options = {"previous": Series([path], large)}
+    for check in (True, False):
+        is_refused(
+            cell, tmp_path / "2", LimitReached, message, records, check=check, **options
+        )
 
 
 @pytest.mark.parametrize("by_records", [True, False])

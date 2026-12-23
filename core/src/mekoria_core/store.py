@@ -79,7 +79,6 @@ have its times, because the database compares them with its clock."""
 _WRITING = int.from_bytes(b"mekoria")
 """The key of the advisory lock that a transaction holds while it adds records or
 fixes the records that an export covers."""
-_UNIX_EPOCH = instant("1970-01-01T00:00:00Z")
 _PAGE = 1000
 """How many records are read at a time."""
 _BATCH = 200
@@ -1275,7 +1274,7 @@ class Store:
                 message = f"the policy is {policy.reference}, and the Version has"
                 raise ValueError(f"{name} stays: {message} {label}")
             after = retention.delete_after
-            if after is not None and instant(after) - _UNIX_EPOCH > now:
+            if after is not None and instant(after) > now:
                 raise ValueError(f"{name} stays: its retention ends at {after}")
 
     def _record(self, id: str) -> Record | None:

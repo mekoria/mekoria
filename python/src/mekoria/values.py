@@ -190,8 +190,13 @@ def is_real_date(timestamp: str) -> bool:
     return 1 <= month <= 12 and 1 <= day <= (30 if month in (4, 6, 9, 11) else 31)
 
 
+_DAYS_TO_1970 = 719_468
+"""The number of days from 1 March of the year 0 to 1 January 1970."""
+
+
 def instant(timestamp: str) -> int:
-    """Return the instant a timestamp names, in nanoseconds, to compare with others.
+    """Return the instant a timestamp names, in nanoseconds since 1970 in UTC, as
+    `time.time_ns()` gives the time of now. It is negative before 1970.
 
     The datetime type of Python keeps six of the nine fractional digits.
     """
@@ -202,6 +207,7 @@ def instant(timestamp: str) -> int:
     shifted = year - (month < 3)
     days = shifted * 365 + shifted // 4 - shifted // 100 + shifted // 400
     days += (153 * ((month - 3) % 12) + 2) // 5 + day - 1
+    days -= _DAYS_TO_1970
     minutes = (days * 24 + hour) * 60 + minute
     if match[8]:
         offset = int(match[9]) * 60 + int(match[10])

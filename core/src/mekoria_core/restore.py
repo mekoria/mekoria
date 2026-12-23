@@ -27,7 +27,7 @@ from mekoria.validate import validate
 from mekoria.values import instant
 from mekoria_core.content import ContentStore, Logged
 from mekoria_core.keys import RecordsKey
-from mekoria_core.store import _UNIX_EPOCH, _embedded, _insert, _make_tables
+from mekoria_core.store import _embedded, _insert, _make_tables
 from mekoria_core.vault import NO_TOMBSTONES, Vault
 
 _PAGE = 1000
@@ -198,7 +198,7 @@ class _Restoration:
                 """,
                 [
                     manifest.export_id,
-                    instant(manifest.created_at) - _UNIX_EPOCH,
+                    instant(manifest.created_at),
                     manifest.tree.base,
                     manifest.tree.size,
                     manifest.scope.content == "included",

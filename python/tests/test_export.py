@@ -26,6 +26,7 @@ from test_values import mutate, places
 from mekoria.bag import Bag, _is_junction
 from mekoria.errors import NotIJson
 from mekoria.export import (
+    Checkpoint,
     ContentState,
     ContentUnavailable,
     Export,
@@ -35,6 +36,7 @@ from mekoria.export import (
     Manifest,
     UnsupportedVersion,
 )
+from mekoria.export.manifest import TreeLine
 from mekoria.models import (
     Document,
     Embedded,
@@ -417,6 +419,51 @@ def test_manifest_agrees_with_the_schema_on_changed_ones():
     pool = [container[key] for start in starts for container, key in places(start)]
     changed = (mutate(rng.choice(starts), pool, rng) for _ in range(3000))
     assert sum(map(check_agreement, changed)) > 100
+
+
+NODE = {"start": 24, "count": 2, "hash": DIGEST}
+"""24 is a multiple of 3 and 6 too, which are no powers of two."""
+CHECKPOINT = Export(GOLDEN_BAG).manifest.checkpoint().to_dict()
+
+
+def is_a_node(line: dict) -> bool:
+    start, count = line["start"], line["count"]
+    return start < 2**53 and count in {2**n for n in range(53)} and start % count == 0
+
+
+def is_of_a_cell(checkpoint: dict) -> bool:
+    return checkpoint["cell_id"][14] == "7" and checkpoint["size"] < 2**53
+
+
+@pytest.mark.parametrize(
+    ("model", "schema", "start", "follows_the_rules"),
+    [
+        (TreeLine, "tree", NODE, is_a_node),
+        (Checkpoint, "checkpoint", CHECKPOINT, is_of_a_cell),
+    ],
+)
+def test_small_models_agree_with_their_schemas(model, schema, start, follows_the_rules):
+    """Each field with each of many values, and each field left out."""
+    values = ["", "x", 0, 1, 2, 3, 4, 6, 8, -1, 1.5, 2.0, 2**53, True, None, [], {}]
+    values += [UUID_V5, UUID_V7, UUID_V7.upper(), DIGEST, DIGEST[:-1], DIGEST + "0"]
+    values += [DIGEST.upper(), DIGEST + "\n", "2026-02-30T00:00:00Z", "2026-02-28"]
+    values += ["2026-02-28T00:00:00+09:00", "0.1", "0.2"]
+    changed = [start, start | {"other": 1}]
+    for name in start:
+        changed.append({key: start[key] for key in start if key != name})
+        changed += [start | {name: value} for value in values]
+    accepted = 0
+    for one in changed:
+        expected = validator(schema).is_valid(one) and follows_the_rules(one)
+        try:
+            made = model.model_validate_json(json_line(one))
+        except ValueError:
+            assert not expected, one
+        else:
+            assert expected, one
+            assert canonical(made.to_dict()) == canonical(one)
+        accepted += expected
+    assert accepted >= 10
 
 
 # The content

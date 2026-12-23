@@ -30,7 +30,6 @@ from mekoria.values import instant, sha512, timestamp
 
 CELL = "0193d5a0-0000-7000-8000-000000000001"
 EARLY = "2026-11-06T17:02:31+09:00"
-EPOCH = instant("1970-01-01T00:00:00Z")
 
 
 class Fixed(Connector):
@@ -154,7 +153,7 @@ def test_the_first_run_writes_a_full_export(tmp_path):
     # Every record has the time of the run, and so has the export.
     for record in export.records():
         assert record.recorded_at == export.manifest.created_at
-        assert before <= instant(record.recorded_at) - EPOCH <= after
+        assert before <= instant(record.recorded_at) <= after
     assert source.occurred_at == source.recorded_at
 
 
@@ -189,7 +188,7 @@ def test_a_later_run_writes_what_is_new(tmp_path):
     assert second.manifest.scope.previous_export_id == first.manifest.export_id
     assert instant(second.manifest.created_at) > instant(first.manifest.created_at)
     # The time of the run, not the time of the export before.
-    assert before <= instant(second.manifest.created_at) - EPOCH <= after
+    assert before <= instant(second.manifest.created_at) <= after
     records = by_type(second.records())
     assert {name: len(some) for name, some in records.items()} == {
         "document": 1,
@@ -603,6 +602,16 @@ def test_no_record_over_the_limits_is_written(tmp_path):
     assert hidden(tmp_path) == {".cursors"}
 
 
+def test_a_first_export_is_checked_with_the_limits_given(tmp_path):
+    """As a later one is. The lines of its manifest are longer than this limit."""
+    connector = Fixed()
+    connector.found = [found()]
+    message = "bag-valid was not made: .* over 50 characters"
+    with pytest.raises(ExportError, match=message):
+        connector.run(tmp_path, cell_id=CELL, limits=Limits(line_length=50))
+    assert exports_in(tmp_path) == []
+
+
 # One run at a time
 
 
@@ -853,7 +862,7 @@ def test_a_clock_that_steps_back(tmp_path, monkeypatch):
         connector.found = [found(version=str(number), content=b"%d" % number)]
         export = run(connector, tmp_path)
         created = instant(export.manifest.created_at)
-        assert created == EPOCH + number * 10**17
+        assert created == number * 10**17
         assert created < instant(first.manifest.created_at)
         times = {instant(record.recorded_at) for record in export.records()}
         assert times == {created}

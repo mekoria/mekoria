@@ -54,8 +54,7 @@ def test_the_store_gives_each_record_its_place(store, tmp_path):
     assert [record.seq for record in first + second] == [0, 1, 2, 3, 4]
     assert len({record.recorded_at for record in first}) == 1
     assert len({record.salt for record in first + second}) == 5
-    epoch = instant("1970-01-01T00:00:00Z")
-    assert before <= instant(first[0].recorded_at) - epoch <= time.time_ns()
+    assert before <= instant(first[0].recorded_at) <= time.time_ns()
     assert check_store(store, tmp_path) == first + second
 
 
