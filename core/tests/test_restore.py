@@ -301,7 +301,7 @@ def test_what_was_written_after_the_last_export(keeping, app, restore, tmp_path)
         assert check_content(store, copy) == contents
         assert first.id in contents and second.id not in contents
         assert list(store.records())[-1] == done
-        with pytest.raises(ValueError, match="has a hold, L"):
+        with pytest.raises(ValueError, match="has a hold, 'L'"):
             store.destroy([draft.id], actor_id=SOMEONE.id, policy=REQUEST)
         # The source gives it again, and the cell has it.
         connector = Fixed()

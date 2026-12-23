@@ -8,12 +8,16 @@ from itertools import pairwise
 from typing import NamedTuple
 
 from mekoria.bag import MANIFEST
-from mekoria.rules import can_be_withdrawn, references, target_types
+from mekoria.rules import (
+    broken_destruction,
+    broken_labels,
+    references,
+    target_types,
+)
 from mekoria.tree import roots, to_text
 from mekoria.validate.checkpoint import Checkpoint, disagreement
 from mekoria.validate.export import UNREADABLE, Export
 from mekoria.validate.report import CHECKS, Recorder
-from mekoria.values import instant
 
 PARENTS = {"version": "document_id", "document": "source_id"}
 _TREE_CHECKS = tuple(name for name in CHECKS if name.startswith("tree-"))
@@ -367,15 +371,8 @@ def _check_relabel(
         _skip_absent(run, export, "relabel-target", report)
         return
 
-    def fail(message: str) -> None:
-        report.fail("relabel-target", export.path, event["id"], message)
-
-    given = event["changes"].get("set", {})
-    if "hold" in given and target["type"] not in ("version", "document"):
-        fail(f"it gives a hold to a record of type {target['type']}")
-    if "withdrawn" in given and not can_be_withdrawn(target):
-        action = f" with the action {target['action']}" if "action" in target else ""
-        fail(f"it withdraws a record of type {target['type']}{action}")
+    for check, message in broken_labels(event, target):
+        report.fail(check, export.path, event["id"], message)
 
 
 def _check_embedded(
@@ -437,19 +434,7 @@ def _check_tombstone(
     document = run.held.get(target["document_id"])
     if document is None:
         _skip_absent(run, export, "tombstone-hold", report)
-    for record in (target, document):
-        if record and "hold" in labels(record):
-            fail("tombstone-hold", f"the {record['type']} {record['id']} has a hold")
-
-    if tombstone["policy"]["kind"] != "retention":
-        return
-    retention = labels(target).get("retention")
-    if retention is None:
-        fail("tombstone-policy", "its target has no retention label")
-        return
-    if retention["policy"] != tombstone["policy"]["reference"]:
-        message = "its reference is not the policy of the target's retention label"
-        fail("tombstone-policy", message)
-    until = retention.get("delete_after")
-    if until and instant(tombstone["occurred_at"]) < instant(until):
-        fail("tombstone-early", f"the target's delete_after is {until}")
+    document_labels = None if document is None else labels(document)
+    broken = broken_destruction(tombstone, target, labels(target), document_labels)
+    for check, message in broken:
+        fail(check, message)

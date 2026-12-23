@@ -5,40 +5,14 @@ from bisect import bisect_right
 from collections.abc import Iterable, Iterator
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, overload
+from typing import overload
 
 from mekoria.bag import MANIFEST
 from mekoria.errors import ContentUnavailable, ExportError
 from mekoria.export.reader import ContentState, Export, Once, Pointer, R
+from mekoria.labels import Relabels
 from mekoria.models import Embedded, Event, Labels, Record, Version
 from mekoria.values import Limits
-
-_REMOVED = object()
-"""The value of a label that an Event removed. A label can be null."""
-
-
-class Relabels:
-    """What `relabeled` Events changed, to give effective labels (section 3.4)."""
-
-    def __init__(self) -> None:
-        self._last: dict[str, dict[str, Any]] = {}
-        """The last value that Events gave each label, by the target's id."""
-
-    def add(self, target_id: str, changes: dict[str, Any]) -> None:
-        """Add the `changes` of an Event. Events are added in the order of `seq`."""
-        labels = self._last.setdefault(target_id, {})
-        labels.update(dict.fromkeys(changes.get("unset", ()), _REMOVED))
-        labels.update(changes.get("set", {}))
-
-    def labels(self, record: Record) -> Labels:
-        """Return the labels of a record after the Events that were added."""
-        changes = self._last.get(record.id)
-        if changes is None:
-            return record.labels
-        labels = {**record.labels.to_dict(), **changes}
-        return Labels.model_validate(
-            {name: value for name, value in labels.items() if value is not _REMOVED}
-        )
 
 
 class Series:
@@ -138,21 +112,14 @@ class Series:
         self._holder(record)
         return self._once.get("relabels", self._read_relabels).labels(record)
 
-    def _read_relabels(self) -> "Relabels":
+    def _read_relabels(self) -> Relabels:
         found = Relabels()
-        # Each export covers the positions after those of the export before.
         for export in self.exports:
-            # Not the Events themselves, which take six times the memory.
-            changes = {}
             for event in export.records(Event):
-                if event.changes is None:
-                    continue
-                if event.seq in changes:
-                    message = f"two relabeled Events have the seq {event.seq}"
-                    raise ExportError(f"{export.path}: {message}")
-                changes[event.seq] = (event.target_id, event.changes.to_dict())
-            for _, change in sorted(changes.items()):
-                found.add(*change)
+                try:
+                    found.add(event)
+                except ValueError as error:
+                    raise ExportError(f"{export.path}: {error}") from None
         return found
 
     def _holder(self, record: Record) -> Export:

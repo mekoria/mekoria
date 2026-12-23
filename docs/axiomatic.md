@@ -232,7 +232,7 @@ The parts of FR1 to FR5, of FR8 and of FR10 that `core/` satisfies:
 | S9 | FR3 | Anyone can check the stored files for damage without the key. | OCFL objects whose digests are those of the encrypted bytes (`content.py`) |
 | S10 | FR3 | A content is in the store exactly when its record is. | The file first, then the record and the key in one transaction, and a note that the next writer uses to clean up (`content.py`, `vault.py`) |
 | S11 | FR4 | Nobody can read a destroyed content, also not with an older copy of the database. | The other keys are encrypted with a new master key, and the old one is destroyed (`vault.py`) |
-| S12 | FR4 | Content under a hold stays. Before the end of its retention, only a deletion request destroys it. | The labels at that moment, from the records, and the clock (`_check_destruction`) |
+| S12 | FR4 | Content under a hold stays. Before the end of its retention, only a deletion request destroys it. | The labels at that moment, from the records, the clock, and the rules that the validator uses too (`_check_destruction`, `broken_destruction`) |
 | S13 | FR5 | An export has every record that the cell had when it began, and fits the exports before it. | The end of the export is chosen under the lock for writers, and saved (`export`) |
 | S14 | FR8 | A person sees a Document only by the list that its source gave last, and only if that list is not older than the maximum age. | The list of the last version that the connector gave, written with each new Version and at the end of a run that read all; a time for each Source, saved with the cursor; and row-level security for the role of the readers (`_append`, `_end_run`, `may_read`, `Reader`) |
 | S15 | FR5 | An export of a filtered series adds no content that the first export of a new series with the same filter would leave out. | A question to the filter for each Version whose content the export would hold, for its Document and for its Source, and a refusal (`_refuse_hidden_content`) |
@@ -341,7 +341,12 @@ This part is decoupled.
 - **E4 is satisfied in part only.** The validator and the writer share `tree.py`,
   `rules.py`, `bag.py` and `values.py`. A mistake in the hashes of the tree would be
   in both. The tests therefore compute the tree a second time, from RFC 9162 and
-  with another JSON library (`python/tests/spec_support.py`).
+  with another JSON library (`python/tests/spec_support.py`). The store uses the
+  rules on holds, on the retention and on the labels that an Event can give from
+  `rules.py` too. If one of them allows too much, the store does what the spec forbids,
+  such as to destroy a content under a hold, and the validator does not report it. The
+  tests of the validator therefore write exports that break each of these rules, with
+  nothing from `rules.py` (`python/tests/test_validate_faults.py`).
 - **E6 and E5.** The writer calls the validator, so a new check can refuse an export
   that could be written before.
 

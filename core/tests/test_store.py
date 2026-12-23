@@ -388,11 +388,16 @@ def test_a_relabeled_event_can_name_any_record(store, tmp_path):
 
 def test_only_a_version_or_a_document_gets_a_hold(store, tmp_path):
     share, someone, file, one = scene()
-    store.append([share, someone, file, one])
+    two = version(file, "2", b"2")
+    sent = event(someone, one, "sent_external", recipients=[someone.id])
+    link = edge(CELL, two, one, [sent])
+    why = decision(someone, sent)
+    store.append([share, someone, file, one, two, sent, link, why])
     hold = {"hold": ["case 7"]}
 
-    for target in (share, someone):
-        refused(store, [relabel(someone, target, set=hold)], "can have a hold")
+    for target in (share, someone, sent, link, why):
+        message = "it gives a hold to a record of type"
+        refused(store, [relabel(someone, target, set=hold)], message)
     for target in (file, one):
         store.append([relabel(someone, target, set=hold)])
     store.append([relabel(someone, share, unset=["hold"])])
@@ -418,12 +423,13 @@ def test_only_some_records_can_be_withdrawn(store, tmp_path):
     )
 
     for target in (share, someone, file, one):
-        message = f"a record of type {target.model.model_fields['type'].default} cannot"
+        name = target.model.model_fields["type"].default
+        message = f"it withdraws a record of type {name}$"
         refused(store, [relabel(someone, target, set=withdrawn)], message)
-    message = "an Event with the action relabeled cannot be withdrawn"
-    refused(store, [relabel(someone, held, set=withdrawn)], message)
+    message = "it withdraws a record of type event with the action"
+    refused(store, [relabel(someone, held, set=withdrawn)], f"{message} relabeled")
     # The target can come before the Event in the same call.
-    message = "an Event with the action embedded cannot be withdrawn"
+    message = f"{message} embedded"
     refused(store, [embedded, relabel(someone, embedded, set=withdrawn)], message)
     as_written = version(file, "3", labels=Labels(withdrawn=True))
     refused(store, [as_written], "only a relabeled Event can give the label withdrawn")

@@ -1071,6 +1071,23 @@ def content_destroyed_under_a_hold_and_another_label(s):
     return [s.cell.export().path]
 
 
+@fault("tombstone-hold")
+def policy_destroyed_content_under_a_hold(s):
+    """The retention is over, and the hold goes on."""
+    s.cell.relabel(s.sato, s.prices_1, {"hold": ["LH-1"]})
+    s.cell.is_held = lambda version: False
+    s.cell.destroy(s.sato, s.prices_1, retention=True)
+    return [s.cell.export().path]
+
+
+@fault("tombstone-hold")
+def policy_destroyed_content_under_a_hold_of_its_document(s):
+    s.cell.relabel(s.sato, s.prices, {"hold": ["LH-1"]})
+    s.cell.is_held = lambda version: False
+    s.cell.destroy(s.sato, s.prices_1, retention=True)
+    return [s.cell.export().path]
+
+
 @fault("tombstone-policy")
 def tombstone_names_another_policy(s):
     s.cell.clock = 6 * DAY
@@ -1101,6 +1118,16 @@ def content_destroyed_too_early_and_recorded_in_time(s):
     tombstone = s.cell.destroy(s.sato, s.prices_1, retention=True)
     assert tombstone["occurred_at"] == tombstone["recorded_at"] == timestamp(until)
     tombstone["occurred_at"] = timestamp(until - 1)
+    return [s.cell.export().path]
+
+
+@fault("tombstone-early")
+def content_destroyed_a_nanosecond_before_a_time_in_another_zone(s):
+    """Neither the two texts nor the whole seconds show that it was too early."""
+    retention = s.prices_1["labels"]["retention"]
+    retention["delete_after"] = "2026-11-05T15:00:00.000000001-09:00"
+    tombstone = s.cell.destroy(s.sato, s.prices_1, retention=True)
+    assert tombstone["occurred_at"] == "2026-11-06T09:00:00+09:00"
     return [s.cell.export().path]
 
 

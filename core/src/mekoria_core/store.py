@@ -37,7 +37,7 @@ from mekoria.export import (
     series_in,
     write_export,
 )
-from mekoria.export.series import Relabels
+from mekoria.labels import Relabels
 from mekoria.models import (
     AccessEntry,
     Document,
@@ -51,7 +51,12 @@ from mekoria.models import (
     Version,
     read_record,
 )
-from mekoria.rules import can_be_withdrawn, references, target_types
+from mekoria.rules import (
+    broken_destruction,
+    broken_labels,
+    references,
+    target_types,
+)
 from mekoria.sdk import (
     Connector,
     Content,
@@ -63,7 +68,7 @@ from mekoria.sdk import (
     read_content,
 )
 from mekoria.tree import Piece, leaf_hash, roots, to_text
-from mekoria.values import instant, timestamp
+from mekoria.values import timestamp
 from mekoria_core.content import Staged
 from mekoria_core.vault import NewContent, Vault, holding
 
@@ -828,8 +833,7 @@ class Store:
         bodies = [record.to_dict() for record in records]
         named = {target for body in bodies for _, target in references(body)}
         types = self._types(map(UUID, named))
-        earlier: dict[str, dict] = {}
-        """The records before this one in records, by their ids."""
+        relabeled = self._relabeled(bodies)
         for record, body in zip(records, bodies, strict=True):
             place = f"{record.type} {record.id}"
             for path, target in references(body):
@@ -840,27 +844,33 @@ class Store:
                 if types[target] not in target_types(body, path):
                     message = f"{path} names a record of type {types[target]}"
                     raise ValueError(f"{place}: {message}")
-            given = body.get("changes", {}).get("set", {})
-            if "hold" in given:
-                if types[body["target_id"]] not in ("version", "document"):
-                    message = "only a Version or a Document can have a hold"
+            if "changes" in body:
+                for _, message in broken_labels(body, relabeled[body["target_id"]]):
                     raise ValueError(f"{place}: {message}")
-            if "withdrawn" in given:
-                target = earlier.get(body["target_id"])
-                if target is None:
-                    found = self._record(body["target_id"])
-                    assert found is not None, "types has its type"
-                    target = found.to_dict()
-                if not can_be_withdrawn(target):
-                    action = target.get("action")
-                    kind = (
-                        f"an Event with the action {action}"
-                        if action
-                        else f"a record of type {target['type']}"
-                    )
-                    raise ValueError(f"{place}: {kind} cannot be withdrawn")
             types[record.id] = record.type
-            earlier[record.id] = body
+            relabeled[record.id] = body
+
+    def _relabeled(self, bodies: list[dict]) -> dict[str, dict]:
+        """Return what `broken_labels` reads of the records that the cell has and that
+        `relabeled` Events in bodies target, by their ids.
+
+        That is the type, and the action of an Event. Other records can be large, so
+        this does not read them.
+        """
+        wanted = [UUID(body["target_id"]) for body in bodies if "changes" in body]
+        if not wanted:
+            return {}
+        rows = self._connection.execute(
+            """
+            SELECT id, type, CASE type WHEN 'event' THEN body END
+            FROM mekoria.record WHERE id = ANY(%s)
+            """,
+            [wanted],
+        )
+        return {
+            str(id): {"type": type} if body is None else json.loads(body)
+            for id, type, body in rows
+        }
 
     @_closing
     def run(
@@ -1194,8 +1204,7 @@ class Store:
                 pass
             with self._writing():
                 seq, now = self._next()
-                for target in targets:
-                    self._check_destruction(vault, target, policy, now)
+                versions = [self._undestroyed(vault, target) for target in targets]
                 # The retention was checked at this time, so it is the occurred_at, also
                 # if the Tombstones are written later or the clock goes back.
                 fields = {
@@ -1218,7 +1227,8 @@ class Store:
                     for number, draft in enumerate(drafts)
                 ]
                 self._check(tombstones)
-                for tombstone in tombstones:
+                for tombstone, version in zip(tombstones, versions, strict=True):
+                    self._check_destruction(tombstone, version)
                     read_record(tombstone.to_json().encode("utf-8"))
                 text = json.dumps(
                     [{"id": draft.id, "fields": draft.fields} for draft in drafts]
@@ -1258,10 +1268,9 @@ class Store:
         )
         return [id for [id] in rows]
 
-    def _check_destruction(
-        self, vault: Vault, version_id: str, policy: Policy, now: int
-    ) -> None:
-        """Raise ValueError if section 4.8 does not allow to destroy a content now."""
+    def _undestroyed(self, vault: Vault, version_id: str) -> Version:
+        """Return a Version whose content the cell has. Raises ValueError for another
+        one."""
         version = self._version(version_id)
         name = f"the content of Version {version_id}"
         kept = vault.find(version_id)
@@ -1269,22 +1278,21 @@ class Store:
             raise ValueError(f"the cell does not have {name}")
         if kept.is_destroyed:
             raise ValueError(f"{name} was destroyed before")
+        return version
+
+    def _check_destruction(self, tombstone: Record, version: Version) -> None:
+        """Raise ValueError if a hold or a retention does not allow a Tombstone that the
+        cell has not written yet (section 4.8). version is its target."""
         document = self._record(version.document_id)
         assert document is not None, "a Version names its Document"
-        labels = self._labels(version)
-        for record, found in ((version, labels), (document, self._labels(document))):
-            if found.hold:
-                message = f"{record.type} {record.id} has a hold"
-                raise ValueError(f"{name} stays: {message}, {found.hold[0]}")
-        if policy.kind == "retention":
-            retention = labels.retention
-            if retention is None or retention.policy != policy.reference:
-                label = "no retention label" if retention is None else retention.policy
-                message = f"the policy is {policy.reference}, and the Version has"
-                raise ValueError(f"{name} stays: {message} {label}")
-            after = retention.delete_after
-            if after is not None and instant(after) > now:
-                raise ValueError(f"{name} stays: its retention ends at {after}")
+        broken = broken_destruction(
+            tombstone.to_dict(),
+            version.to_dict(),
+            self._labels(version).to_dict(),
+            self._labels(document).to_dict(),
+        )
+        for _, message in broken:
+            raise ValueError(f"the content of Version {version.id} stays: {message}")
 
     def _record(self, id: str) -> Record | None:
         row = self._connection.execute(
@@ -1304,15 +1312,13 @@ class Store:
         rows = self._connection.execute(
             """
             SELECT body FROM mekoria.record
-            WHERE target_id = %s AND type = 'event' AND seq < %s ORDER BY seq
+            WHERE target_id = %s AND type = 'event' AND seq < %s
             """,
             [record.id, stop],
         )
         relabels = Relabels()
         for [body] in rows:
-            event = read_record(body.encode("utf-8"))
-            if isinstance(event, Event) and event.changes:
-                relabels.add(event.target_id, event.changes.to_dict())
+            relabels.add(read_record(body.encode("utf-8")))
         return relabels.labels(record)
 
     @_closing

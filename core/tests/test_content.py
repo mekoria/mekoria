@@ -17,6 +17,7 @@ import time
 import tracemalloc
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 
@@ -580,7 +581,7 @@ def test_a_content_that_is_copied_later(keeping, tmp_path):
     assert check_content(keeping, tmp_path) == {one: b"one", two: b"two"}
     assert contents_of(read(tmp_path / "exports")) == {one: b"one", two: b"two"}
     # The cell writes a Tombstone to give up the bytes (section 3.4).
-    message = "an Event with the action embedded cannot be withdrawn"
+    message = "it withdraws a record of type event with the action embedded"
     with pytest.raises(ValueError, match=message):
         keeping.append([relabeled(later.id, set={"withdrawn": True})])
 
@@ -1246,32 +1247,41 @@ def test_a_retention_policy(keeping, tmp_path):
     over = retained(keeping, "over", delete_after="2025-01-01T00:00:00Z")
     without = retained(keeping, "without")
     later = retained(keeping, "later", delete_after="2999-01-01T00:00:00Z")
+    # In five hours. As a text, it is four hours before the time of the Tombstone.
+    zone = timezone(timedelta(hours=-9))
+    until = (datetime.now(zone) + timedelta(hours=5)).isoformat(timespec="seconds")
+    soon = retained(keeping, "soon", delete_after=until)
     [other] = keep(keeping, b"other")
     policy = Policy(kind="retention", reference="7-years")
     wrong = Policy(kind="retention", reference="10-years")
     size = keeping.size()
 
     for ids_, given, message in (
-        ([over], wrong, "the policy is 10-years, and the Version has 7-years"),
-        ([over, later], policy, "its retention ends at 2999-01-01T00:00:00Z"),
-        ([over, other.id], policy, "and the Version has no retention label"),
+        ([over], wrong, f"the policy is '10-years', and the version {over} has '7-y"),
+        ([over, later], policy, f"{later} ends at 2999-01-01T00:00:00Z"),
+        ([later, over], policy, f"{later} ends at 2999-01-01T00:00:00Z"),
+        ([soon], policy, f"{soon} ends at {until}"),
+        ([over, other.id], policy, f"the version {other.id} has no retention label"),
     ):
         with pytest.raises(ValueError, match=message):
             keeping.destroy(ids_, actor_id=SOMEONE.id, policy=given)
     assert keeping.size() == size
-    assert len(check_content(keeping, tmp_path)) == 4
+    assert len(check_content(keeping, tmp_path)) == 5
 
     tombstones = keeping.destroy([over, without], actor_id=SOMEONE.id, policy=policy)
     assert [one.id for one in tombstones] == [
         ids.tombstone_id(CELL, "key_deleted", id) for id in (over, without)
     ]
-    keeping.destroy([later], actor_id=SOMEONE.id, policy=REQUEST)
+    keeping.destroy([later, soon], actor_id=SOMEONE.id, policy=REQUEST)
     assert check_content(keeping, tmp_path) == {other.id: b"other"}
     keeping.export(tmp_path / "exports")
     read(tmp_path / "exports")
 
 
-def test_a_hold(keeping, tmp_path):
+@pytest.mark.parametrize(
+    "policy", [REQUEST, Policy(kind="retention", reference="7-years")]
+)
+def test_a_hold(keeping, tmp_path, policy):
     one, two = keep(keeping, b"one", b"two")
     file = one.document_id
 
@@ -1280,12 +1290,14 @@ def test_a_hold(keeping, tmp_path):
 
     def is_held(version: Version) -> bool:
         try:
-            keeping.destroy([version.id], actor_id=SOMEONE.id, policy=REQUEST)
+            keeping.destroy([version.id], actor_id=SOMEONE.id, policy=policy)
         except ValueError as error:
-            assert "has a hold, LH-" in str(error)
+            assert "has a hold, 'LH-" in str(error)
             return True
         return False
 
+    for target in (one.id, two.id):
+        change(target, set={"retention": {"policy": "7-years"}})
     change(one.id, set={"hold": ["LH-1", "LH-2"]})
     assert is_held(one)
     change(one.id, set={"hold": ["LH-2"]})
@@ -1375,7 +1387,7 @@ def test_a_clock_that_was_wrong_once_ends_no_retention(keeping, tmp_path, monkey
         keeping.append([FILE])
 
     policy = Policy(kind="retention", reference="7-years")
-    with pytest.raises(ValueError, match="its retention ends at"):
+    with pytest.raises(ValueError, match=f"the retention of the version {later} ends"):
         keeping.destroy([over, later], actor_id=SOMEONE.id, policy=policy)
     keeping.destroy([over], actor_id=SOMEONE.id, policy=policy)
     assert check_content(keeping, tmp_path) == {later: b"later"}
@@ -1389,7 +1401,7 @@ def test_the_clock_jumps_after_the_time_of_a_tombstone_was_read(keeping, monkeyp
     monkeypatch.setattr(time, "time_ns", lambda: next(times, now + 2 * hour))
 
     policy = Policy(kind="retention", reference="7-years")
-    with pytest.raises(ValueError, match="its retention ends at"):
+    with pytest.raises(ValueError, match=f"the retention of the version {later} ends"):
         keeping.destroy([later], actor_id=SOMEONE.id, policy=policy)
     assert keeping.read_content(later) == b"later"
 

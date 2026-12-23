@@ -1250,15 +1250,19 @@ def test_a_line_as_long_as_the_limit_is_read():
 def test_a_long_label_is_not_repeated_in_the_report(tmp_path):
     cell = HonestCell(tmp_path)
     source = cell.source()
-    labels = cell.retention("p" * 100_000)
+    labels = {**cell.retention("p" * 100_000), "hold": ["h" * 100_000]}
     version = cell.version(cell.document(source, "x"), "1", labels=labels)
+    cell.is_held = lambda version: False
     tombstone = cell.destroy(cell.person(source, "a"), version, retention=True)
     tombstone["policy"]["reference"] = "other"
 
     report = validate([cell.export().path])
 
-    assert names(report.failed) == {"tombstone-policy"}
-    assert all(len(finding.message) < 200 for finding in report.failed)
+    name = f"the version {version['id']}"
+    assert {finding.name: finding.message for finding in report.failed} == {
+        "tombstone-hold": f"{name} has a hold, '{'h' * 100}…'",
+        "tombstone-policy": f"the policy is 'other', and {name} has '{'p' * 100}…'",
+    }
 
 
 def test_hostile_files_do_not_take_long(tmp_path):

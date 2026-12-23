@@ -34,7 +34,7 @@ from pydantic import (
 from pydantic_core import core_schema
 
 from mekoria.errors import LimitReached
-from mekoria.rules import broken_rules, references
+from mekoria.rules import broken_rules, can_be_held, references
 from mekoria.tree import leaf_hash, to_text
 from mekoria.values import (
     MAX_INTEGER,
@@ -434,8 +434,6 @@ class Record(_Object):
     A record is made with the class of its type.
     """
 
-    _can_be_held: ClassVar[bool] = False
-
     id: Uuid
     type: str
     spec_version: Literal["0.2"] = "0.2"
@@ -469,11 +467,11 @@ class Record(_Object):
 
     @model_validator(mode="after")
     def _check_rules(self) -> Self:
-        if self.labels.hold and not self._can_be_held:
+        record = self.to_dict()
+        if self.labels.hold and not can_be_held(record):
             raise ValueError("only a Version or a Document can have a hold label")
         if self.labels.withdrawn:
             raise ValueError("only a relabeled Event can give the label withdrawn")
-        record = self.to_dict()
         broken = [message for _, message in broken_rules(record)]
         for path, target in references(record):
             if target == self.id:
@@ -509,8 +507,6 @@ class Source(Record):
 
 class Document(Record):
     """The logical thing that exists across versions (section 4.2)."""
-
-    _can_be_held = True
 
     type: Literal["document"] = "document"
     source_id: Uuid
@@ -568,8 +564,6 @@ class Version(Record):
     Event can give it another one: `pointer` of an `Export` or a `Series` gives the
     effective one. `access` is None if the source reported no access list.
     """
-
-    _can_be_held = True
 
     type: Literal["version"] = "version"
     document_id: Uuid

@@ -199,6 +199,10 @@ content_destroyed_under_a_hold
     tombstone-hold 0 tombstone
 content_destroyed_under_a_hold_and_another_label
     tombstone-hold 0 tombstone
+policy_destroyed_content_under_a_hold
+    tombstone-hold 0 tombstone
+policy_destroyed_content_under_a_hold_of_its_document
+    tombstone-hold 0 tombstone
 tombstone_names_another_policy
     tombstone-policy 0 tombstone
 tombstone_for_a_version_with_no_policy
@@ -206,6 +210,8 @@ tombstone_for_a_version_with_no_policy
 content_destroyed_too_early
     tombstone-early 0 tombstone
 content_destroyed_too_early_and_recorded_in_time
+    tombstone-early 0 tombstone
+content_destroyed_a_nanosecond_before_a_time_in_another_zone
     tombstone-early 0 tombstone
 two_exports_with_one_id
     series-links 1 data/manifest.json

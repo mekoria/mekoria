@@ -31,8 +31,9 @@ from mekoria.errors import ExportError, LimitReached
 from mekoria.export.disk import flush_directory, flush_tree
 from mekoria.export.manifest import Filter, Manifest, RecordCounts, Scope, Tree
 from mekoria.export.reader import Export
-from mekoria.export.series import Relabels, Series
+from mekoria.export.series import Series
 from mekoria.ids import uuid7
+from mekoria.labels import Relabels
 from mekoria.models import (
     Document,
     Embedded,
@@ -440,7 +441,10 @@ class _Records:
         if filter is not None:
             earlier = (one.id for export in self._earlier for one in export.records())
             given = list(held)
-            held = _choose(given, filter, set(earlier), _relabels(given))
+            relabels = Relabels()
+            for record in given:
+                relabels.add(record)
+            held = _choose(given, filter, set(earlier), relabels)
         with ExitStack() as stack:
             lines = {
                 name: stack.enter_context(files.open(f"data/records/{name}.jsonl"))
@@ -505,16 +509,6 @@ class _Records:
 
     def counts(self) -> RecordCounts:
         return RecordCounts(**{name: self._counts[name] for name in RECORD_TYPES})
-
-
-def _relabels(records: Iterable[Record]) -> Relabels:
-    """Return what the `relabeled` Events of the records changed."""
-    found = Relabels()
-    events = (record for record in records if isinstance(record, Event))
-    for event in sorted(events, key=lambda event: event.seq):
-        if event.changes:
-            found.add(event.target_id, event.changes.to_dict())
-    return found
 
 
 def _choose(

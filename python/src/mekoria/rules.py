@@ -1,13 +1,15 @@
-"""The rules of the spec that need one record only and that its schema cannot express.
+"""Rules of the spec that no schema can express, and that several parts need.
 
-The validator and the models share them. Each function takes a record that its
-schema accepts.
+The validator, the models and the store of a cell share them. `broken_rules` needs one
+record only. `broken_labels` and `broken_destruction` also need the record that an Event
+or a Tombstone targets. Each function takes records that their schemas accept.
 """
 
 from collections.abc import Iterator
 
 from mekoria.ids import id_name, uuid5
 from mekoria.schema import RECORD_TYPES
+from mekoria.values import instant
 
 REFERENCES: dict[str, dict[str, tuple[str, ...]]] = {
     "document": {"source_id": ("source",)},
@@ -57,6 +59,11 @@ def target_types(record: dict, path: str) -> tuple[str, ...]:
     return REFERENCES[record["type"]][path]
 
 
+def can_be_held(record: dict) -> bool:
+    """Tell whether a record can have the label `hold` (section 3.4)."""
+    return record["type"] in ("version", "document")
+
+
 def can_be_withdrawn(record: dict) -> bool:
     """Tell whether a `relabeled` Event can give a record the label `withdrawn`
     (section 3.4)."""
@@ -94,3 +101,56 @@ def broken_rules(record: dict) -> Iterator[tuple[str, str]]:
         changes = record["changes"]
         for name in changes.get("set", {}).keys() & set(changes.get("unset", [])):
             yield "relabel-names", f"{name} is in both set and unset"
+
+
+def broken_labels(event: dict, target: dict) -> Iterator[tuple[str, str]]:
+    """Yield the check of section 8.3 and a message for each label that a `relabeled`
+    Event gives its target, and that the target cannot have (section 4.5).
+
+    target needs only its `type`, and its `action` if it is an Event.
+    """
+    given = event["changes"].get("set", {})
+    kind = f"a record of type {target['type']}"
+    if "action" in target:
+        kind = f"{kind} with the action {target['action']}"
+    if "hold" in given and not can_be_held(target):
+        yield "relabel-target", f"it gives a hold to {kind}"
+    if "withdrawn" in given and not can_be_withdrawn(target):
+        yield "relabel-target", f"it withdraws {kind}"
+
+
+def broken_destruction(
+    tombstone: dict, target: dict, labels: dict, document_labels: dict | None
+) -> Iterator[tuple[str, str]]:
+    """Yield the check of section 8.3 and a message for each rule on holds and retention
+    that a Tombstone breaks (section 4.8).
+
+    target is the Version. labels has its effective labels at the position of the
+    Tombstone, and document_labels has those of its Document. If a validator does not
+    have the Document, it gives None, and no hold of the Document is found. Whoever
+    destroys the content must not give None.
+    """
+    name = f"the version {target['id']}"
+    document = f"the document {target['document_id']}"
+    for held, found in ((name, labels), (document, document_labels or {})):
+        if "hold" in found:
+            yield "tombstone-hold", f"{held} has a hold, {_short(found['hold'][0])}"
+
+    policy = tombstone["policy"]
+    if policy["kind"] != "retention":
+        return
+    retention = labels.get("retention")
+    if retention is None:
+        yield "tombstone-policy", f"{name} has no retention label"
+        return
+    if retention["policy"] != policy["reference"]:
+        message = f"the policy is {_short(policy['reference'])}, and {name} has"
+        yield "tombstone-policy", f"{message} {_short(retention['policy'])}"
+    until = retention.get("delete_after")
+    if until and instant(tombstone["occurred_at"]) < instant(until):
+        yield "tombstone-early", f"the retention of {name} ends at {until}"
+
+
+def _short(text: str) -> str:
+    """Return a text from a record for a message. It can be long."""
+    return repr(text if len(text) <= 100 else f"{text[:100]}…")

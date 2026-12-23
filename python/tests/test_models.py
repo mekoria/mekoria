@@ -39,6 +39,7 @@ from mekoria.models import (
 )
 from mekoria.rules import (
     broken_rules,
+    can_be_held,
     can_be_withdrawn,
     id_name,
     references,
@@ -780,6 +781,13 @@ def test_the_label_withdrawn_is_unset_by_its_name():
     event = {**event_relabeled(), "changes": {"unset": ["withdrawn"]}}
     assert check_agreement(event)
     assert record_from_dict(event).changes.unset == ("withdrawn",)
+
+
+@pytest.mark.parametrize("record_type", RECORD_TYPES)
+def test_which_records_can_have_a_hold(record_type):
+    record = {**example(record_type), "labels": {"hold": ["LH-1"]}}
+    assert can_be_held(record) == (record_type in ("version", "document"))
+    assert check_agreement(record) == can_be_held(record)
 
 
 @pytest.mark.parametrize("record_type", RECORD_TYPES)
