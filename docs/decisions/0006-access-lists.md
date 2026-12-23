@@ -14,10 +14,10 @@ the source would still be on the list of the record.
 
 So the store keeps the list that the source gave last for each Document as working
 state, in tables that the app may change. It is no record. A run that writes a new
-Version replaces the list of its Document in the same transaction. A run that reads
-all that the connector gives replaces the lists of the Documents that the connector
-gives, and notes when the lists of the Source were last complete: the start of that
-run. A Source has one run at a time.
+Version, or a new Event about a Version, replaces the list of the Document in the same
+transaction. A run that reads all that the connector gives replaces the lists of the
+Documents that the connector gives, and notes when the lists of the Source were last
+complete: the start of that run. A Source has one run at a time.
 
 The database decides what a reader sees, with row-level security on the records, the
 contents and their keys. A reader role sees a Document, its Versions, and the Events

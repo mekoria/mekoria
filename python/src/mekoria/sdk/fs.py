@@ -12,10 +12,10 @@ nanoseconds, a colon and the size in bytes. Its `location` is `/` and the path
 of the file's folder. So a file that changes without a new time or size gets no
 new Version, and one whose time alone changes gets one.
 
-Every name is encoded as section 2 of the spec asks: `%` is written as `%25`,
-and each byte that is not UTF-8 and each character that I-JSON forbids as `%`
-and two uppercase hexadecimal digits for each of its bytes. Decode a name by
-replacing each `%XX` with its byte.
+Every name is encoded with `mekoria.values.encode_text`, as section 2 of the spec
+asks: `%` is written as `%25`, and each byte that is not UTF-8 and each character
+that I-JSON forbids as `%` and two uppercase hexadecimal digits for each of its
+bytes. Decode a name by replacing each `%XX` with its byte.
 
 The connector does not follow symbolic links or the junctions of Windows, and
 it leaves out what is not a regular file. A folder that it cannot list, and a
@@ -39,7 +39,7 @@ from typing import Any, BinaryIO
 
 from mekoria import __version__
 from mekoria.sdk.connector import Connector, FoundVersion
-from mekoria.values import timestamp
+from mekoria.values import encode_text, timestamp
 
 _MOUNT_POINT = 0xA0000003
 """stat.IO_REPARSE_TAG_MOUNT_POINT, which only Windows has."""
@@ -83,28 +83,7 @@ def _identity(directory: Path) -> tuple[int, int]:
 
 def encode_name(name: str) -> str:
     """Return a name of the file system as the records have it."""
-    text = os.fsencode(name).decode("utf-8", "surrogateescape")
-    return "".join(map(_encoded, text)) if _needs_encoding(text) else text
-
-
-def _needs_encoding(text: str) -> bool:
-    return "%" in text or any(map(_is_forbidden, text))
-
-
-def _is_forbidden(character: str) -> bool:
-    """Tell whether I-JSON forbids a character: a surrogate or a noncharacter."""
-    point = ord(character)
-    if 0xD800 <= point <= 0xDFFF or 0xFDD0 <= point <= 0xFDEF:
-        return True
-    return point & 0xFFFE == 0xFFFE
-
-
-def _encoded(character: str) -> str:
-    if character != "%" and not _is_forbidden(character):
-        return character
-    # A byte that is not UTF-8 was read as a surrogate, and is that byte again.
-    data = character.encode("utf-8", "surrogateescape")
-    return "".join(f"%{byte:02X}" for byte in data)
+    return encode_text(os.fsencode(name))
 
 
 def _version(status: os.stat_result) -> str:

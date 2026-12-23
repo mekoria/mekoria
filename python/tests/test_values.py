@@ -6,6 +6,7 @@ import math
 import random
 import struct
 from datetime import datetime, timedelta
+from urllib.parse import unquote_to_bytes
 
 import pytest
 import rfc8785
@@ -17,6 +18,7 @@ from mekoria.validate.schemas import errors
 from mekoria.values import (
     Limits,
     canonical,
+    encode_text,
     instant,
     is_real_date,
     parse,
@@ -119,6 +121,39 @@ def test_i_json():
     assert read("0.000e-999") == 0
     # The limit is on the value as a double, and this one is 2^53 - 1.
     assert read("9007199254740991.4") == 2**53 - 1
+
+
+@pytest.mark.parametrize(
+    ("data", "text"),
+    [
+        ("見積書 100%.txt".encode(), "見積書 100%25.txt"),
+        (b"report%80.txt", "report%2580.txt"),
+        (b"report\x80.txt", "report%80.txt"),
+        ("見積".encode("shift_jis"), "%8C%A9%90%CF"),
+        # The three bytes of U+D800, which UTF-8 does not allow.
+        (b"\xed\xa0\x80", "%ED%A0%80"),
+        ("\ufffe\ufdd0\U0010ffff".encode(), "%EF%BF%BE%EF%B7%90%F4%8F%BF%BF"),
+        # The start of a character, and then a whole one.
+        (b"\xe3\x81" + "あ".encode(), "%E3%81あ"),
+        (b"a\x00\r\n\x7f", "a\x00\r\n\x7f"),
+        ("e\u0301 \ufeff\ufffd".encode(), "e\u0301 \ufeff\ufffd"),
+        (b"", ""),
+    ],
+)
+def test_the_text_of_a_source(data, text):
+    assert encode_text(data) == text
+
+
+def test_every_text_of_a_source_can_be_decoded_again():
+    rng = random.Random(4)
+    parts = ["%", "%41", "あ", "\ufffe", "\ufdd0", "\U0001ffff", "\ufffd", "\x00", "a"]
+    pieces = [part.encode() for part in parts] + [b"\xed\xb2\x80", b"\xe3\x81", b"\xf4"]
+    for _ in range(5000):
+        data = b"".join(rng.choices(pieces, k=4)) + rng.randbytes(rng.randrange(4))
+        text = encode_text(data)
+
+        assert unquote_to_bytes(text) == data
+        assert read(json.dumps(text)) == text
 
 
 def test_json_limits():

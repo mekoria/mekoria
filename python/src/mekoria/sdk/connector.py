@@ -14,7 +14,16 @@ from typing import Any, ClassVar
 from mekoria import ids
 from mekoria.export import Export, Series, series_in, write_export
 from mekoria.export.directory import SPOOL
-from mekoria.models import Document, Embedded, Record, Source, Version, read_record
+from mekoria.models import (
+    Document,
+    Embedded,
+    Event,
+    Person,
+    Record,
+    Source,
+    Version,
+    read_record,
+)
 from mekoria.sdk.found import Content as Content  # Version 0.1.0a2 has it here.
 from mekoria.sdk.found import (
     Draft,
@@ -75,10 +84,13 @@ class Connector(ABC):
         str keys. It is complete when `sync` returns: `run` takes it before it
         reads what was found, and saves it only after it has written all of that.
 
-        A cursor only saves work. `run` leaves out each version that the cell
-        has, so returning one again writes no record, and a connector with no
-        cursor can return everything each time. Leaving out a version that the
-        cell does not have loses it.
+        A cursor only saves work. `run` leaves out each version and each event
+        that the cell has, so returning one again writes no record, and a
+        connector with no cursor can return everything each time. Leaving out a
+        version or an event that the cell does not have loses it.
+
+        Return a version again when there is a new event about it: `run` writes
+        the events that the cell does not have, and does not read the content.
 
         A connector that gives access lists has two more rules, because a version
         that the cell has can still change who sees its document. Return a version
@@ -121,9 +133,11 @@ class Connector(ABC):
 
         The export has a Source for the account if the series has none, a
         Document for each document that the series does not have, and a Version
-        for each version that it does not have. A version that it has is left
-        out, whatever else `sync` said of it: a change in the source is a new
-        version. Every record gets the time of the run as its `recorded_at`.
+        for each version that it does not have. It also has the Events that the
+        series does not have, and the Persons that they name. A version that the
+        series has is left out, whatever else `sync` said of it, apart from its
+        new events: a change in the source is a new version. Every record gets
+        the time of the run as its `recorded_at`.
 
         The content of a file is copied once, into a directory beside the
         exports that is deleted at the end, so the run needs twice the space
@@ -213,21 +227,40 @@ class _Writing:
         self.connector = connector
         self.cell_id = cell_id
         self.source_id = source_id
+        self.series = series
         self.spool = spool
         self.limits = limits
         self.known: set[str] = set()
-        """The ids of the Sources, the Documents and the Versions of the cell."""
+        """The ids of the Sources, the Documents and the Versions of the cell. Once a
+        version with events is found, also those of its Persons and Events."""
         self.contents: dict[str, bytes | os.PathLike] = {}
         self.skipped: list[Skipped] = []
         self.seq = 0
         """The position of the next record in the cell's record tree."""
         if series is not None:
             self.seq = series.next_seq
-            for kind in (Source, Document, Version):
-                self.known.update(record.id for record in series.records(kind))
+        self._learn(Source, Document, Version)
         # What the clock says, also if it is before the last export (section 3.5).
         self.now = timestamp(time.time_ns())
         """The recorded_at of every record, and the created_at of the export."""
+
+    def _learn(self, *kinds: type[Record]) -> None:
+        """Read the ids of the records of some types that the cell has."""
+        if self.series is not None:
+            for kind in kinds:
+                self.known.update(record.id for record in self.series.records(kind))
+
+    def _learning(self, found: Iterable[FoundVersion]) -> Iterator[FoundVersion]:
+        """Yield what was found. Before the first version that has events, read which
+        Persons and Events the cell has. It can have many, so a run without events does
+        not read them."""
+        has_read = False
+        for one in found:
+            # make_drafts refuses anything else.
+            if not has_read and isinstance(one, FoundVersion) and one.events:
+                self._learn(Person, Event)
+                has_read = True
+            yield one
 
     def content(self, version: Version) -> bytes | os.PathLike:
         return self.contents[version.id]
@@ -243,7 +276,7 @@ class _Writing:
         drafts = make_drafts(
             self.connector,
             self.source_id,
-            found,
+            self._learning(found),
             holds=self.known.__contains__,
             keep=self._keep,
         )

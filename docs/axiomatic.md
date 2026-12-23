@@ -69,7 +69,7 @@ one of these.
 | FR4 | Destroy the bytes that the cell keeps of a version, only when that is allowed, and say so. | DP4: a new master key for all the other contents, and a Tombstone ([0005](decisions/0005-content-keys.md)) | CN8 | works for the store; a person removes the exports and the backups that have the file |
 | FR5 | Give all of it, or a part, to someone in a form that they can read without Mekoria. | DP5: exports, which are BagIt bags with JSON Lines and OCFL (spec 6 and 7) | CN2, CN4, CN6 | works from Python; there is no command |
 | FR6 | Let that person check it without trusting the one who gave it. | DP6: a validator that reads exports only, and checkpoints that the reader keeps elsewhere (spec 8 and 3.6) | CN2 | works; a checkpoint is not signed |
-| FR7 | Say which version was sent, and why. | DP7: rules that connect versions with events, and questions to a person for the rest | CN1 | not built |
+| FR7 | Say which version was sent, and why. | DP7: rules that connect versions with events, and questions to a person for the rest | CN1 | the store finds the events about the same bytes; there are no rules and no questions |
 | FR8 | Show each person only what the sources let them see. | DP8: the access list that each source gave last, kept by the store, and row-level security for the role of the readers ([0006](decisions/0006-access-lists.md)) | CN9 | works in the store; no connector gives access lists, and no app gives principals |
 | FR9 | Change the software only when the customer decides, and show which public source it was built from. | DP9: releases that the customer pulls, with an attestation ([releasing](releasing.md)) | CN7 | the Python package only |
 | FR10 | Continue a cell from a copy of it. | DP10: a series of exports, and a copy of the directory of the content, which also has the keys and a log of every record ([0007](decisions/0007-restore.md)) | CN6, CN10 | works from Python; there is no command, and nothing makes the copies |
@@ -93,8 +93,8 @@ one of these.
 
 The design has three couplings, and is decoupled apart from them. FR10 comes after FR6,
 because a restore takes only exports that the validator calls valid. FR11 comes before
-FR7, because DP7 reads the label of DP11. The row FR7 is what we expect, because DP7
-does not exist yet.
+FR7, because DP7 reads the label of DP11. The row FR7 is what we expect, because the
+rules and the questions of DP7 do not exist yet.
 
 - **The column DP1** is the widest one. Every part reads or writes records, so a
   change to the format can reach all of them. This follows from C3.
@@ -124,11 +124,12 @@ does not exist yet.
 - **FR7 and DP11.** An answer must leave out a withdrawn record (spec 3.4). So DP7
   reads the effective labels of each record that it uses.
 - **FR8 and DP5, DP7.** Someone can read a document through an answer or through an
-  export. DP7 will have to read through the role of the readers. An export for one
-  person needs a filter that asks the access lists, and the store has none yet. A
-  filtered export also holds each `relabeled` and `embedded` Event and each Tombstone
-  of a record that it holds, whatever the filter says (spec
-  [6.3](../spec/spec.md#63-scope)).
+  export. DP7 chooses with what the app can read, which is every Source, and
+  `Store.events` checks no access list. So an answer can show a person only what the
+  role of the readers gives for that person. An export for one person needs a filter
+  that asks the access lists, and the store has none yet. A filtered export also holds
+  each `relabeled` and `embedded` Event and each Tombstone of a record that it holds,
+  whatever the filter says (spec [6.3](../spec/spec.md#63-scope)).
 - **FR8 and DP3.** A reader reads a content through the store of DP3, and sees its key
   only with its Version.
 - **FR8 and DP2.** A run takes the lists of a Source as current, if the connector
@@ -217,7 +218,7 @@ Version 0.2 of the spec removed two couplings that this matrix had:
 
 ## The store
 
-The parts of FR1 to FR5, of FR8 and of FR10 that `core/` satisfies:
+The parts of FR1 to FR5, of FR7, of FR8 and of FR10 that `core/` satisfies:
 
 | | Part of | Requirement | Design parameter |
 |---|---|---|---|
@@ -234,30 +235,32 @@ The parts of FR1 to FR5, of FR8 and of FR10 that `core/` satisfies:
 | S11 | FR4 | Nobody can read a destroyed content, also not with an older copy of the database. | The other keys are encrypted with a new master key, and the old one is destroyed (`vault.py`) |
 | S12 | FR4 | Content under a hold stays. Before the end of its retention, only a deletion request destroys it. | The labels at that moment, from the records, the clock, and the rules that the validator uses too (`_check_destruction`, `broken_destruction`) |
 | S13 | FR5 | An export has every record that the cell had when it began, and fits the exports before it. | The end of the export is chosen under the lock for writers, and saved (`export`) |
-| S14 | FR8 | A person sees a Document only by the list that its source gave last, and only if that list is not older than the maximum age. | The list of the last version that the connector gave, written with each new Version and at the end of a run that read all; a time for each Source, saved with the cursor; and row-level security for the role of the readers (`_append`, `_end_run`, `may_read`, `Reader`) |
+| S14 | FR8 | A person sees a Document only by the list that its source gave last, and only if that list is not older than the maximum age. | The list of the last version that the connector gave, written with each new Version, with each new Event about one, and at the end of a run that read all; a time for each Source, saved with the cursor; and row-level security for the role of the readers (`_append`, `_end_run`, `may_read`, `Reader`) |
 | S15 | FR5 | An export of a filtered series adds no content that the first export of a new series with the same filter would leave out. | A question to the filter for each Version whose content the export would hold, for its Document and for its Source, and a refusal (`_refuse_hidden_content`) |
 | S16 | FR10 | The directory of the content has every record and every key that the database has, and no older database writes to it, except in the case that [0007](decisions/0007-restore.md) names. | An encrypted copy of each key, and an encrypted log with a line for each transaction, on the disk before the database commits; and a comparison of the end of the log and of the first line of that copy with the database before each write (`add_keys`, `log`, `repair`) |
 | S17 | FR10 | A new store has every record at its position, and each content or its Tombstone. | One transaction that takes the records from the exports, and the later ones and the keys from the directory of S16, and refuses what does not fit (`restore_store`) |
+| S18 | FR7 | The app finds every valid Event about the bytes of a Version, in each Source. | The digest of each Version, saved with its record, and a search by it that leaves out withdrawn Events and checks no access list (`_insert`, `events`) |
 
-| | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 | S14 | S15 | S16 | S17 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| S1 no change | X | | | | | | | | | | | | | | | | |
-| S2 order | x | X | | | | | | | | | | | | | | | |
-| S3 time | | | X | | | | | | | | | | | | | | |
-| S4 follows the spec | | x | | X | | | | | | | | | | | | | |
-| S5 change noticed | | x | | | X | | | | | | | | | | | | |
-| S6 nothing twice | | x | | | | X | | | | | | | | | | | |
-| S7 nothing left out | | | | | | x | X | | | | | | | | | | |
-| S8 secret | | | | | | | | X | | | | | | | | | |
-| S9 check without key | | | | | | | | x | X | | | | | | | | |
-| S10 both or none | | x | | | | | | x | x | X | | | | | | | |
-| S11 destroyed | | x | | | | | | x | | x | X | | (x) | | | | (x) |
-| S12 held | | x | x | | | | | | | | | X | | | | | (x) |
-| S13 complete | | x | | | x | | | x | x | | x | | X | | | | |
-| S14 by the source | | x | | | | x | x | x | | | x | | | X | | | |
-| S15 no hidden content | | | | x | | | | | | x | x | | x | | X | | |
-| S16 log and keys | | x | | | x | | | x | | x | x | | | | | X | |
-| S17 made again | | x | | | x | | | x | x | x | x | | x | | | x | X |
+| | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 | S14 | S15 | S16 | S17 | S18 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| S1 no change | X | | | | | | | | | | | | | | | | | |
+| S2 order | x | X | | | | | | | | | | | | | | | | |
+| S3 time | | | X | | | | | | | | | | | | | | | |
+| S4 follows the spec | | x | | X | | | | | | | | | | | | | | |
+| S5 change noticed | | x | | | X | | | | | | | | | | | | | |
+| S6 nothing twice | | x | | | | X | | | | | | | | | | | | |
+| S7 nothing left out | | | | | | x | X | | | | | | | | | | | |
+| S8 secret | | | | | | | | X | | | | | | | | | | |
+| S9 check without key | | | | | | | | x | X | | | | | | | | | |
+| S10 both or none | | x | | | | | | x | x | X | | | | | | | | |
+| S11 destroyed | | x | | | | | | x | | x | X | | (x) | | | | (x) | |
+| S12 held | | x | x | | | | | | | | | X | | | | | (x) | |
+| S13 complete | | x | | | x | | | x | x | | x | | X | | | | | |
+| S14 by the source | | x | | | | x | x | x | | | x | | | X | | | | |
+| S15 no hidden content | | | | x | | | | | | x | x | | x | | X | | | |
+| S16 log and keys | | x | | | x | | | x | | x | x | | | | | X | | |
+| S17 made again | | x | | | x | | | x | x | x | x | | x | | | x | X | |
+| S18 events by the bytes | | x | | | | | | | | | | | | | | | x | X |
 
 The marks above the diagonal are the two couplings of FR4. S11 and S13: a destruction
 waits until an export with content has all its files. S11 and S12 with S17: a store that
@@ -267,9 +270,9 @@ hold that was set since.
 - **S14 and S6.** The id of a Document comes from the account and the id of the file
   in its source, so a run finds the list of a Document that the cell has, also when
   the version is not new.
-- **S14 and S2.** A run that writes a new Version changes the list of its Document in
-  the same transaction, under the lock for writers. Otherwise a person could see it by
-  the older list until the next run that reads all.
+- **S14 and S2.** A run that writes a new Version, or a new Event about a Version,
+  changes the list of the Document in the same transaction, under the lock for writers.
+  Otherwise a person could see it by the older list until the next run that reads all.
 - **S14 and S7.** If two runs of a Source could overlap, one of them could put back a
   list that the source has replaced, and the cursor could be past that change. The
   cursor is saved in the transaction that writes the lists and their time. If this
@@ -295,6 +298,8 @@ hold that was set since.
   are there.
 - **S17 and S9.** The restore compares the inventories with the log. A file that no
   record explains stops it, unless a killed writer left it.
+- **S18 and S17.** No export has the column with the digests. The restore fills it from
+  the records, because it adds them with the same function as a run (`_insert`).
 
 - **The column S2** is the widest one here. While a store has the lock, nothing that
   it read can change: a name that a record refers to, an id that exists, a label, the

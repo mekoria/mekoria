@@ -12,8 +12,14 @@ from conftest import CELL, conninfo
 from drafts import LONG_AGO, check_store
 
 from mekoria import ids
-from mekoria.models import Fingerprint, Version
-from mekoria.sdk import Connector, FoundVersion, make_drafts
+from mekoria.models import Fingerprint, Identifier, Version
+from mekoria.sdk import (
+    Connector,
+    FoundEvent,
+    FoundPerson,
+    FoundVersion,
+    make_drafts,
+)
 from mekoria.sdk.fs import FsConnector
 from mekoria.values import sha512
 from mekoria_core import Store
@@ -42,6 +48,22 @@ class Fixed(Connector):
 def found(document: str = "a.txt", version: str = "1", **more: Any) -> FoundVersion:
     fields = {"location": "/", "occurred_at": LONG_AGO, "content": b"a"}
     return FoundVersion(document=document, version=version, **(fields | more))
+
+
+def someone(address: str) -> FoundPerson:
+    identifier = Identifier(scheme="email", value=address)
+    return FoundPerson(name=address, identifiers=(identifier,))
+
+
+def sent(*recipients: str, key: str = "sent") -> FoundEvent:
+    """What the owner of a mailbox did with a version."""
+    return FoundEvent(
+        action="sent_external",
+        key=key,
+        actor=someone("owner@example.co.jp"),
+        occurred_at=LONG_AGO,
+        recipients=tuple(map(someone, recipients)),
+    )
 
 
 def kinds(store: Store) -> list[str]:
@@ -75,6 +97,11 @@ def test_the_records_are_those_of_the_sdk(store, tmp_path):
     (folder / "sub").mkdir(parents=True)
     for name in ("a.txt", "b.txt", "sub/a.txt"):
         (folder / name).write_text(name)
+    events = Fixed()
+    events.found = [
+        found("a", events=(sent("x@example.com", "y@example.com"),)),
+        found("b", events=(sent("y@example.com"), sent("z@example.com", key="2"))),
+    ]
 
     def without(record: Any, *names: str) -> dict:
         body = record.to_dict()
@@ -82,17 +109,38 @@ def test_the_records_are_those_of_the_sdk(store, tmp_path):
         names += ("recorded_at", "salt", *(["occurred_at"] if is_source else []))
         return {name: body[name] for name in body if name not in names}
 
-    connector = FsConnector(folder, account="share")
-    store.run(connector)
-    export = connector.run(tmp_path / "exports", cell_id=CELL).export
+    exported = []
+    for connector in (FsConnector(folder, account="share"), events):
+        store.run(connector)
+        export = connector.run(tmp_path / "exports", cell_id=CELL).export
+        exported += export.records()
 
     ours = [without(record, "content") for record in store.records()]
     theirs = sorted(
-        (without(record, "content") for record in export.records()),
+        (without(record, "content") for record in exported),
         key=lambda body: body["seq"],
     )
     assert ours == theirs
-    assert len(ours) == 7
+    # A Source and 3 files, and then a Source, 2 files, 4 people and 3 events.
+    assert len(ours) == 7 + 12
+
+
+def test_a_new_event_about_a_version_that_the_cell_has(store, tmp_path):
+    connector = Fixed()
+    connector.found = [found(events=(sent("x@example.com"),))]
+    assert store.run(connector).written == 6
+    assert store.run(connector).written == 0
+
+    more = sent("x@example.com", "y@example.com", key="2")
+    # Its content is not read again.
+    connector.found = [found(content=tmp_path / "gone", events=(more,))]
+    result = store.run(connector)
+
+    assert (result.written, result.skipped) == (2, ())
+    [*_, person, event] = check_store(store, tmp_path)
+    assert (person.type, event.type) == ("person", "event")
+    [_, last] = store.events(ids.version_id(ids.document_id(SOURCE, "a.txt"), "1"))
+    assert last == event
 
 
 def test_a_source_with_nothing(store, tmp_path):

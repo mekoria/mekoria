@@ -32,7 +32,7 @@ from mekoria import ids
 from mekoria.errors import LimitReached
 from mekoria.models import Document, Embedded, Labels, Person
 from mekoria.sdk import Draft
-from mekoria.tree import to_text
+from mekoria.tree import from_text, to_text
 from mekoria.values import instant, timestamp
 from mekoria_core import Store, create_store
 from mekoria_core import store as store_module
@@ -128,6 +128,102 @@ def test_records_added_while_they_are_read(store, monkeypatch):
 
     assert [first, *reading] == written
     assert store.size() == 5
+
+
+# The events about the same bytes
+
+
+def test_the_events_about_the_same_bytes(store):
+    share, someone, file, one = scene()
+    mail = source(CELL, "mail")
+    sender = person(mail)
+    attached = document(mail, "1/attachment/2")
+    # The other source has the same bytes, and the next version of the file has not.
+    copy, two = version(attached, "a"), version(file, "2", b"2")
+    store.append([share, someone, file, one, mail, sender, attached, copy, two])
+    sent = event(sender, copy, "sent_external", recipients=[sender.id])
+    approved, received = event(someone, one), event(sender, copy, "received")
+    others = [event(someone, two), event(someone, file)]
+    hold = relabel(someone, one, set={"hold": ["case 7"]})
+    written = store.append([sent, others[0], approved, hold, others[1], received])
+
+    expected = [written[0], written[2], written[5]]
+    assert list(store.events(one.id)) == list(store.events(copy.id)) == expected
+    assert list(store.events(two.id)) == [written[1]]
+
+
+def test_an_event_that_is_withdrawn(store):
+    share, someone, file, one = scene()
+    sent, approved = event(someone, one, "sent_external"), event(someone, one)
+    [*_, first, second] = store.append([share, someone, file, one, sent, approved])
+    withdrawn = {"withdrawn": True}
+
+    store.append([relabel(someone, sent, set=withdrawn)])
+    assert list(store.events(one.id)) == [second]
+    store.append([relabel(someone, approved, set=withdrawn)])
+    assert list(store.events(one.id)) == []
+    store.append([relabel(someone, sent, unset=["withdrawn"])])
+    assert list(store.events(one.id)) == [first]
+
+
+def test_more_events_than_one_page(store, monkeypatch):
+    monkeypatch.setattr("mekoria_core.store._PAGE", 3)
+    share, someone, file, one = scene()
+    store.append([share, someone, file, one])
+    written = store.append([event(someone, one) for _ in range(10)])
+    # A whole page is withdrawn, and the next one is not the last.
+    withdrawn = [event(someone, one, "created") for _ in range(6)]
+    store.append(withdrawn)
+    store.append(
+        [relabel(someone, each, set={"withdrawn": True}) for each in withdrawn]
+    )
+    written += store.append([event(someone, one, "modified") for _ in range(2)])
+    reading = store.events(one.id)
+
+    first = next(reading)
+    # Those that are added meanwhile are not among them, as with `records`.
+    store.append([event(someone, one)])
+
+    assert [first, *reading] == written
+    assert len(list(store.events(one.id))) == 13
+
+
+def test_an_event_that_is_added_during_the_search(store, monkeypatch):
+    share, someone, file, one = scene()
+    [*_, written] = store.append([share, someone, file, one, event(someone, one)])
+
+    def add_first(text: str) -> bytes:
+        monkeypatch.undo()
+        store.append([event(someone, one)])
+        return from_text(text)
+
+    monkeypatch.setattr("mekoria_core.store.from_text", add_first)
+    assert list(store.events(one.id)) == [written]
+    assert len(list(store.events(one.id))) == 2
+
+
+@pytest.mark.parametrize("name", ["from_text", "Relabels"])
+def test_an_interrupt_during_the_search(name, store, monkeypatch):
+    """It comes while the events are searched, or while they are read."""
+    share, someone, file, one = scene()
+    store.append([share, someone, file, one, event(someone, one)])
+
+    def stop(*_) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(f"mekoria_core.store.{name}", stop)
+    with pytest.raises(KeyboardInterrupt):
+        next(store.events(one.id))
+    assert store._connection.closed
+
+
+def test_the_events_of_a_version_that_is_not_there(store):
+    share, someone, file, one = scene()
+    store.append([share, someone, file, one])
+    assert list(store.events(one.id)) == []
+    for id in (file.id, version(file, "2").id):
+        with pytest.raises(ValueError, match=f"the cell has no Version {id}"):
+            next(store.events(id))
 
 
 def test_the_clock_goes_back(store, tmp_path, monkeypatch):
@@ -781,25 +877,38 @@ def test_a_store_that_does_not_open_closes_its_connection(owner, app, monkeypatc
 
 
 def test_no_search_reads_the_whole_table(store, owner):
-    """The table grows after PostgreSQL has looked at it, which was small then."""
-    store.append(scene())
+    """The table grows after PostgreSQL has looked at it. It was small then, and all of
+    its Events were about one Version."""
+    [_, someone, file, one] = drafts = scene()
+    store.append(drafts + [event(someone, one) for _ in range(100)])
     owner.execute("VACUUM ANALYZE mekoria.record")
-    file = document(source(CELL))
     for start in range(1000, 3000, 100):
-        store.append([version(file, str(start + number)) for number in range(100)])
+        names = [str(start + number) for number in range(100)]
+        versions = [version(file, name, name.encode()) for name in names]
+        store.append([*versions, *(event(someone, one) for one in versions[:10])])
 
-    store._connection.execute("SELECT pg_stat_force_next_flush()")
-    [rows] = owner.execute(
-        "SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = 'record'"
-    ).fetchone()
+    def rows_read() -> tuple[int, int]:
+        """Return how many rows were read without an index, and with one."""
+        store._connection.execute("SELECT pg_stat_force_next_flush()")
+        return owner.execute(
+            """
+            SELECT seq_tup_read, idx_tup_fetch FROM pg_stat_user_tables
+            WHERE relname = 'record'
+            """
+        ).fetchone()
+
     # PostgreSQL can read all of a small table to look for many ids at once, so this
     # is about 10 rows for each record. With one plan for all it is about 1,000.
-    assert rows < 100 * store.size()
+    before = rows_read()
+    assert before[0] < 100 * store.size()
+    # The cell has 300 Events, and one about this Version.
+    assert len(list(store.events(versions[0].id))) == 1
+    assert sum(rows_read()) - sum(before) < 10
 
 
 def test_a_store_does_not_open_tables_of_another_version(owner, app):
     owner.execute("UPDATE mekoria.cell SET tables_version = 3")
-    with pytest.raises(ValueError, match="version 3, not 6"):
+    with pytest.raises(ValueError, match="version 3, not 7"):
         Store(app)
 
 

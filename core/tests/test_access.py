@@ -15,7 +15,7 @@ import pytest
 from conftest import APP, CELL, OWNER, READER, conninfo
 from psycopg import errors
 from psycopg.conninfo import make_conninfo
-from test_run import Fixed, found
+from test_run import Fixed, found, sent
 
 from mekoria import ids
 from mekoria.errors import ContentUnavailable
@@ -225,6 +225,26 @@ def test_a_batch_has_the_last_list_given(last, store, reader, monkeypatch):
     assert version_of("a.txt", "2") in {record.id for record in store.records()}
     assert seen(store, reader, ALICE) == set()
     assert seen(store, reader, BOB) == both("a.txt") | both("b.txt")
+
+
+def test_a_new_event_is_seen_by_the_list_given_with_it(store, reader, monkeypatch):
+    """Its Version is not new, and the run fails after it is written."""
+    connector = Fixed()
+    connector.found = [given("a.txt", "alice", "bob")]
+    store.run(connector)
+
+    def failing() -> Iterator[Any]:
+        # In the source, bob lost access, and then the file was sent.
+        yield given("a.txt", "alice", events=(sent("x@example.com"),))
+        raise RuntimeError("the source went away")
+
+    monkeypatch.setattr("mekoria_core.store._BATCH", 1)
+    connector.found = failing()
+    with pytest.raises(RuntimeError, match="went away"):
+        store.run(connector)
+
+    assert seen(store, reader, ALICE) == both("a.txt") | {("event", "a.txt")}
+    assert seen(store, reader, BOB) == set()
 
 
 def test_a_version_and_its_list_are_written_together(store, owner):
@@ -777,7 +797,7 @@ def test_a_reader_goes_by_the_role_that_logs_in(owner, server, database):
 
 def test_a_reader_does_not_open_tables_of_another_version(owner, server, database):
     owner.execute("UPDATE mekoria.cell SET tables_version = 4")
-    with pytest.raises(ValueError, match="version 4, not 6"):
+    with pytest.raises(ValueError, match="version 4, not 7"):
         Reader(conninfo(server, database, READER))
 
 

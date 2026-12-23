@@ -22,8 +22,28 @@ import mekoria.sdk.fs
 from mekoria import __version__, ids
 from mekoria.errors import ExportError, LimitReached
 from mekoria.export import Export, Limits, Series
-from mekoria.models import AccessEntry, Document, Labels, Record, Source, Version
-from mekoria.sdk import Connector, FoundVersion, RunResult, Skipped
+from mekoria.models import (
+    AccessEntry,
+    Document,
+    Event,
+    Fingerprint,
+    Identifier,
+    Labels,
+    Person,
+    Record,
+    Source,
+    Version,
+)
+from mekoria.sdk import (
+    Connector,
+    Draft,
+    FoundEvent,
+    FoundPerson,
+    FoundVersion,
+    RunResult,
+    Skipped,
+    make_drafts,
+)
 from mekoria.sdk.fs import FsConnector, encode_name
 from mekoria.validate import validate
 from mekoria.values import instant, sha512, timestamp
@@ -243,7 +263,7 @@ def test_the_numbers_go_on_after_a_version_that_was_embedded_later(
     }
 
 
-def test_the_events_are_read_only_for_a_new_version(tmp_path):
+def test_the_events_are_read_only_if_they_are_needed(tmp_path):
     """A cell can have many. A line that is not a record shows who reads them."""
     cell = HonestCell(tmp_path)
     source = cell.source("share")
@@ -257,9 +277,25 @@ def test_the_events_are_read_only_for_a_new_version(tmp_path):
     connector.kind = source["kind"]
     connector.found = [found()]
     assert run(connector, tmp_path) is None
-    connector.found = [found(), found("d1", "2")]
-    with pytest.raises(ExportError, match=r"event\.jsonl:1"):
-        run(connector, tmp_path, check=False)
+    for needs_them in (found("d1", "2"), found(events=(sent(),))):
+        connector.found = [found(), needs_them]
+        with pytest.raises(ExportError, match=r"event\.jsonl:1"):
+            run(connector, tmp_path, check=False)
+
+
+def test_the_events_are_read_once_for_a_run(tmp_path, monkeypatch):
+    connector = Fixed()
+    connector.found = [found(name, events=(sent(),)) for name in ("d1", "d2", "d3")]
+    run(connector, tmp_path)
+    kinds, whole = [], Series.records
+
+    def records(series: Series, kind: type[Record] = Record):
+        kinds.append(kind)
+        return whole(series, kind)
+
+    monkeypatch.setattr(Series, "records", records)
+    assert run(connector, tmp_path) is None
+    assert kinds == [Source, Document, Version, Person, Event]
 
 
 def test_the_place_and_the_salt_of_each_record(tmp_path):
@@ -407,6 +443,173 @@ def test_check_goes_to_the_writer(tmp_path, monkeypatch):
     run(Fixed("a"), tmp_path)
     run(Fixed("b"), tmp_path, check=False)
     assert given == [True, False]
+
+
+# The people and the events
+
+
+def someone(address: str, name: str | None = None) -> FoundPerson:
+    identifier = Identifier(scheme="email", value=address)
+    return FoundPerson(name=name or address, identifiers=(identifier,))
+
+
+OWNER = someone("tanaka@example.co.jp", "田中 花子")
+SATO = someone("sato@example.com")
+
+
+def sent(*recipients: FoundPerson, key: str = "sent", **fields) -> FoundEvent:
+    fields = {"action": "sent_external", "actor": OWNER, "occurred_at": EARLY} | fields
+    return FoundEvent(key=key, recipients=recipients, **fields)
+
+
+def id_of(person: FoundPerson) -> str:
+    source = ids.source_id(CELL, "box", "sales")
+    return ids.person_id(source, "email", person.identifiers[0].value)
+
+
+def test_the_events_of_a_version(tmp_path):
+    # The version is from EARLY, and was sent after that.
+    then, later = "2026-11-06T18:00:00+09:00", "2026-11-07T09:00:00+09:00"
+    # Another name for the same address, and the same address in other letters.
+    named, other = someone("sato@example.com", "佐藤"), someone("Sato@example.com")
+    first = sent(SATO, named, other, occurred_at=then)
+    second = sent(other, SATO, key="2", occurred_at=later)
+    connector = Fixed()
+    connector.found = [
+        found(events=(first, second)),
+        found("d2", events=(sent(), sent(OWNER, action="approved"))),
+    ]
+    export = run(connector, tmp_path, cell_id=CELL)
+
+    read(tmp_path)
+    records = sorted(export.records(), key=lambda one: one.seq)
+    order = "source document version person person person event event"
+    order += " document version event event"
+    assert [one.type for one in records] == order.split()
+
+    source, _, one, *people, _, _, _, two, _, _ = records
+    for person, given in zip(people, (OWNER, SATO, other), strict=True):
+        assert person.id == id_of(given)
+        assert person.display_name == given.name
+        assert person.identifiers == given.identifiers
+        assert (person.source_id, person.occurred_at) == (source.id, then)
+
+    events = by_type(records)["event"]
+    # The keys of the two versions are the same, and the Events are not.
+    assert [event.id for event in events] == [
+        ids.event_id(source.id, "sent_external", f"{one.id}:sent"),
+        ids.event_id(source.id, "sent_external", f"{one.id}:2"),
+        ids.event_id(source.id, "sent_external", f"{two.id}:sent"),
+        ids.event_id(source.id, "approved", f"{two.id}:sent"),
+    ]
+    assert [event.target_id for event in events] == [one.id] * 2 + [two.id] * 2
+    assert [event.occurred_at for event in events] == [then, later, EARLY, EARLY]
+    assert {(event.actor_id, event.source_id) for event in events} == {
+        (id_of(OWNER), source.id)
+    }
+    # Each recipient is listed once, in the order found. An Event without any has no
+    # list.
+    assert [event.recipients for event in events] == [
+        (id_of(SATO), id_of(other)),
+        (id_of(other), id_of(SATO)),
+        None,
+        (id_of(OWNER),),
+    ]
+
+
+def test_a_new_event_about_a_version_that_the_cell_has(tmp_path):
+    connector = Fixed()
+    connector.found = [found(events=(sent(SATO),))]
+    run(connector, tmp_path, cell_id=CELL)
+    assert run(connector, tmp_path) is None
+
+    # The content is not read again, and what the cell has is not written again.
+    gone = tmp_path / "no such file"
+    more = someone("suzuki@example.com")
+    again = sent(more, action="shared_link", actor=SATO)
+    connector.found = [found(content=gone, events=(sent(more), again))]
+    export = run(connector, tmp_path)
+
+    [person, event] = sorted(export.records(), key=lambda one: one.seq)
+    assert (person.id, event.recipients) == (id_of(more), (id_of(more),))
+    assert (event.action, event.actor_id) == ("shared_link", id_of(SATO))
+    assert len(list(read(tmp_path).records())) == 8
+    assert run(connector, tmp_path) is None
+
+
+def test_the_events_of_a_version_that_cannot_be_read(tmp_path):
+    connector = Fixed()
+    connector.found = [found(content=tmp_path / "none", events=(sent(SATO),))]
+    result = connector.run(tmp_path / "exports", cell_id=CELL)
+    assert [one.type for one in result.export.records()] == ["source"]
+    assert [one.found for one in result.skipped] == connector.found
+
+    connector.found = [found(events=(sent(SATO),))]
+    export = run(connector, tmp_path / "exports")
+    kinds = {name: len(some) for name, some in by_type(export.records()).items()}
+    assert kinds == {"document": 1, "version": 1, "person": 2, "event": 1}
+
+
+@pytest.mark.parametrize(
+    ("event", "message"),
+    [
+        (sent(action="relabeled"), "it has changes only if it is relabeled"),
+        (sent(action="embedded"), "UUID of 'event:embedded:"),
+        (sent(actor=FoundPerson("佐藤", ())), "a person has no identifier"),
+        (sent(FoundPerson("", SATO.identifiers)), "display_name"),
+        (sent(occurred_at="2026-11-06"), "occurred_at"),
+    ],
+)
+def test_an_event_that_a_connector_cannot_give(event, message, tmp_path):
+    connector = Fixed()
+    connector.found = [found(events=(event,))]
+    with pytest.raises(ValueError, match=message):
+        connector.run(tmp_path)
+    assert exports_in(tmp_path) == []
+
+
+def test_the_last_draft_of_each_version():
+    """A program can end a transaction after it: the next content is not read yet."""
+    kept = []
+
+    def keep(one: FoundVersion, document: str, version: str) -> Fingerprint | OSError:
+        kept.append(one.version)
+        is_there = isinstance(one.content, bytes)
+        return Fingerprint(digest=sha512(b"")) if is_there else OSError("gone")
+
+    source = ids.source_id(CELL, "box", "sales")
+    known = ids.version_id(ids.document_id(source, "d1"), "known")
+    drafts = make_drafts(
+        Fixed(),
+        source,
+        [
+            found(),
+            found(version="2", events=(sent(), sent(SATO, key="2"))),
+            found(version="3", content=Path("no such file"), events=(sent(),)),
+            found(version="known"),
+            found(version="known", events=(sent(),)),
+        ],
+        holds=lambda id: id == known,
+        keep=keep,
+    )
+    given = []
+    for one in drafts:
+        is_draft = isinstance(one, Draft)
+        name = one.model.__name__ if is_draft else type(one).__name__
+        given.append((name, is_draft and one.ends_version, len(kept)))
+
+    assert given == [
+        ("Source", False, 0),
+        ("Document", False, 1),
+        ("Version", True, 1),
+        ("Version", False, 2),
+        ("Person", False, 2),
+        ("Event", False, 2),
+        ("Person", False, 2),
+        ("Event", True, 2),
+        ("Skipped", False, 3),
+        ("Event", True, 3),
+    ]
 
 
 # The content

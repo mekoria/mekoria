@@ -10,15 +10,17 @@ import os
 import secrets
 import stat
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, BinaryIO, Protocol
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Protocol
 
 from mekoria import ids, models
 from mekoria.models import (
     Document,
     Embedded,
+    Event,
     Fingerprint,
     Labels,
+    Person,
     Record,
     Referenced,
     Source,
@@ -33,6 +35,45 @@ _CHUNK = 1024 * 1024
 Content = bytes | os.PathLike | Callable[[], BinaryIO]
 """The bytes of a version, the path of a file that has them (a `Path`, not a
 string), or a function that opens a binary file with them."""
+
+
+@dataclass(frozen=True)
+class FoundPerson:
+    """Someone whom a connector found in the source, in an event.
+
+    The cell writes a Person once for each Source, with the name and the time of the
+    first event that they are found in. A later change of the name is not recorded.
+
+    This class is provisional: how the id of a Person is made can change before it is
+    released. The cells that have Persons by then would get each of them again.
+    """
+
+    name: str
+    """The name as the source shows it. If the source has none, give what identifies
+    the person, such as the address."""
+    identifiers: tuple[models.Identifier, ...]
+    """How the source identifies the person, at least one. The id of the Person is made
+    from the first one, character for character: `Yamada@example.com` and
+    `yamada@example.com` are two Persons. So give the same one first each time."""
+
+
+@dataclass(frozen=True)
+class FoundEvent:
+    """Something that a person did with a version, as a connector found it."""
+
+    action: Literal[
+        "created", "modified", "sent_external", "shared_link", "received", "approved"
+    ]
+    key: str
+    """What tells this event from the others with its action about the same version. It
+    is the same each time the connector reads the source. The key in the id of the Event
+    (section 3.1 of the spec) is the id of the Version, a colon and this key."""
+    actor: FoundPerson
+    occurred_at: str
+    """When it happened, as the source reports it: a timestamp, as that of a version."""
+    recipients: tuple[FoundPerson, ...] = ()
+    """The people whom the version was sent to or shared with. One who is given twice
+    is listed once."""
 
 
 @dataclass(frozen=True)
@@ -60,7 +101,7 @@ class FoundVersion:
     """The labels of the Version, if the source gives any."""
     access: tuple[models.AccessEntry, ...] | None = None
     """Who can read the version in the source, if the source reports it. An
-    entry cannot have a `person_id`: a connector cannot give a Person yet.
+    entry cannot have a `person_id`: a connector gives a person only in an event.
 
     The store of `mekoria-core` takes it as the list of the document, also for a
     version that the cell has, and shows the document only to the principals on it.
@@ -69,11 +110,15 @@ class FoundVersion:
     lists must therefore give a version again, with the new list, when the list of its
     document changes. The store keeps the list of a document that a sync no longer
     gives."""
+    events: tuple[FoundEvent, ...] = ()
+    """What people did with the version. If the source reports an event later, give the
+    version again with it: the cell writes the events that it does not have. A version
+    that is given again needs its `access` of now too."""
 
 
 @dataclass(frozen=True)
 class Skipped:
-    """A version that a run left out, to try again in the next run."""
+    """A version that a run left out with its events, to try again in the next run."""
 
     found: FoundVersion
     reason: str
@@ -96,6 +141,10 @@ class Draft:
     fields: Mapping[str, Any]
     """The other fields, by their names. Without an `occurred_at`, it is the time
     when the cell writes the record."""
+    ends_version: bool = False
+    """Whether `make_drafts` gives no more records for the same found version. If you
+    write the drafts in several transactions, end each one after such a draft. Then no
+    Document is written without its Version, and no Version without its Events."""
 
     def write(self, *, cell_id: str, recorded_at: str, seq: int) -> Record:
         """Return the record, with a new salt.
@@ -132,67 +181,107 @@ def make_drafts(
     them, and what was left out because its content could not be read.
 
     source is the id of the Source, which `mekoria.ids.source_id` makes. Make it
-    before `sync`, for the cursor too, so that both belong to one account. There
-    is a Source if the cell does not have it, a Document for each document that is
-    new, and a Version for each new version, which comes right after its Document
-    if that is new too. holds says whether the cell has the record with an id. A
-    draft that was yielded counts as one that the cell has.
+    before `sync`, for the cursor too, so that both belong to one account. holds says
+    whether the cell has the record with an id. A draft that was yielded counts as one
+    that the cell has.
+
+    First there is a Source, if the cell does not have it. Then there are the records
+    of each found version, as far as the cell does not have them: the Document, the
+    Version, and each Event after the Persons that it names. The content is read only
+    if the Version is new. The last one of these records has `ends_version`.
 
     Raises TypeError if found gives something else than `FoundVersion` objects,
-    and ValueError if a version has a field that a connector cannot give.
+    and ValueError if a version has a field that a connector cannot give, or if a
+    person has no identifier.
     """
     given: set[str] = set()
+    drafts: list[Draft] = []
+    """The new records of one found version."""
 
     def is_new(id: str) -> bool:
         return id not in given and not holds(id)
 
-    def draft(model: type[Record], id: str, **fields: Any) -> Draft:
+    def add(model: type[Record], id: str, **fields: Any) -> None:
         given.add(id)
-        return Draft(model, id, fields)
+        drafts.append(Draft(model, id, fields))
+
+    def person(who: FoundPerson, occurred_at: str) -> str:
+        """Return the id of a Person, and add the record if it is new."""
+        if not who.identifiers:
+            raise ValueError("a person has no identifier")
+        first = who.identifiers[0]
+        id = ids.person_id(source, first.scheme, first.value)
+        if is_new(id):
+            add(
+                Person,
+                id,
+                occurred_at=occurred_at,
+                source_id=source,
+                display_name=who.name,
+                identifiers=who.identifiers,
+            )
+        return id
 
     if is_new(source):
-        yield draft(
-            Source,
-            source,
-            kind=connector.kind,
-            account=connector.account,
-            connector=models.Connector(name=connector.name, version=connector.version),
-        )
+        reader = models.Connector(name=connector.name, version=connector.version)
+        fields = {"kind": connector.kind, "account": connector.account}
+        yield Draft(Source, source, {**fields, "connector": reader})
     for one in found:
         if not isinstance(one, FoundVersion):
             kind = type(one).__name__
             raise TypeError(f"sync gave a {kind}, not a FoundVersion")
         document = ids.document_id(source, one.document)
         version = ids.version_id(document, one.version)
-        if not is_new(version):
-            continue
-        if any(entry.person_id is not None for entry in one.access or ()):
-            message = "an access entry has a person_id, and a connector cannot "
-            raise ValueError(message + "give the Person yet")
-        pointer = keep(one, document, version)
-        if isinstance(pointer, OSError):
-            yield Skipped(one, str(pointer), pointer)
-            continue
-        if is_new(document):
-            yield draft(
-                Document,
-                document,
+        if is_new(version):
+            if any(entry.person_id is not None for entry in one.access or ()):
+                message = "an access entry has a person_id, which a connector cannot"
+                raise ValueError(f"{message} give")
+            pointer = keep(one, document, version)
+            if isinstance(pointer, OSError):
+                yield Skipped(one, str(pointer), pointer)
+                continue
+            if is_new(document):
+                add(
+                    Document,
+                    document,
+                    occurred_at=one.occurred_at,
+                    source_id=source,
+                    native_id=one.document,
+                )
+            add(
+                Version,
+                version,
                 occurred_at=one.occurred_at,
-                source_id=source,
-                native_id=one.document,
+                labels=Labels() if one.labels is None else one.labels,
+                document_id=document,
+                native_id=one.version,
+                location=one.location,
+                filename=one.filename,
+                content=pointer,
+                access=one.access,
             )
-        yield draft(
-            Version,
-            version,
-            occurred_at=one.occurred_at,
-            labels=Labels() if one.labels is None else one.labels,
-            document_id=document,
-            native_id=one.version,
-            location=one.location,
-            filename=one.filename,
-            content=pointer,
-            access=one.access,
-        )
+        for event in one.events:
+            # The connector's key tells apart only the events of this version.
+            key = f"{version}:{event.key}"
+            event_id = ids.event_id(source, event.action, key)
+            if is_new(event_id):
+                actor = person(event.actor, event.occurred_at)
+                sent_to = [person(who, event.occurred_at) for who in event.recipients]
+                add(
+                    Event,
+                    event_id,
+                    occurred_at=event.occurred_at,
+                    source_id=source,
+                    action=event.action,
+                    actor_id=actor,
+                    target_id=version,
+                    recipients=tuple(dict.fromkeys(sent_to)) or None,
+                )
+        if drafts:
+            *others, last = drafts
+            drafts.clear()
+            yield from others
+            yield replace(last, ends_version=True)
 
 
 class _Copy(Protocol):

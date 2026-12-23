@@ -27,7 +27,7 @@ from conftest import APP, CELL, READER, conninfo
 from drafts import document, person, scene, source, version
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from test_export import exports_in, read
-from test_run import SOURCE, Fixed, found
+from test_run import SOURCE, Fixed, found, sent
 
 from mekoria import ids
 from mekoria.errors import ContentUnavailable
@@ -376,6 +376,33 @@ def test_several_versions_in_one_batch(keeping, tmp_path, monkeypatch):
     assert [readable[one.id] for one in first + second] == [*data, b"", b"0"]
 
 
+def test_a_version_is_written_with_its_events(keeping, tmp_path, monkeypatch):
+    """A batch ends after the last record of a version. The content of the next one is
+    not copied by then, so the batch does not remove it."""
+    monkeypatch.setattr("mekoria_core.store._BATCH", 3)
+    start = keeping.size()
+    connector = Fixed()
+    events = tuple(sent(f"{number}@example.com", key=str(number)) for number in "123")
+    connector.found = [
+        found(name, content=name.encode(), events=events[:count])
+        for name, count in (("a", 3), ("b", 0), ("c", 1), ("d", 0), ("e", 2))
+    ]
+
+    assert keeping.run(connector, keeps=lambda one: True).written == 21
+
+    batches: dict[str, list[str]] = {}
+    for one in keeping.records(start):
+        batches.setdefault(one.recorded_at, []).append(one.type)
+    file, pair = ["document", "version"], ["person", "event"]
+    assert list(batches.values()) == [
+        ["source", *file, "person", *pair * 3],
+        [*file, *file, "event"],
+        [*file, *file, "event", "event"],
+    ]
+    data = {b"a", b"b", b"c", b"d", b"e"}
+    assert set(check_content(keeping, tmp_path).values()) == data
+
+
 def test_a_large_content_is_not_kept_in_memory(keeping, tmp_path):
     """It needs no more memory than a small one."""
 
@@ -578,6 +605,8 @@ def test_a_content_that_is_copied_later(keeping, tmp_path):
         Embedded(digest=sha512(b"one")),
     ]
     assert keeping.embed(one, b"one", actor_id=SOMEONE.id) is None
+    # It says what the cell did, and not what a person did with the file.
+    assert list(keeping.events(one)) == []
     assert check_content(keeping, tmp_path) == {one: b"one", two: b"two"}
     assert contents_of(read(tmp_path / "exports")) == {one: b"one", two: b"two"}
     # The cell writes a Tombstone to give up the bytes (section 3.4).

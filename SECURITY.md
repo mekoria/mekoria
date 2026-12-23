@@ -10,7 +10,7 @@ Do not open a public issue or pull request for a vulnerability.
 
 Include what you can of:
 
-- the affected component (`spec/`, `python/`, `core/`, `connectors/`, `deploy/`)
+- the affected component (`spec/`, `python/`, `core/`, `deploy/`)
   and its version or commit
 - steps to reproduce, or a proof of concept
 - what an attacker gains

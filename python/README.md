@@ -512,9 +512,9 @@ print(result.export, result.skipped)
   document and a Version for each version, with the identifiers of section 3.1
   of the spec, the next `seq` of the cell and a new `salt`. A connector makes no
   identifier, so reading the same thing twice cannot make two records.
-- A version that the cell has is left out, whatever `sync` says of it. A change
-  in the source is a new version, with a `version` that the document did not
-  have.
+- A version that the cell has is left out, whatever `sync` says of it, and only its
+  new `events` are written. A change in the source is a new version, with a
+  `version` that the document did not have.
 - `content` is the bytes of the version, a `Path` of a file that has them, or a
   function that opens such a file or a pipe. It is read once, and only for a
   new version: `run` copies it into a directory beside the exports, which it
@@ -538,8 +538,9 @@ print(result.export, result.skipped)
   `run` gives `None` again if the saved cursor is of exports that are not in
   the directory.
 - If a field of the source can give text that I-JSON forbids, such as a file
-  name with bytes that are not UTF-8, encode every text from that field as
-  section 2 of the spec says, before it goes into a `FoundVersion`.
+  name with bytes that are not UTF-8, encode every text from that field, before it
+  goes into a `FoundVersion`. `mekoria.values.encode_text` takes the bytes of a text
+  and does this as section 2 of the spec suggests.
 - `run(directory, limits=Limits(...))` checks and reads the exports with other
   limits, the first one too. No record over the limits is written.
 - If your connector reads files of the computer that it runs on, define
@@ -547,12 +548,47 @@ print(result.export, result.skipped)
   among those files. `run` calls it with the directory of the exports and with each
   export, and a store of [`mekoria-core`](../core/) with its own directories, before
   they call `sync`. Otherwise each run would read what the runs before wrote.
-- A connector cannot yet give a Person, an Event or an Edge, so an entry of
-  `access` cannot have a `person_id`. `run` embeds each new version and writes no
-  `embedded` Event.
+- A connector gives a person only in an event, so an entry of `access` cannot have a
+  `person_id`. It cannot give an Edge or a Decision. `run` embeds each new version and
+  writes no `embedded` Event.
+
+If the source knows what people did with a version, give that in `events`:
+
+```python
+from mekoria.models import Identifier
+from mekoria.sdk import FoundEvent, FoundPerson
+
+
+def person(user):
+    email = Identifier(scheme="email", value=user.email)
+    return FoundPerson(name=user.name, identifiers=(email,))
+
+
+def shared(share):
+    return FoundEvent(
+        action="shared_link",
+        key=share.id,
+        actor=person(share.owner),
+        occurred_at=share.shared_at,
+        recipients=tuple(person(user) for user in share.users),
+    )
+```
+
+- With `events=tuple(shared(share) for share in change.shares)` in the `FoundVersion`,
+  `run` writes an Event for each share. It also writes a Person for the owner and for
+  each user, unless the cell already has that Person for this Source.
+- `key` tells the events with one action about one version from each other. It is the
+  same each time that the connector reads the source. The Event has the `id` that
+  `mekoria.ids.event_id(source_id, action, f"{version_id}:{key}")` makes.
+- If the source reports an event later, give the version again with it. `run` does not
+  read the content again.
+- The first identifier makes the `id` of the Person, character for character, so give
+  the same one first each time. This is provisional: how the `id` is made can change
+  before the next release. A cell that has Persons by then would get each of them
+  again.
 
 `mekoria.sdk.fs` has an example, which reads the files under a folder with the
-standard library only:
+standard library only, and gives no events:
 
 ```python
 from mekoria.sdk.fs import FsConnector

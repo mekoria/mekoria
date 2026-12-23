@@ -59,6 +59,11 @@ with Store("dbname=mekoria user=app") as store:
   It takes a `Draft` for each one, and gives the record its `seq`, its `salt` and
   its `recorded_at`. To take back a wrong claim, such as an Edge that a rule wrote by
   mistake, append a `relabeled` Event that sets the label `withdrawn` on it.
+- `events` gives what people did with the bytes of a Version: the Events about it, and
+  about every other Version with the same digest, of any Source. It leaves out those
+  that are withdrawn. It checks no access list, so do not show a person what it gives:
+  an Event can be about a Document that the person may not see. A
+  [`Reader`](#readers) shows each person the Events that they may see.
 - `export` writes what is new into a new directory under the one that you give. The
   first export there is a full one. Each later one has the records since the one
   before, so keep all of them there. If some are gone, give another directory: a new
@@ -173,13 +178,13 @@ with Reader(
 - `run` keeps the access list of each Document: the one of the last version of the
   Document that the connector gave in the run, new or not, also if it is not the
   newest one. A version with no `access` leaves the Document with no list, and
-  nobody sees it. A new Version gets its list in the transaction that writes it, so
-  nobody sees it by a list from before the run. If the connector gives the Document
-  again after that, the later list counts once the run writes another new Version of
-  it, or else when the run ends. A run that fails changes only the lists of the
-  Documents of the Versions that it wrote, and the next run that reads all replaces
-  them. A principal with the character U+0000 or with more than 2,000 bytes is left
-  out of the list.
+  nobody sees it. The list is written in one transaction with a new Version, and with
+  a new Event about a Version, so nobody sees either by a list from before the run. If
+  the connector gives the Document again after that, the later list counts once the run
+  writes another new Version of it or Event about one, or else when the run ends. A run
+  that fails changes only the lists of the Documents whose Versions or Events it wrote,
+  and the next run that reads all replaces them. A principal with the character U+0000
+  or with more than 2,000 bytes is left out of the list.
 - `append` changes no list, also if a Version has `access`. A person who can see the
   Document also sees a Version that was appended.
 - A run that has read all that the connector gave makes the lists of its Source

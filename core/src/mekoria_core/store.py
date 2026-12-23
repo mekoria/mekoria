@@ -67,12 +67,12 @@ from mekoria.sdk import (
     make_drafts,
     read_content,
 )
-from mekoria.tree import Piece, leaf_hash, roots, to_text
+from mekoria.tree import Piece, from_text, leaf_hash, roots, to_text
 from mekoria.values import timestamp
 from mekoria_core.content import Staged
 from mekoria_core.vault import NewContent, Vault, holding
 
-_TABLES_VERSION = 6
+_TABLES_VERSION = 7
 _SECURED = ("record", "content", "content_key")
 """The tables with row-level security: what a reader sees of them depends on who
 reads."""
@@ -88,7 +88,7 @@ _PAGE = 1000
 """How many records are read at a time."""
 _BATCH = 200
 """How many records of a connector `run` collects before it writes them. It writes
-them in one transaction, after the next Version."""
+them in one transaction, with all the records of the last version that it found."""
 _PATIENCE = 2.0
 """For how many seconds `run` waits for another run of its Source to end. The server
 can need a moment to see that a program was killed."""
@@ -618,6 +618,64 @@ class Store:
         for [body] in self._rows("SELECT body FROM mekoria.record", start, stop):
             yield read_record(body.encode("utf-8"))
 
+    def events(self, version_id: str) -> Iterator[Event]:
+        """Yield what people did with the bytes of a Version: the Events about it and
+        about every other Version with its digest, of any Source, in the order of `seq`.
+
+        These are the Events that the cell has when the first one is asked for. This
+        leaves out the `relabeled` and the `embedded` ones, which are about a record and
+        not about its bytes, and those that are withdrawn when they are read. An Event
+        whose target is a Document is not among them either. This reads up to 1,000
+        Events at a time, as `records` does.
+
+        It checks no access list. An Event shows that a copy of the file was sent or
+        approved, also in a Source that a person may not see. So do not show a person
+        what this yields: `Reader` shows them the Events that they may see.
+
+        Raises ValueError if the cell has no Version with this id.
+        """
+        seqs = self._events_with(version_id)
+        for start in range(0, len(seqs), _PAGE):
+            yield from self._valid_events(seqs[start : start + _PAGE])
+
+    @_closing
+    def _events_with(self, version_id: str) -> list[int]:
+        """Return the positions of the Events about the Versions that have the digest
+        of a Version."""
+        stop = self.size()
+        digest = from_text(self._version(version_id).content.digest)
+        # Two queries, because PostgreSQL then knows the ids that the second one looks
+        # for. With one query and old statistics, it can read the whole table.
+        rows = self._connection.execute(
+            "SELECT id FROM mekoria.record WHERE digest = %s", [digest]
+        )
+        versions = [id for [id] in rows]
+        rows = self._connection.execute(
+            """
+            SELECT seq FROM mekoria.record
+            WHERE target_id = ANY(%s) AND type = 'event' AND seq < %s
+            ORDER BY seq
+            """,
+            [versions, stop],
+        )
+        return [seq for [seq] in rows]
+
+    @_closing
+    def _valid_events(self, seqs: list[int]) -> list[Event]:
+        """Return the Events at some positions that say what a person did with a file,
+        and that are not withdrawn."""
+        rows = self._connection.execute(
+            "SELECT body FROM mekoria.record WHERE seq = ANY(%s) ORDER BY seq", [seqs]
+        )
+        records = [read_record(body.encode("utf-8")) for [body] in rows]
+        events = [
+            one
+            for one in records
+            if isinstance(one, Event) and one.changes is None and one.content is None
+        ]
+        relabels = self._relabels(one.id for one in events)
+        return [one for one in events if not relabels.labels(one).withdrawn]
+
     def _rows(
         self, query: LiteralString, start: int, stop: int
     ) -> Iterator[tuple[Any, ...]]:
@@ -759,8 +817,8 @@ class Store:
 
         staged has these contents by the id of the Version. If a run gave the drafts,
         run is the id of its Source and the last access list that it has for each
-        Document. The Documents of the new Versions get theirs in the same transaction,
-        so nobody sees a new Version by a list from before the run.
+        Document. The Document of each new record gets its list in the same transaction,
+        so nobody sees a new Version or a new Event by a list from before the run.
         """
         drafts = list(drafts)
         wanted = [UUID(draft.id) for draft in drafts]
@@ -800,10 +858,9 @@ class Store:
                         staged=staged[target],
                     )
                     contents.append(one)
-            _insert(self._connection, records)
+            documents = _insert(self._connection, records)
             if run is not None:
                 source_id, lists = run
-                documents = {one.document_id for one in versions.values()}
                 self._replace_lists(source_id, {one: lists[one] for one in documents})
             if contents:
                 self._kept_content().add(contents)
@@ -891,9 +948,9 @@ class Store:
 
         The content of a new version is read once. A run that fails keeps the batches
         that it has written. A new Document is always in one batch with its first
-        Version, whose `occurred_at` it has. The cursor is saved after the last
-        batch, and only if no version was skipped: otherwise the next run gets the
-        same cursor again.
+        Version, whose `occurred_at` it has, and a new Version with the Events that the
+        connector gave with it. The cursor is saved after the last batch, and only if no
+        version was skipped: otherwise the next run gets the same cursor again.
 
         A Source has one run at a time, also if several programs write to the cell.
         Otherwise a run could put back an access list that its source has replaced, or
@@ -906,14 +963,14 @@ class Store:
         access list of its Document, which a `Reader` goes by. If the connector gives
         several versions of a Document, the last one that it gives counts, also if it
         is not the newest one; `access=None` leaves the Document with no list. A batch
-        that has a new Version also writes the last list that the connector has given
-        for its Document by then. After the last batch, the lists of all versions are
-        written. From then on, those of the Source count as those of the moment before
-        `sync` was called, also if a version was skipped. So a connector that gives
-        `access` must give a version again when the access list of its Document
-        changes. A run that fails changes only the lists of the Documents of the
-        Versions that it has written. A principal with the character U+0000 or with more
-        than 2,000 bytes is left out of the list.
+        that has a new Version, or a new Event about a Version, also writes the last
+        list that the connector has given for the Document by then. After the last
+        batch, the lists of all versions are written. From then on, those of the Source
+        count as those of the moment before `sync` was called, also if a version was
+        skipped. So a connector that gives `access` must give a version again when the
+        access list of its Document changes. A run that fails changes only the lists of
+        the Documents whose Versions or Events it has written. A principal with the
+        character U+0000 or with more than 2,000 bytes is left out of the list.
 
         Before this calls `sync`, the connector can refuse the directories content and
         keys, and those in them, with `check_directory`. An `FsConnector` refuses a
@@ -985,7 +1042,8 @@ class Store:
                         skipped.append(one)
                         continue
                     batch.append(one)
-                    if len(batch) >= _BATCH and one.model is Version:
+                    # Not later: the content of the next version would be in staged.
+                    if len(batch) >= _BATCH and one.ends_version:
                         written += write(batch)
                         batch = []
                 written += write(batch)
@@ -1309,17 +1367,22 @@ class Store:
     def _labels(self, record: Record, stop: int = 2**63 - 1) -> Labels:
         """Return the effective labels of a record before position stop (section
         3.4)."""
+        return self._relabels([record.id], stop).labels(record)
+
+    def _relabels(self, targets: Iterable[str], stop: int = 2**63 - 1) -> Relabels:
+        """Return what the `relabeled` Events before position stop changed of some
+        records, which are given by their ids."""
         rows = self._connection.execute(
             """
             SELECT body FROM mekoria.record
-            WHERE target_id = %s AND type = 'event' AND seq < %s
+            WHERE target_id = ANY(%s) AND type = 'event' AND seq < %s
             """,
-            [record.id, stop],
+            [[UUID(target) for target in targets], stop],
         )
         relabels = Relabels()
         for [body] in rows:
             relabels.add(read_record(body.encode("utf-8")))
-        return relabels.labels(record)
+        return relabels
 
     @_closing
     def export(
@@ -1576,8 +1639,9 @@ class Store:
             yield record
 
 
-def _insert(connection: psycopg.Connection, records: Sequence[Record]) -> None:
-    """Add records, which are in the order of their positions."""
+def _insert(connection: psycopg.Connection, records: Sequence[Record]) -> set[str]:
+    """Add records, which are in the order of their positions. Return the ids of the
+    Documents through which a reader can see one of them."""
     targets = [
         UUID(record.target_id)
         for record in records
@@ -1589,7 +1653,7 @@ def _insert(connection: psycopg.Connection, records: Sequence[Record]) -> None:
     documents: dict[str, str | None] = {
         str(id): None if document is None else str(document) for id, document in found
     }
-    """The Document of each record that is a target, by its id."""
+    """The Document of each target, and then of each record, by its id."""
     rows = []
     for record in records:
         body = record.to_json()
@@ -1605,19 +1669,23 @@ def _insert(connection: psycopg.Connection, records: Sequence[Record]) -> None:
             # A target comes before the record, in the table or in records.
             document = None if target is None else documents[target]
         documents[record.id] = document
-        rows.append((record.seq, record.id, record.type, body, leaf, target, document))
+        is_version = isinstance(record, Version)
+        digest = from_text(record.content.digest) if is_version else None
+        found_by = (target, document, digest)
+        rows.append((record.seq, record.id, record.type, body, leaf, *found_by))
     with connection.cursor() as cursor:
         cursor.executemany(
             """
             INSERT INTO mekoria.record
-                (seq, id, type, body, leaf_hash, target_id, document_id)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                (seq, id, type, body, leaf_hash, target_id, document_id, digest)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
             rows,
         )
         if rows and cursor.rowcount != len(rows):
             message = f"the database added {cursor.rowcount} of {len(rows)} records"
             raise RuntimeError(message)
+    return {document for document in documents.values() if document is not None}
 
 
 def _embedded(record: Record) -> tuple[str, Embedded | None]:

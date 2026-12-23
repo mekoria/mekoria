@@ -21,6 +21,7 @@ _NOT_ALLOWED = re.compile(
     )
     + "]"
 )
+_ENCODED = re.compile(f"%|{_NOT_ALLOWED.pattern}")
 _TIMESTAMP = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
     r"(?:\.([0-9]{1,9}))?(?:Z|([+-])([0-9]{2}):([0-9]{2}))"
@@ -113,6 +114,28 @@ def check_i_json(value: Any) -> None:
             waiting.extend(item.values())
         elif isinstance(item, list):
             waiting.extend(item)
+
+
+def encode_text(data: bytes) -> str:
+    """Return a text from a source, which gave it as bytes, as a record can have it.
+
+    The text is the UTF-8 of data, and three things in it are encoded, as section 2
+    suggests: each `%`, each byte that is not part of valid UTF-8, and each character
+    that I-JSON forbids. Each of their bytes becomes `%` and two uppercase hexadecimal
+    digits. So two different texts never become one, and whoever replaces each `%XX`
+    with its byte has data again.
+
+    If a field of a source can give text that I-JSON forbids, encode every text of
+    that field, not only those that have it.
+    """
+    # A byte that is not UTF-8 is read as a surrogate, and is that byte again below.
+    text = data.decode("utf-8", "surrogateescape")
+    return _ENCODED.sub(_percent, text)
+
+
+def _percent(match: re.Match[str]) -> str:
+    encoded = match.group().encode("utf-8", "surrogateescape")
+    return "".join(f"%{byte:02X}" for byte in encoded)
 
 
 def check_length(data: bytes, limits: Limits) -> None:

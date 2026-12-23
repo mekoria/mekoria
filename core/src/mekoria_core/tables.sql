@@ -31,12 +31,17 @@ CREATE TABLE mekoria.record (
     -- a Version, and that of the target of an Event or a Tombstone. NULL for the
     -- other records. A reader sees a record only through its Document.
     document_id uuid,
+    -- The digest of the bytes of a Version, to find the others with the same bytes.
+    -- Only a Version has one here: that of an embedded Event is its target's.
+    digest bytea CHECK (octet_length(digest) = 64),
     -- A row needs the one before it, so the positions have no gap.
     previous_seq bigint GENERATED ALWAYS AS (NULLIF(seq, 0) - 1) STORED
-        REFERENCES mekoria.record (seq)
+        REFERENCES mekoria.record (seq),
+    CHECK ((digest IS NOT NULL) = (type = 'version'))
 );
 CREATE INDEX ON mekoria.record (target_id, seq) WHERE target_id IS NOT NULL;
 CREATE INDEX ON mekoria.record (document_id) WHERE document_id IS NOT NULL;
+CREATE INDEX ON mekoria.record (digest) WHERE digest IS NOT NULL;
 ALTER TABLE mekoria.record ENABLE ROW LEVEL SECURITY;
 
 -- Every export that the store began to write. The app can add a row, and cannot

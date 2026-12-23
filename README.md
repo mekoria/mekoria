@@ -34,7 +34,6 @@ to, are in [docs/decisions/0001-open-core.md](docs/decisions/0001-open-core.md).
 | [`spec/`](spec/) | The open format: JSON Schema and spec documents. Versioned on its own, with tags such as `spec-v0.1`. |
 | [`python/`](python/) | The `mekoria` PyPI package: models, validators, export reading and writing, connector SDK, CLI. |
 | [`core/`](core/) | Store engine, triage core, policy checks and signature verification. |
-| [`connectors/`](connectors/) | Open connectors: email, file server, git. |
 | [`deploy/`](deploy/) | Docker Compose, image build, signing. |
 | [`docs/axiomatic.md`](docs/axiomatic.md) | What the system must do, what we chose for it, and which choice has an effect on what. |
 | [`docs/decisions/`](docs/decisions/) | Decision records. |
