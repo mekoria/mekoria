@@ -29,12 +29,16 @@ _TIMESTAMP = re.compile(
 
 @dataclass(frozen=True)
 class Limits:
-    """How much of an export the validator and the reader take in (section 8.2)."""
+    """How much of an export the validator and the reader take in (section 8.2).
+
+    The writer writes no record that is over one of these.
+    """
 
     json_bytes: int = 64 * 1024 * 1024
     """The largest JSON text: a whole file, or one line of a JSON Lines file."""
-    json_depth: int = 128
-    """The deepest nesting of arrays and objects in a JSON text."""
+    json_depth: int = 96
+    """The deepest nesting of arrays and objects in a JSON text. Pydantic takes at most
+    99 levels of a record on Windows, and 255 on most other systems."""
     model_items: int = 100_000
     """The most commas, `[` and `{` outside strings in a JSON text that a model
     reads. Their number is that of its members, its items, and its empty arrays and
@@ -111,10 +115,16 @@ def check_i_json(value: Any) -> None:
             waiting.extend(item)
 
 
-def parse(data: bytes, limits: Limits) -> Any:
-    """Return the value of an I-JSON message, or raise NotIJson or LimitReached."""
+def check_length(data: bytes, limits: Limits) -> None:
+    """Raise LimitReached if a JSON text is too long."""
     if len(data) > limits.json_bytes:
         raise LimitReached(f"a JSON text is over {limits.json_bytes} bytes")
+
+
+def json_text(data: bytes, limits: Limits) -> str:
+    """Return the text of an I-JSON message, or raise NotIJson if it cannot be one and
+    LimitReached if it is too long or nested too deep."""
+    check_length(data, limits)
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -124,6 +134,12 @@ def parse(data: bytes, limits: Limits) -> Any:
     many = text.count("[") + text.count("{") > limits.json_depth
     if many and _depth(text) > limits.json_depth:
         raise LimitReached(f"a JSON text is nested over {limits.json_depth} deep")
+    return text
+
+
+def parse(data: bytes, limits: Limits) -> Any:
+    """Return the value of an I-JSON message, or raise NotIJson or LimitReached."""
+    text = json_text(data, limits)
     try:
         value = json.loads(
             text,

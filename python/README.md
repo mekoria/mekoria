@@ -334,8 +334,9 @@ write_export(
   about 300 bytes in memory for each record, about 11 kB more for each Version whose
   content it writes, and about 230 bytes for each record of the last export of
   `previous`.
-- `limits=Limits(...)` validates and opens the export with other limits. With
-  `previous`, the limits are those of the series.
+- `limits=Limits(...)` writes, validates and opens the export with other limits. With
+  `previous`, the limits are those of the series. A record over a limit raises a
+  `LimitReached`, also with `check=False`, and nothing is written.
 - It never replaces anything: if there is something at the path, it raises a
   `FileExistsError`. The path cannot be inside an export of `previous`. While it
   works, the files are in a directory beside the path whose name starts with

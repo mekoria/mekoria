@@ -818,3 +818,26 @@ def test_read_record_keeps_to_the_limits():
     with pytest.raises(LimitReached):
         read_record(line, Limits(json_bytes=len(line) - 1))
     assert read_record(line, Limits(json_bytes=len(line)))
+
+
+@pytest.mark.parametrize("wrap", [lambda one: [one], lambda one: {"a": one}])
+@pytest.mark.parametrize("name", ["labels", "changes"])
+def test_the_models_take_the_nesting_of_the_default_limits(name, wrap):
+    """Also on Windows, where Pydantic takes fewer levels than elsewhere."""
+    # The record is a level itself, and so are its labels, and `changes` with `set`.
+    above = 2 if name == "labels" else 3
+    value: object = 1
+    for _ in range(Limits().json_depth - above):
+        value = wrap(value)
+
+    def line(value: object) -> bytes:
+        labels = {"x-a": value}
+        fields = (
+            {"labels": labels} if name == "labels" else {"changes": {"set": labels}}
+        )
+        return json.dumps(event_relabeled() | fields).encode()
+
+    record = read_record(line(value))
+    assert canonical(json.loads(record.to_json())) == canonical(json.loads(line(value)))
+    with pytest.raises(LimitReached, match="nested over"):
+        read_record(line(wrap(value)))

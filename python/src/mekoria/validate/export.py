@@ -187,6 +187,8 @@ def _read_lines(
                 fail(where, "the line has white space before or after the object")
             try:
                 value = parse(text, limits)
+            except LimitReached as error:
+                raise LimitReached(f"{where}: {error}") from None
             except NotIJson as error:
                 fail(where, str(error))
                 yield where, None

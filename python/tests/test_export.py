@@ -46,6 +46,7 @@ from mekoria.models import (
     Record,
     Tombstone,
     Version,
+    read_object,
     read_record,
 )
 from mekoria.validate import validate
@@ -264,9 +265,10 @@ def test_lines_that_are_not_json_do_not_take_long(line, error):
     assert time.process_time() - start < 5
 
 
-def test_a_long_line_is_refused_before_its_items_are_counted():
+@pytest.mark.parametrize("model", [Record, Manifest], ids=["a line", "a file"])
+def test_a_long_text_is_refused_before_its_items_are_counted(model):
     with pytest.raises(LimitReached, match="over 1000 bytes"):
-        read_record(b"," * 1001, Limits(json_bytes=1000, model_items=1))
+        read_object(model, b"," * 1001, Limits(json_bytes=1000, model_items=1))
 
 
 def test_limits_are_kept(bag):
@@ -286,6 +288,16 @@ def test_limits_are_kept(bag):
     assert most < 2_000_000
     with pytest.raises(LimitReached, match=r"manifest\.json: "):
         Export(bag, Limits(json_bytes=100))
+
+
+def test_a_line_that_is_cut_after_a_space_is_over_the_limit(bag):
+    """The reader takes in no more of a line than the limit, and one byte."""
+    path = bag / "data/records/person.jsonl"
+    change_record(display_name="word " * 1000)(path)
+    space = path.read_bytes().index(b" ", 3000)
+    for most in (space - 1, space, space + 1):
+        with pytest.raises(LimitReached, match=rf"person\.jsonl:1: .* {most} bytes"):
+            list(Export(bag, Limits(json_bytes=most)).records(Person))
 
 
 # The manifest

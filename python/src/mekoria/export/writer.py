@@ -27,7 +27,7 @@ from mekoria.bag import (
     inventory_name,
     object_directory,
 )
-from mekoria.errors import ExportError
+from mekoria.errors import ExportError, LimitReached
 from mekoria.export.disk import flush_directory, flush_tree
 from mekoria.export.manifest import Filter, Manifest, RecordCounts, Scope, Tree
 from mekoria.export.reader import Export
@@ -41,6 +41,7 @@ from mekoria.models import (
     Record,
     Tombstone,
     Version,
+    check_limits,
     record_from_dict,
     short_message,
 )
@@ -156,9 +157,10 @@ def write_export(
     about 3 kB for a short one. check=False leaves this out. The export is then
     only as good as the records and previous: validate it.
 
-    limits are those that the export is validated and opened with, or the default ones
-    if it is None. With previous, they are those of the series, and limits that are not
-    the same raise a ValueError.
+    limits are those that the export is written, validated and opened with, or the
+    default ones if it is None. With previous, they are those of the series, and limits
+    that are not the same raise a ValueError. No record over them is written, also with
+    check=False. Of the other new files, only the manifest is compared with them then.
 
     The files are written in a directory beside path whose name starts with
     `.mekoria-`, and which is renamed when all is done. If this raises an error,
@@ -173,19 +175,22 @@ def write_export(
     The whole export can then be gone after a power loss.
 
     Raises FileExistsError if there is something at path, ValueError if the
-    records or the arguments cannot make an export, ExportError if the export is not
-    valid or if one of the limits keeps the validator from checking all of it, and what
+    records or the arguments cannot make an export, LimitReached if a record that the
+    export would hold is over one of the limits, ExportError if the export is not valid
+    or if one of the limits keeps the validator from checking all of it, and what
     reading previous and content raise. Also raises ExportError if an object of previous
     gains a version, and its inventory is gone, does not have the digest that its digest
     file gives, or is not the same as the copy that the last version of the object has.
     With check=False, this does not find an object that is gone as a whole.
 
-    The validator does not compare the new export with the limit `model_items`, and with
-    check=False, nothing compares its records with any limit. So a record over such a
-    limit is written, and raises LimitReached when it is read. That is also so here, if
-    it is in the last export of previous: no export can follow with these limits. The
-    manifest of the new export is read here too, and raises LimitReached if it is over a
-    limit that the validator has not compared it with.
+    An export of previous can have a record over the limits, if it was written with
+    others. This raises LimitReached if it reads that record. It reads all of them in
+    the last export; with filter, all of them in every export; and with content and an
+    `embedded` Event, the Versions in every export. If it does not read that record, the
+    validator does. This raises ExportError then if the record is over `json_bytes` or
+    `json_depth`, and not with check=False. The manifest of the new export is read here
+    too, and raises LimitReached if it is over a limit that the validator has not
+    compared it with.
     """
     # Absolute, because content can change the working directory.
     target = Path(path).absolute()
@@ -199,6 +204,8 @@ def write_export(
         if limits is not None and limits != previous.limits:
             raise ValueError("the limits are not those of previous")
         limits = previous.limits
+    elif limits is None:
+        limits = Limits()
     _check_outside(target, earlier)
     draft = _draft(
         earlier,
@@ -212,7 +219,7 @@ def write_export(
     with TemporaryDirectory(prefix=".mekoria-", dir=target.parent) as directory:
         # Not the directory itself, which only its owner can read.
         bag = Path(directory, "export")
-        _write_bag(_Files(bag), draft, records, earlier, content, filter)
+        _write_bag(_Files(bag), draft, records, earlier, content, filter, limits)
         if check:
             paths = [export.path for export in earlier]
             report = validate([*paths, bag], limits=limits)
@@ -253,9 +260,10 @@ def _write_bag(
     earlier: Sequence[Export],
     content: Content | None,
     filter: RecordFilter | None,
+    limits: Limits,
 ) -> None:
     leaves = _Leaves(earlier[-1]._stack() if earlier else Stack(), draft.tree.base)
-    written = _Records(draft, earlier, leaves, has_content=content is not None)
+    written = _Records(draft, earlier, leaves, limits, has_content=content is not None)
     written.write(files, records, filter)
     manifest = draft.model_copy(
         update={"tree": leaves.write(files), "record_counts": written.counts()}
@@ -406,12 +414,14 @@ class _Records:
         draft: Manifest,
         earlier: Sequence[Export],
         leaves: _Leaves,
+        limits: Limits,
         *,
         has_content: bool,
     ) -> None:
         self._cell_id = draft.cell_id
         self._earlier = earlier
         self._leaves = leaves
+        self._limits = limits
         self._has_content = has_content
         self._counts: Counter[str] = Counter()
         # These three are filled only if the export has content.
@@ -438,7 +448,13 @@ class _Records:
             }
             for record in held:
                 self._add(record)
-                lines[record.type].write(f"{record.to_json()}\n".encode())
+                line = record.to_json().encode()
+                try:
+                    check_limits(line, self._limits)
+                except LimitReached as error:
+                    name = f"{record.type} {record.id}"
+                    raise LimitReached(f"{name}: {error}") from None
+                lines[record.type].write(line + b"\n")
 
     def _covered(self, given: Record) -> Record:
         """Check a record that the export covers, and return it."""

@@ -535,6 +535,32 @@ def test_each_check_that_is_not_made_is_reported(spoil, failed, not_made, tmp_pa
         assert {one.export for one in report.not_made} == {str(bad)}
 
 
+def test_the_line_that_is_over_a_limit_is_reported(tmp_path):
+    def reason(check: str, limits: Limits) -> str:
+        report = validate([path], limits=limits)
+        assert report.result != "valid"
+        [found] = [one.reason for one in report.not_made if one.name == check]
+        return found
+
+    cell = HonestCell(tmp_path)
+    document = cell.document(cell.source(), "x")
+    cell.version(document, "1")
+    cell.version(document, "2", labels={"x-a": [[[[[["a" * 10_000]]]]]]})
+    path = cell.export(content=False).path
+    size = len((path / "data/records/version.jsonl").read_bytes().splitlines()[1])
+    where = "data/records/version.jsonl:2"
+    for limits, message in (
+        (Limits(json_depth=7), ": a JSON text is nested over 7 deep"),
+        (Limits(json_bytes=size - 1), f": a JSON text is over {size - 1} bytes"),
+        (Limits(json_bytes=5_000), " is over 5000 bytes"),
+    ):
+        assert reason("record-json", limits) == f"{where}{message}"
+
+    (path / "data/tree.jsonl").write_bytes(b"{}\n" + b"[" * 8 + b"]" * 8 + b"\n")
+    message = "data/tree.jsonl:2: a JSON text is nested over 7 deep"
+    assert reason("tree-schema", Limits(json_depth=7)) == message
+
+
 def test_the_references_of_a_record_that_cannot_be_read_are_not_checked(tmp_path):
     """No other record names it, so only the record itself is not checked."""
     cell = HonestCell(tmp_path)

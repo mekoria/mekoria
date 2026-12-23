@@ -516,25 +516,105 @@ def test_the_limits_of_the_series(cell, tmp_path):
     cell.version(cell.quote, "1", b"one", labels={"x-a": "a" * 10_000})
     records = cell.after(first)
     series = Series([first.path], Limits(json_bytes=5_000))
-    message = "not valid.* was not made: .* over 5000 bytes"
-    path = tmp_path / "bag"
-    is_refused(cell, path, ExportError, message, records, previous=series)
-    written = cell.send(path, records, previous=series, check=False)
-    with pytest.raises(LimitReached):
-        list(written.records(Version))
+    path, message = tmp_path / "bag", "^version .*: a JSON text is over 5000 bytes"
+    is_refused(cell, path, LimitReached, message, records, previous=series)
+    assert cell.send(path, records, previous=Series([first.path]))
 
 
 def test_the_limits_of_a_first_export(cell, tmp_path):
-    cell.version(cell.quote, "1", b"one", labels={"x-a": "a" * 10_000})
     path = tmp_path / "bag"
-    small, large = Limits(json_bytes=5_000), Limits(json_bytes=20_000)
-    message = "not valid.* was not made: .* over 5000 bytes"
+    small, large = Limits(line_length=50), Limits(line_length=1_000)
+    message = "not valid.* was not made: .* over 50 characters"
     is_refused(cell, path, ExportError, message, limits=small)
 
     export = cell.send(path, limits=large)
 
     assert export.limits == large
     assert cell.send(tmp_path / "default").limits == Limits()
+
+
+@pytest.mark.parametrize("check", [True, False])
+@pytest.mark.parametrize(
+    ("value", "limits", "message"),
+    [
+        ("a" * 10_000, Limits(json_bytes=5_000), "is over 5000 bytes"),
+        ([[[[[[1]]]]]], Limits(json_depth=7), "is nested over 7 deep"),
+        ([1] * 1_000, Limits(model_items=1_000), "has over 1000 commas"),
+    ],
+    ids=["json_bytes", "json_depth", "model_items"],
+)
+def test_a_record_over_a_limit_is_not_written(
+    value, limits, message, check, cell, tmp_path
+):
+    """Nothing could read it with these limits, and so no export could follow it."""
+    version = cell.version(cell.quote, "1", b"one", labels={"x-a": value})
+    path, options = tmp_path / "bag", {"check": check, "limits": limits}
+    message = f"^version {version['id']}: .* {message}"
+    is_refused(cell, path, LimitReached, message, **options)
+
+    # A record that a filter leaves out is not in the export.
+    others = RecordFilter("no Versions", lambda one, _: not isinstance(one, Version))
+    export = cell.send(path, filter=others, **options)
+    assert len(list(export.records())) == len(cell.records) - 1
+
+
+@pytest.mark.parametrize("name", ["json_bytes", "json_depth", "model_items"])
+def test_a_record_as_large_as_a_limit_is_written(name, cell, tmp_path):
+    """The line feed after it does not count, as for the reader."""
+    value = [[[[[["a" * 100] * 100]]]]]
+    cell.version(cell.quote, "1", b"one", labels={"x-a": value})
+    first = cell.send(tmp_path / "first")
+    [line] = (first.path / "data/records/version.jsonl").read_bytes().splitlines()
+    most = {
+        "json_bytes": len(line),
+        # The record, its labels, and the six lists.
+        "json_depth": 8,
+        "model_items": sum(map(line.count, (b",", b"[", b"{"))),
+    }[name]
+
+    export = cell.send(tmp_path / "bag", limits=Limits(**{name: most}))
+
+    assert len(list(export.records())) == len(cell.records)
+    less = Limits(**{name: most - 1})
+    is_refused(cell, tmp_path / "less", LimitReached, "^version ", limits=less)
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_a_record_over_a_limit_in_the_series(check, cell, tmp_path):
+    """The one who wrote it had other limits."""
+    cell.version(cell.quote, "1", b"one", labels={"x-a": [1] * 1_000})
+    first = cell.send(tmp_path / "first")
+    series = Series([first.path], Limits(model_items=1_000))
+    # The validator does not use this limit.
+    assert validate([first.path], limits=series.limits).result == "valid"
+    message = "version.jsonl:1: .* over 1000 commas"
+    options = {"previous": series, "check": check}
+    is_refused(cell, tmp_path / "bag", LimitReached, message, [], **options)
+
+
+@pytest.mark.parametrize("check", [True, False])
+@pytest.mark.parametrize("limits", [Limits(model_items=1_000), Limits(json_depth=7)])
+@pytest.mark.parametrize("filter", [None, RecordFilter("all", lambda one, _: True)])
+def test_a_record_over_a_limit_in_an_earlier_export(
+    filter, limits, check, cell, tmp_path
+):
+    """With a filter, the writer reads the records of every export of the series.
+    Without one, only the validator does, and it does not use `model_items`."""
+    cell.version(cell.quote, "1", b"one", labels={"x-a": [[[[[[1] * 1_000]]]]]})
+    paths = [cell.send(tmp_path / "early", filter=filter).path]
+    paths.append(
+        cell.send(tmp_path / "last", [], previous=Series(paths), filter=filter).path
+    )
+    path = tmp_path / "bag"
+    options = {"previous": Series(paths, limits), "filter": filter, "check": check}
+    message = r"early.*version\.jsonl:1: "
+    if filter is not None:
+        is_refused(cell, path, LimitReached, message, [], **options)
+    elif check and limits.json_depth == 7:
+        message = f"not valid.*{message}.* nested over 7 deep"
+        is_refused(cell, path, ExportError, message, [], **options)
+    else:
+        assert cell.send(path, [], **options)
 
 
 def test_limits_that_are_not_those_of_the_series(cell, tmp_path):
@@ -569,19 +649,21 @@ def test_a_series_and_limits_that_are_false_are_still_used(cell, tmp_path):
     cell.clock += DAY
     cell.version(cell.quote, "1", b"one", labels={"x-a": "a" * 10_000})
     limits = EmptyLimits(json_bytes=5_000)
-    series = EmptySeries([first.path], limits)
+    series, records = EmptySeries([first.path], limits), cell.after(first)
     assert not series and not limits
-    second = cell.send(
-        tmp_path / "second", cell.after(first), previous=series, check=False
-    )
+    path, message = tmp_path / "second", "over 5000 bytes"
+    is_refused(cell, path, LimitReached, message, records, previous=series)
+    is_refused(cell, path, LimitReached, message, limits=limits, check=False)
+    larger = EmptyLimits(json_bytes=20_000)
+    second = cell.send(path, records, previous=EmptySeries([first.path], larger))
     assert second.manifest.scope.range == "incremental"
+    assert second.limits is larger
     paths = [first.path, second.path]
     assert validate(paths).result == "valid"
     assert validate(paths, limits=limits).result != "valid"
     line = (second.path / "data/records/version.jsonl").read_bytes()
     assert read_record(line).native_id == "1"
     for read in (
-        lambda: list(second.records(Version)),
         lambda: list(Export(second.path, limits).records(Version)),
         lambda: list(Series(paths, limits).records(Version)),
         lambda: read_record(line, limits),
@@ -798,37 +880,22 @@ def test_a_path_inside_an_export_of_the_series(filled, tmp_path):
 
 
 def test_a_manifest_over_a_limit_of_the_series(cell, tmp_path):
+    """It is longer than that of the first one, because it has the id of that one."""
     first = cell.send(tmp_path / "first")
-    size = (first.path / "data/manifest.json").stat().st_size
-    series = Series([first.path], Limits(json_bytes=size))
-    # Its manifest is longer, because it has the id of the first one.
+    data = (first.path / "data/manifest.json").read_bytes()
+    items = sum(map(data.count, (b",", b"[", b"{")))
     path = tmp_path / "bag"
-    options = {"previous": series, "check": False}
     message = f"^{re.escape(str(path / 'data/manifest.json'))}"
-    is_refused(cell, path, LimitReached, message, [], **options)
-
-
-def test_the_limit_that_the_validator_does_not_use(cell, tmp_path):
-    """Only the models use it: that of the manifest here, and later those of records."""
-    cell.version(cell.quote, "1", b"one", labels={"x-a": [1] * 1_000})
-    path = tmp_path / "bag"
-    small, large = Limits(model_items=5), Limits(model_items=1_000)
-    is_refused(
-        cell, path, LimitReached, "manifest.json: .* over 5 commas", limits=small
-    )
-
-    written = cell.send(path, limits=large)
-
-    message = "version.jsonl:1: .* over 1000 commas"
-    with pytest.raises(LimitReached, match=message):
-        list(written.records(Version))
-    # So no export can follow it with these limits.
-    records = cell.after(Export(path))
-    options = {"previous": Series([path], large)}
-    for check in (True, False):
-        is_refused(
-            cell, tmp_path / "2", LimitReached, message, records, check=check, **options
-        )
+    # The validator compares it with the first limit, and not with the second.
+    for limits, check, error in (
+        (Limits(json_bytes=len(data)), True, ExportError),
+        (Limits(json_bytes=len(data)), False, LimitReached),
+        (Limits(model_items=items), True, LimitReached),
+        (Limits(model_items=items), False, LimitReached),
+    ):
+        options = {"previous": Series([first.path], limits), "check": check}
+        found = message if error is LimitReached else "not valid.* was not made: "
+        is_refused(cell, path, error, found, [], **options)
 
 
 @pytest.mark.parametrize("by_records", [True, False])

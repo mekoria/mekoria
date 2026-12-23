@@ -41,7 +41,9 @@ from mekoria.values import (
     Limits,
     canonical,
     check_i_json,
+    check_length,
     is_real_date,
+    json_text,
     parse,
 )
 
@@ -113,17 +115,30 @@ def _has_over(most: int, data: bytes) -> bool:
     return next(islice(found, most, None), None) is not None
 
 
+def _check_items(data: bytes, limits: Limits) -> None:
+    # The items of a text that is too long are not counted.
+    check_length(data, limits)
+    if _has_over(limits.model_items, data):
+        raise LimitReached(f"it has over {limits.model_items} commas, [ and {{")
+
+
+def check_limits(data: bytes, limits: Limits) -> None:
+    """Raise LimitReached if `read_record` would, for a line without its line feed."""
+    _check_items(data, limits)
+    json_text(data, limits)
+
+
 def _parse(data: bytes, limits: Limits) -> Any:
     """Return the JSON value of a text with no more items than a model takes."""
-    # parse refuses a text that is too long.
-    if len(data) <= limits.json_bytes and _has_over(limits.model_items, data):
-        raise LimitReached(f"it has over {limits.model_items} commas, [ and {{")
+    _check_items(data, limits)
     return parse(data, limits)
 
 
 def _parse_line(line: bytes, limits: Limits) -> Any:
     """Return the JSON value of one line, which can have its line feed."""
     line = line.removesuffix(b"\n")
+    # First, because a reader cuts a line that is too long, maybe after a space.
+    check_length(line, limits)
     if line != line.strip(b" \t\r\n"):
         raise ValueError("the line has white space before or after the object")
     if b"\n" in line:

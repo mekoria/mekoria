@@ -29,7 +29,7 @@ class NotIJson(MekoriaError, ValueError):
 
 
 class LimitReached(MekoriaError):
-    """Something was not read because it is over a limit."""
+    """Something was not read or not written because it is over a limit."""
 
 
 class UnsupportedVersion(MekoriaError):
