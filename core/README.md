@@ -8,8 +8,9 @@ content of files in an encrypted directory. It writes both as exports, as versio
 a local disk. This version does not open the tables of an older one, and cannot change
 them. A cell that keeps no content can move if the older version writes exports of spec
 0.2: export it there, and [restore](#restore-a-cell) it here. A cell that keeps content
-cannot move. No connector gives access lists yet, so a reader sees nothing. The triage
-core, the policy checks and the verification of update signatures are not implemented.
+cannot move. Only the connector for sent mail gives access lists yet, so a reader sees
+nothing of a folder. The triage core, the policy checks and the verification of update
+signatures are not implemented.
 
 ## Use
 
@@ -74,10 +75,12 @@ with Store("dbname=mekoria user=app") as store:
   the same filter to each export of the directory. A record that one export left out
   stays out of the series, also if its labels change later. Each Tombstone and each
   `relabeled` or `embedded` Event about a record of the series is in the series too,
-  also if the filter does not keep it (spec [6.3](../spec/spec.md#63-scope)). If the
-  next export would hold the content of a Version, and the filter leaves out the
-  Version, its Document or its Source by then, `export` refuses: start a new series in
-  another directory. A Version does not get the labels of its Document (spec
+  also if the filter does not keep it (spec [6.3](../spec/spec.md#63-scope)). An Event
+  with `recipients` is left out if one of them is not in the series, also if the filter
+  keeps it ([0008](../docs/decisions/0008-sent-mail.md)). If the next export would hold
+  the content of a Version, and the filter leaves out the Version, its Document or its
+  Source by then, `export` refuses: start a new series in another directory. A Version
+  does not get the labels of its Document (spec
   [3.4](../spec/spec.md#34-labels)). So if a Document of the series is restricted
   later, the series still gets the record of each new Version of it, if the store does
   not keep the content. To leave that out too, relabel the Version before the next

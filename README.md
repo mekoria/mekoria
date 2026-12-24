@@ -4,12 +4,13 @@ Mekoria records which version of a document a team sent, and why. It runs in
 the customer's own environment and stores what it captures in an open format.
 
 **Status:** alpha. The [`mekoria` Python package](python/) works: it validates,
-reads and writes exports, and has an SDK for connectors. It follows version 0.2
-of the [spec](spec/). The next versions can still change the format and the API
-in ways that are not compatible. Of the system itself, only a part of the
-[store](core/) works: it keeps records in PostgreSQL and the content of files in
-an encrypted directory, and writes exports of both. The rest of the store, the
-connectors and the deployment are not implemented yet.
+reads and writes exports, and has an SDK for connectors, with one for folders and
+one for sent mail. It follows version 0.2 of the [spec](spec/). The next versions
+can still change the format and the API in ways that are not compatible. Of the
+system itself, only a part of the [store](core/) works: it keeps records in
+PostgreSQL and the content of files in an encrypted directory, and writes exports
+of both. The rest of the store, the other connectors and the deployment are not
+implemented yet.
 
 ## They exploit it. We can't.
 

@@ -616,6 +616,108 @@ exports: `run` raises a `ValueError`. It does not notice a copy of the exports i
 the folder, a network share of them, or the exports of another cell, and reads those
 files as new Documents. So keep them out of the folder too.
 
+### Read sent mail
+
+`mekoria.sdk.mail` reads the sent mail of one mailbox over IMAP, and records which
+file went to whom outside the company. It is for Gmail and hosted mail servers. It
+refuses Microsoft Exchange, also as a part of Microsoft 365. Exchange 2003 to 2019
+leaves the recipients in Bcc out of what it gives over IMAP
+([MS-OXCMAIL](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxcmail/9617e6c1-9267-41f6-98c9-3276d0e547cd),
+note 10), and Microsoft does not say whether Microsoft 365 does so too. The connector
+knows Exchange by its greeting. An administrator can change that text: then do not use
+the connector.
+
+```python
+import imaplib
+from datetime import date
+
+from mekoria.sdk.mail import MailConnector
+
+
+def log_in():
+    connection = imaplib.IMAP4_SSL("imap.example.co.jp", timeout=60)
+    connection.login("tanaka@example.co.jp", password)
+    return connection
+
+
+connector = MailConnector(
+    "tanaka@example.co.jp",
+    connect=log_in,
+    inside=["example.co.jp"],
+    since=date(2026, 1, 1),
+    owner_name="田中 花子",
+)
+print(connector.survey())
+```
+
+No record is ever deleted. So look at what `survey` returns before the first run. It
+reads the mailbox from `since` and writes nothing:
+
+- `outside` has each domain that counts as outside. If one is of the company, add it
+  to `inside`. Otherwise each colleague there is recorded as someone outside.
+- `senders` has each address in From that is not the owner's. If one is, such as an
+  alias, add it to the argument `senders`.
+- `files` has the digest of each file that is in 20 messages or more. Add those that
+  say nothing, such as standard terms, to `leave_out`.
+- `left_out` has the messages that a run would not record in full, with the reason.
+- `images` is the number of images that the text of the messages shows. No run records
+  or lists them, and a photo that was sent as a file can be one of them.
+
+Then run it, until nothing is left:
+
+```python
+while True:
+    result = connector.run("path/to/exports")
+    print(result.export, connector.left_out)
+    if not connector.has_more:
+        break
+```
+
+- Each file in a message that the owner sent to someone outside is a Document with one
+  Version. The Document is named by the Message-ID and the digest of the file, and the
+  Version by the digest. The Version has a `sent_external` Event with the recipients
+  outside, also those in Bcc if the copy in the folder names them.
+- A copy can have lost its Bcc header, and nothing tells of it. If it names someone
+  outside in To or Cc, the Event then lacks the recipients in Bcc. If it names only
+  colleagues there, the message is neither recorded nor listed. Reports from 2010 and
+  2011 say that Gmail keeps such a copy of what a program like Thunderbird sends
+  through it ([1](https://bugzilla.mozilla.org/show_bug.cgi?id=589303),
+  [2](https://bugzilla.mozilla.org/show_bug.cgi?id=693495)). We have not tested this. So
+  before the first run, send a message with a recipient in To and one in Bcc from each
+  program that the owner uses, and look for the `Bcc:` header in the copy.
+- It records no message without a file, no subject, no text of a mail and no recipient
+  inside. It also leaves out images that the text shows, signatures, keys, invitations
+  and parts of the type `text/rfc822-headers`, which have the subject of another
+  message.
+- The owner of the mailbox is the actor of each Event, and the only one in the access
+  list of each Version: a `user` with the text of `account`. In a shared mailbox, that
+  is the address of the mailbox.
+- `left_out` lists each message that can have taken a file outside and is not recorded
+  in full, such as an encrypted one, one with a damaged header, or one that says that it
+  had recipients in Bcc and does not name them. The next run does not read these
+  messages again, so read the list after each run.
+- If the folder has two copies of a message, the first one that is read gives the Event.
+  A later copy with another recipient, such as one in Bcc, is in `left_out` if the same
+  run read both. If an earlier run read the first one, nothing tells of the recipient.
+- A run fetches about `max_bytes`, 256 MiB if you give no other number, and one
+  message at least. If the connection is lost, or the server refuses to give a message,
+  the run fails, and the next one starts where this one did.
+- If you change `inside`, `senders`, `leave_out` or `since`, the next run reads the
+  mail from `since` again. It records what was missing. It does not change an Event
+  that the cell has, so a recipient who was missing there stays missing.
+- It reads the folder that the server marks as the one for sent mail. If the server
+  marks none or several, the run raises a `ValueError` with the names of the folders:
+  give one or more of them in `folders`.
+- It changes nothing on the server.
+- A copy in the folder does not prove that the message left. A gateway can hold it,
+  or it can come back. To take back such an Event, write a `relabeled` Event with the
+  label `withdrawn`.
+- It does not see a link to a file, a file in an archive, a file that is written into
+  the text with uuencode, or a message that the mail program did not copy to the folder.
+  A forwarded message with a file is in `left_out`.
+- The day of a message is that of its `Date:` line. If the clock of the sender was wrong
+  and this day is before `since`, the message is not read and not listed.
+
 ## Errors
 
 ```python

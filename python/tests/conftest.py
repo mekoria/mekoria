@@ -1,4 +1,7 @@
-"""A test fails if the code it runs uses the network: the package never does.
+"""A test fails if the code it runs uses the network.
+
+The package opens no connection itself. `mekoria.sdk.mail` uses one that the caller
+opened, and its tests give it one that has no socket.
 
 Python reports each network socket it makes and each name lookup to an audit
 hook, so an attempt counts even if the code ignores the error. An attempt while

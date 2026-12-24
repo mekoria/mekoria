@@ -5,7 +5,8 @@
 A connector reads one account of a source system. Its `sync` says what it found,
 with a `FoundVersion` for each version of a document, and in it a `FoundEvent` for each
 thing that a person did with that version. `Connector.run` makes the records and writes
-them as the next export of a cell. `mekoria.sdk.fs` has an example that reads a folder.
+them as the next export of a cell. `mekoria.sdk.fs` has an example that reads a folder,
+and `mekoria.sdk.mail` a connector that reads the sent mail of a mailbox.
 
 `mekoria.ids` makes the identifiers of the records, and
 `mekoria.values.timestamp` their timestamps. `mekoria.values.encode_text` makes a text

@@ -79,6 +79,31 @@ jobs:
       # In one process, the tests take 12 to 17 minutes on Windows.
       - run: uv run pytest --numprocesses auto
 
+  # The tests of the mail connector have a server in memory. This one is real.
+  mail:
+    # Version 2.4 of Dovecot, which later versions of Ubuntu have, has other settings.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          python-version: "3.14"
+      - run: uv sync --locked
+      - run: sudo apt-get update && sudo apt-get install --yes dovecot-imapd
+      - name: Fill two mailboxes of Dovecot, and read them with the connector
+        env:
+          PYTHONPATH: tests
+        run: |
+          bash ../.github/scripts/check-dovecot.sh \
+            uv run python ../.github/scripts/check_mail_connector.py
+
   # The tests start a PostgreSQL server of their own, from the programs that the
   # machines of GitHub have.
   core:

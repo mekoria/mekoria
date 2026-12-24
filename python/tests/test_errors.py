@@ -15,8 +15,12 @@ from mekoria import errors, export, validate
 from mekoria.errors import MekoriaError
 from mekoria.models import Version
 
-INTERNAL = {"mekoria.validate.bag._Malformed", "mekoria.validate.ocfl.NotAnInventory"}
-"""Errors that the validator raises and catches itself."""
+INTERNAL = {
+    "mekoria.validate.bag._Malformed",
+    "mekoria.validate.ocfl.NotAnInventory",
+    "mekoria.sdk.mail.headers.Unreadable",
+}
+"""Errors that the validator or the mail connector raises and catches itself."""
 
 
 def defined() -> dict[str, type[BaseException]]:

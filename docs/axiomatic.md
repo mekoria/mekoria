@@ -64,13 +64,13 @@ one of these.
 | | Requirement | Design parameter | Needs | Status |
 |---|---|---|---|---|
 | FR1 | Keep what the cell learned, in an order, so that a later change to any of it can be noticed. | DP1: eight types of records, each with a position in one record tree (spec 2 to 5, [0002](decisions/0002-record-tree.md)) | CN1, CN2 | works |
-| FR2 | Learn from the sources which versions exist, and what people did with them. | DP2: connectors that say what they found, and one SDK that makes the records (`mekoria.sdk`) | CN1 | versions in a folder only |
+| FR2 | Learn from the sources which versions exist, and what people did with them. | DP2: connectors that say what they found, and one SDK that makes the records (`mekoria.sdk`) | CN1 | versions in a folder, and files in the sent mail of Gmail and of hosted servers ([0008](decisions/0008-sent-mail.md)) |
 | FR3 | Keep the bytes of the versions that matter. | DP3: an OCFL store in which each content has a key of its own (spec 7.5) | CN1, CN8 | works on a local disk |
 | FR4 | Destroy the bytes that the cell keeps of a version, only when that is allowed, and say so. | DP4: a new master key for all the other contents, and a Tombstone ([0005](decisions/0005-content-keys.md)) | CN8 | works for the store; a person removes the exports and the backups that have the file |
 | FR5 | Give all of it, or a part, to someone in a form that they can read without Mekoria. | DP5: exports, which are BagIt bags with JSON Lines and OCFL (spec 6 and 7) | CN2, CN4, CN6 | works from Python; there is no command |
 | FR6 | Let that person check it without trusting the one who gave it. | DP6: a validator that reads exports only, and checkpoints that the reader keeps elsewhere (spec 8 and 3.6) | CN2 | works; a checkpoint is not signed |
 | FR7 | Say which version was sent, and why. | DP7: rules that connect versions with events, and questions to a person for the rest | CN1 | the store finds the events about the same bytes; there are no rules and no questions |
-| FR8 | Show each person only what the sources let them see. | DP8: the access list that each source gave last, kept by the store, and row-level security for the role of the readers ([0006](decisions/0006-access-lists.md)) | CN9 | works in the store; no connector gives access lists, and no app gives principals |
+| FR8 | Show each person only what the sources let them see. | DP8: the access list that each source gave last, kept by the store, and row-level security for the role of the readers ([0006](decisions/0006-access-lists.md)) | CN9 | works in the store; only the connector for sent mail gives access lists, and no app gives principals |
 | FR9 | Change the software only when the customer decides, and show which public source it was built from. | DP9: releases that the customer pulls, with an attestation ([releasing](releasing.md)) | CN7 | the Python package only |
 | FR10 | Continue a cell from a copy of it. | DP10: a series of exports, and a copy of the directory of the content, which also has the keys and a log of every record ([0007](decisions/0007-restore.md)) | CN6, CN10 | works from Python; there is no command, and nothing makes the copies |
 | FR11 | Take back a claim that was wrong. | DP11: the label `withdrawn`, which only a `relabeled` Event gives, and only to an Edge, a Decision or an Event (spec [3.4](../spec/spec.md#34-labels)) | CN1, CN2 | works in the format and the store |
@@ -129,12 +129,15 @@ rules and the questions of DP7 do not exist yet.
   role of the readers gives for that person. An export for one person needs a filter
   that asks the access lists, and the store has none yet. A filtered export also holds
   each `relabeled` and `embedded` Event and each Tombstone of a record that it holds,
-  whatever the filter says (spec [6.3](../spec/spec.md#63-scope)).
+  whatever the filter says (spec [6.3](../spec/spec.md#63-scope)). It holds no other
+  Event that names a recipient whom it leaves out, because the id of a Person confirms
+  a guess at the address ([0008](decisions/0008-sent-mail.md)).
 - **FR8 and DP3.** A reader reads a content through the store of DP3, and sees its key
   only with its Version.
 - **FR8 and DP2.** A run takes the lists of a Source as current, if the connector
   gives a version again when its list changes. A connector that does not do this
-  keeps old lists in force for as long as it runs.
+  keeps old lists in force for as long as it runs. The list of a file in sent mail
+  names only the account of the mailbox, and never changes.
 
 ### The couplings
 
@@ -374,8 +377,12 @@ one.
 | S3, S12 | The clock of each computer that writes to the cell is right. | A record, a Tombstone or an export has a wrong time. `mekoria validate` notes it (`time-order`) only where two times disagree with the order of the records. A clock that is ahead lets a retention policy destroy a content before its end. |
 | S6 | The text that names the account of a source is the same each time. | Every document of the source is there a second time, and cannot be removed. |
 | S6 | No folder that a connector reads has the exports, the content or the keys of a cell, or a copy of them. A connector that reads files of the computer refuses the directories of the store's own content and keys (`check_directory`), as the one for folders does. | Each run adds the files of the exports as new Documents, or the encrypted contents and the master key. |
+| DP2 | For sent mail: `inside` names each domain of the company, and no other. Each mailbox that sends outside is read, and `senders` has the other addresses of its owner. | A colleague is recorded as someone outside, which cannot be removed, or a file that was sent is missing. |
+| DP2 | For sent mail: the From of each message in the folder is true, and the server gives the bytes of a file as they were sent. | An Event says that the owner sent what someone else wrote, or the digest is not that of the file that was sent. |
+| DP2 | For sent mail: the copy in the folder has the Bcc header, if the message had recipients in Bcc. | The Event lacks them, which cannot be corrected. If To and Cc name only colleagues, the send is missing. Nothing tells of either. |
+| DP2 | For sent mail: someone reads `left_out` after each run. | Nobody knows of the files that went out in encrypted mail or in a message that could not be read. |
 | S7 | Each thing that a connector finds fits the types of records. | The run fails, and so does the next one. What comes after it is never read. |
-| S14 | The app gives the principals of the person who logs in, as each source names them. A connector that gives access lists gives a version again when a list changes. A run takes less time than the maximum age. The clock of the database is right. No software but `Reader` uses the role of the readers, and the owner gives this role nothing more. | A person sees a Document that they cannot see in the source, or misses one that they can see. |
+| S14 | The app gives the principals of the person who logs in, as each source names them. A connector that gives access lists gives a version again when a list changes. A run takes less time than the maximum age. The clock of the database is right. No software but `Reader` uses the role of the readers, and the owner gives this role nothing more. No address of a mailbox is given to another person. | A person sees a Document that they cannot see in the source, or misses one that they can see. |
 | S10, E6 | The disk keeps what it was told to flush. | After a power loss, a record can be there without its content, or an export without all of its files. |
 
 ## Open points
@@ -393,8 +400,8 @@ These come from the matrices and from a review of the design. None is decided.
 2. **DP8 needs an access list that is up to date.** The store keeps the list that the
    connector gave last, and a run that reads all of the Source makes all its lists
    current. This holds only if the connector gives a version again when its list
-   changes, and no connector gives lists yet: the one for folders gives none. It does
-   not hold for a file that was deleted in the source, or that the account can no
+   changes. So far, only the one for sent mail gives lists, and these never change. It
+   does not hold for a file that was deleted in the source, or that the account can no
    longer reach: its Document keeps its last list, because a connector cannot say
    yet that a file is gone.
 3. **Nothing sends a checkpoint away from the cell.** Without that, E7 depends on a
