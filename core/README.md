@@ -8,9 +8,10 @@ content of files in an encrypted directory. It writes both as exports, as versio
 a local disk. This version does not open the tables of an older one, and cannot change
 them. A cell that keeps no content can move if the older version writes exports of spec
 0.2: export it there, and [restore](#restore-a-cell) it here. A cell that keeps content
-cannot move. Only the connector for sent mail gives access lists yet, so a reader sees
-nothing of a folder. The triage core, the policy checks and the verification of update
-signatures are not implemented.
+cannot move. The connector for a folder does not read who can open a file. A reader sees
+the files by the lists that you [give for each folder](../python/#write-a-connector).
+The triage core, the policy checks and the verification of update signatures are not
+implemented.
 
 ## Use
 
@@ -190,9 +191,16 @@ with Reader(
   or with more than 2,000 bytes is left out of the list.
 - `append` changes no list, also if a Version has `access`. A person who can see the
   Document also sees a Version that was appended.
+- At the end of a run, the store asks the connector's `lists_of` for the list of each
+  Document that the cell has of the Source. A list from there replaces the one of the
+  last version. An `FsConnector` gives those of all its files there, also of files that
+  did not change. They come from its argument `access`, and without it nobody sees the
+  files. It hides each file that is gone from its path. The connector for sent mail
+  gives none there, because its lists do not change.
 - A run that has read all that the connector gave makes the lists of its Source
   current as of its start, also if it skipped a content. So a connector that gives
-  access lists must give a version again when the list of its Document changes.
+  access lists must give a version again when the list of its Document changes, or
+  return the list of each Document in `lists_of`.
 - If no run of a Source has read all for longer than `access_max_age` of
   `create_store`, 24 hours by default, nobody sees its Documents. So a run must take
   less time than that. Only the owner can change it:
@@ -201,9 +209,9 @@ with Reader(
   Source until the next run that reads all, or until the clock reaches the time that
   it showed then. In the second case, the lists count as new from that moment, and a
   person who lost access since can see a Document until they are too old.
-- A Document that the connector no longer gives keeps the list that it gave last,
-  also if the file was deleted in the source or the account can no longer reach it.
-  A connector cannot say yet that a file is gone.
+- A Document that the connector no longer gives, in `sync` or in `lists_of`, keeps the
+  list that it gave last, also if the file was deleted in the source or the account
+  can no longer reach it.
 - The current lists are no records, and no export has them. The `access` of a
   Version says who could read it when the record was written.
 - `read_content` returns the bytes of a Version that the person may see. The reader

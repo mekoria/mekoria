@@ -106,7 +106,8 @@ class FoundVersion:
     gives counts, also if that version is not the newest one. A connector that gives
     lists must therefore give a version again, with the new list, when the list of its
     document changes. The store keeps the list of a document that a sync no longer
-    gives."""
+    gives. A connector whose `Connector.lists_of` returns the list of each document need
+    not do this: the store asks it after each sync, and those lists count."""
     events: tuple[FoundEvent, ...] = ()
     """What people did with the version. If the source reports an event later, give the
     version again with it: the cell writes the events that it does not have. A version

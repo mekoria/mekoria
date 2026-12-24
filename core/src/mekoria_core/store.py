@@ -965,12 +965,16 @@ class Store:
         is not the newest one; `access=None` leaves the Document with no list. A batch
         that has a new Version, or a new Event about a Version, also writes the last
         list that the connector has given for the Document by then. After the last
-        batch, the lists of all versions are written. From then on, those of the Source
-        count as those of the moment before `sync` was called, also if a version was
-        skipped. So a connector that gives `access` must give a version again when the
-        access list of its Document changes. A run that fails changes only the lists of
-        the Documents whose Versions or Events it has written. A principal with the
-        character U+0000 or with more than 2,000 bytes is left out of the list.
+        batch, this asks the connector's `lists_of` for the list of each Document that
+        the cell has of the Source, also of one that `sync` did not give or whose
+        version was skipped. A list from there counts instead of the one that `sync`
+        gave. Then the lists are written. From then on, those of the Source count as
+        those of the moment before `sync` was called, also if a version was skipped. So
+        a connector that gives `access` must give a version again when the access list
+        of its Document changes, or return the list of each Document in `lists_of`. A
+        run that fails changes only the lists of the Documents whose Versions or Events
+        it has written. A principal with the character U+0000 or with more than 2,000
+        bytes is left out of the list.
 
         Before this calls `sync`, the connector can refuse the directories content and
         keys, and those in them, with `check_directory`. An `FsConnector` refuses a
@@ -1049,6 +1053,9 @@ class Store:
                 written += write(batch)
             finally:
                 discard()
+            current = connector.lists_of(self._documents_of(source))
+            for document, access in current.items():
+                lists[ids.document_id(source, document)] = access
             self._end_run(source, began_ns, lists, None if skipped else text)
         return RunResult(written, tuple(skipped))
 
@@ -1084,6 +1091,25 @@ class Store:
 
     def _holds(self, id: str) -> bool:
         return bool(self._types([UUID(id)]))
+
+    def _documents_of(self, source_id: str) -> Iterator[str]:
+        """Yield the `native_id` of each Document of a Source. A connector that does not
+        ask for the first one costs no query."""
+        start = 0
+        # The id is in the body of each Document that this wants, and of few others.
+        while rows := self._connection.execute(
+            """
+            SELECT seq, body FROM mekoria.record
+            WHERE type = 'document' AND strpos(body, %s) > 0 AND seq >= %s
+            ORDER BY seq LIMIT %s
+            """,
+            [source_id, start, _PAGE],
+        ).fetchall():
+            for _, body in rows:
+                document = json.loads(body)
+                if document["source_id"] == source_id:
+                    yield document["native_id"]
+            start = rows[-1][0] + 1
 
     def _cursor(self, source_id: str) -> Any:
         row = self._connection.execute(
@@ -1127,25 +1153,33 @@ class Store:
 
     def _replace_lists(self, source_id: str, lists: _Lists) -> None:
         """Replace the access lists of Documents of a Source, in the transaction that is
-        open. A Document that has no record gets none: its versions were skipped."""
-        replaced = self._connection.execute(
+        open. A Document that has no record gets none: its versions were skipped.
+
+        This writes only the entries that change. A run can give the lists of all the
+        Documents of its Source, and most of them are those of the run before.
+        """
+        given = [UUID(document) for document in lists]
+        self._connection.execute(
             """
             INSERT INTO mekoria.access (document_id, source_id)
             SELECT id, %s FROM mekoria.record
             WHERE id = ANY(%s) AND type = 'document'
-            ON CONFLICT (document_id) DO UPDATE SET source_id = excluded.source_id
-            RETURNING document_id
+            ON CONFLICT (document_id) DO NOTHING
             """,
-            [source_id, [UUID(document) for document in lists]],
+            [source_id, given],
         )
-        documents = [str(document) for [document] in replaced]
-        self._connection.execute(
-            "DELETE FROM mekoria.access_entry WHERE document_id = ANY(%s)",
-            [documents],
-        )
-        entries = {
+        rows = self._connection.execute(
+            """
+            SELECT document_id::text, principal_kind, principal
+            FROM mekoria.access LEFT JOIN mekoria.access_entry USING (document_id)
+            WHERE document_id = ANY(%s)
+            """,
+            [given],
+        ).fetchall()
+        before = {row for row in rows if row[1] is not None}
+        after = {
             (document, entry.principal_kind, principal)
-            for document in documents
+            for document in {document for document, _, _ in rows}
             for entry in lists[document] or ()
             # PostgreSQL cannot store this character. To leave an entry out can hide the
             # Document, and an error would stop every run of the Source.
@@ -1155,11 +1189,18 @@ class Store:
         with self._connection.cursor() as cursor:
             cursor.executemany(
                 """
+                DELETE FROM mekoria.access_entry
+                WHERE document_id = %s AND principal_kind = %s AND principal = %s
+                """,
+                sorted(before - after),
+            )
+            cursor.executemany(
+                """
                 INSERT INTO mekoria.access_entry
                     (document_id, principal_kind, principal)
                 VALUES (%s, %s, %s)
                 """,
-                sorted(entries),
+                sorted(after - before),
             )
 
     @_closing

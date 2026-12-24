@@ -4,7 +4,7 @@ import json
 import os
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -15,6 +15,7 @@ from mekoria import ids
 from mekoria.export import Export, Series, series_in, write_export
 from mekoria.export.directory import SPOOL
 from mekoria.models import (
+    AccessEntry,
     Document,
     Embedded,
     Event,
@@ -94,10 +95,34 @@ class Connector(ABC):
 
         A connector that gives access lists has two more rules, because a version
         that the cell has can still change who sees its document. Return a version
-        again when the list of its document changes, and return the version with
-        the list of now after the others of its document: see
-        `FoundVersion.access`.
+        again when the list of its document changes, or give the list in `lists_of`.
+        And return the version with the list of now after the others of its document:
+        see `FoundVersion.access`.
         """
+
+    def lists_of(
+        self, documents: Iterable[str]
+    ) -> Mapping[str, tuple[AccessEntry, ...] | None]:
+        """Return the access lists that documents have in the source now, by the
+        `native_id` of each document.
+
+        The store of the package `mekoria-core` calls this at the end of each run,
+        after it has read what `sync` found. documents are then all those that the cell
+        has of this account, also those that are gone from the source. A list that this
+        returns replaces the one that `sync` gave, and None hides the document. `run`
+        does not call this, because exports do not have the current lists.
+
+        A document that is left out keeps the list that the connector gave last, and the
+        store takes that list as checked in this run. So if the source cannot say now
+        who can read a document, do not leave it out: raise the error, or return None
+        for it. Return None for a document that is gone too, because nobody can read it
+        in the source any more.
+
+        This leaves out every document. Define it if the source can give the list of a
+        document without its content. If it returns the list of each document, `sync`
+        need not give a version again when only the list changes.
+        """
+        return {}
 
     # Not abstract: a connector that reads no local files has nothing to check.
     def check_directory(self, directory: Path) -> None:  # noqa: B027

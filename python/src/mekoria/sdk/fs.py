@@ -27,17 +27,48 @@ next run tries all of them again.
 It writes nothing when a file is deleted or renamed: a renamed file is a new
 Document. A file system keeps no history, so a state that no run saw is not
 recorded.
+
+The connector does not read who can open a file. Say it with a function that gives
+the access list of each folder, or the store of `mekoria-core` shows the files to
+nobody:
+
+    sales = (AccessEntry(principal_kind="group", principal="sales"),)
+    hr = (AccessEntry(principal_kind="group", principal="hr"),)
+    lists = {"/": sales, "/hr": hr}
+    connector = FsConnector(
+        "path/to/folder", account="sales-share", access=lists.get
+    )
+
+The function gets the path of a folder under the one that is read, as a person writes
+it: it begins with `/`, its names are not encoded, and it is in Unicode Normalization
+Form C. Two folders whose paths are equal in this form get the same list. The function
+returns the list for the files in that folder, and not for those in a folder below,
+which it gets with their own path. If it returns None, as `lists.get` does for a
+folder that is not in `lists`, nobody sees the files. The connector does not ask it
+about a folder with a name that is not Unicode, and nobody sees those files either.
+
+A list counts for all Versions of a file: also for those from before the list changed,
+and for those of an earlier file with the same path. So if you give a folder to more
+people, they also see what its files had before.
+
+Once a run has ended without an error, nobody sees a file that it did not find under
+its path. If the file was moved, it is a new Document there, with the list of that
+folder. If its folder could not be listed, or was empty because its disk was not
+mounted, a later run that finds the file shows it again.
 """
 
 import os
 import sys
-from collections.abc import Iterator
+import unicodedata
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, BinaryIO
+from urllib.parse import unquote_to_bytes
 
 from mekoria import __version__
+from mekoria.models import AccessEntry
 from mekoria.sdk.connector import Connector, FoundVersion
 from mekoria.values import encode_text, timestamp
 
@@ -100,17 +131,36 @@ def _open(path: Path, version: str) -> BinaryIO:
 
 
 class FsConnector(Connector):
-    """Reads the files under a folder. The module says what it records."""
+    """Reads the files under a folder. The module says what it records.
+
+    A subclass that gives lists in its own `sync` must define `lists_of` too. The one
+    of this class goes by the argument access only, and what it returns counts."""
 
     kind = "fs"
     name = "mekoria-fs"
     version = __version__
 
-    def __init__(self, root: str | os.PathLike, account: str) -> None:
+    def __init__(
+        self,
+        root: str | os.PathLike,
+        account: str,
+        *,
+        access: Callable[[str], tuple[AccessEntry, ...] | None] | None = None,
+    ) -> None:
         """root is the folder. account names it in the records, and the
-        identifiers are made from it: keep it when the folder moves."""
+        identifiers are made from it: keep it when the folder moves. access returns
+        the access list for the files in a folder, as the module says. Each run asks
+        it again, so a list that changes counts from the end of the next run that does
+        not fail. Without it, no file has a list.
+
+        Each new Version also keeps the list of its folder in its record, which is
+        never changed."""
         super().__init__(account)
         self.root = Path(root)
+        self._access = access
+        self._lists: dict[str, tuple[AccessEntry, ...] | None] = {}
+        """The access list of each file that the last `sync` found, by the `native_id`
+        of its Document."""
         self.unreadable: list[tuple[Path, str]] = []
         """The folders that the last `sync` could not list and the files whose
         size and time it could not get, each with the reason."""
@@ -148,7 +198,8 @@ class FsConnector(Connector):
         """
         seen = cursor if isinstance(cursor, dict) else {}
         self.unreadable = []
-        found, state = [], {}
+        list_of = cache(self._list_of)
+        found, state, lists = [], {}, {}
         for names, path in sorted(self._files()):
             try:
                 status = path.stat(follow_symlinks=False)
@@ -158,18 +209,56 @@ class FsConnector(Connector):
             document = "/".join(names)
             version = _version(status)
             state[document] = version
+            location = "/" + "/".join(names[:-1])
+            lists[document] = list_of(location)
             if seen.get(document) != version:
                 found.append(
                     FoundVersion(
                         document=document,
                         version=version,
-                        location="/" + "/".join(names[:-1]),
+                        location=location,
                         filename=names[-1],
                         occurred_at=timestamp(status.st_mtime_ns),
                         content=partial(_open, path, version),
+                        access=lists[document],
                     )
                 )
+        self._lists = lists
         return found, state
+
+    def lists_of(
+        self, documents: Iterable[str]
+    ) -> dict[str, tuple[AccessEntry, ...] | None]:
+        """Return the access list of the folder of each file that the last `sync` found
+        there, and None for each other Document.
+
+        A file that was moved or deleted could not be opened under its old path. So a
+        list that its old folder gets later must not show it. The lists are those that
+        `sync` got, because it also saw which files there were.
+        """
+        return {document: self._lists.get(document) for document in documents}
+
+    def _list_of(self, location: str) -> tuple[AccessEntry, ...] | None:
+        """Return the access list for the files in a folder, by its `location`."""
+        if self._access is None:
+            return None
+        try:
+            path = unquote_to_bytes(location).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        path = unicodedata.normalize("NFC", path)
+        access = self._access(path)
+        if access is None:
+            return None
+        place = f"access for the folder {path!r}"
+        if not isinstance(access, tuple | list) or not all(
+            isinstance(one, AccessEntry) for one in access
+        ):
+            raise TypeError(f"{place} is not None or a tuple of AccessEntry objects")
+        if any(one.person_id is not None for one in access):
+            message = "has a person_id, which a connector cannot give"
+            raise ValueError(f"{place} {message}")
+        return tuple(access)
 
     def _files(self) -> Iterator[tuple[tuple[str, ...], Path]]:
         """Yield the encoded names under the root and the path of each file."""

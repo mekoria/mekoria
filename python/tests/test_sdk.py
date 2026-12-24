@@ -1175,6 +1175,194 @@ def test_the_cursor_of_a_folder(tmp_path):
         ]
 
 
+def group(name: str) -> tuple[AccessEntry, ...]:
+    return (AccessEntry(principal_kind="group", principal=name),)
+
+
+def test_the_access_lists_of_a_folder(tmp_path):
+    """The function gets each folder once, as a person writes its path."""
+    folder = tmp_path / "folder"
+    # The last one is が with the mark apart, as some systems write it.
+    for name in ("a.txt", "b.txt", "hr/pay.txt", "hr/new/c.txt", "50%引き/か\u3099/d"):
+        write(folder / name, b"x", 10**18)
+    sales, hr = group("sales"), group("hr")
+    lists = {"/": sales, "/hr": hr, "/50%引き/が": ()}
+    asked = []
+
+    def access(path: str) -> tuple[AccessEntry, ...] | None:
+        asked.append(path)
+        return lists.get(path)
+
+    connector = FsConnector(folder, account="x", access=access)
+    export = run(connector, tmp_path / "exports")
+
+    expected = {
+        "a.txt": sales,
+        "b.txt": sales,
+        "hr/pay.txt": hr,
+        # The list of /hr does not count for a folder in it.
+        "hr/new/c.txt": None,
+        "50%25引き/か\u3099/d": (),
+    }
+    folders = ["/", "/50%引き/が", "/hr", "/hr/new"]
+    assert sorted(asked) == folders
+    names = {one.id: one.native_id for one in export.records(Document)}
+    versions = list(export.records(Version))
+    assert {names[one.document_id]: one.access for one in versions} == expected
+    assert validate([export.path]).result == "valid"
+
+    # The next run asks again, also about files that did not change, and no more after
+    # that: the lists are those of the time when the files were listed.
+    asked.clear()
+    lists["/"] = hr
+    assert run(connector, tmp_path / "exports") is None
+    assert sorted(asked) == folders
+    lists["/"] = sales
+    changed = {"a.txt": hr, "b.txt": hr}
+    assert connector.lists_of(iter(expected)) == expected | changed
+    assert sorted(asked) == folders
+
+
+def test_a_file_that_is_gone_has_no_access_list(tmp_path):
+    """Its old folder can get a list with more people, who never could open it."""
+    hr, staff = group("hr"), group("staff")
+    for name in ("a.txt", "old/b.txt", "project/plan.txt", "project/salaries.txt"):
+        write(tmp_path / name, b"x", 10**18)
+    (tmp_path / "hr").mkdir()
+    lists = {"/": staff, "/old": staff, "/project": hr, "/hr": hr}
+    # It raises KeyError for a folder that it does not know.
+    connector = FsConnector(tmp_path, account="x", access=lists.__getitem__)
+    found, cursor = connector.sync(None)
+    before = [one.document for one in found]
+    assert connector.lists_of(before) == {
+        "a.txt": staff,
+        "old/b.txt": staff,
+        "project/plan.txt": hr,
+        "project/salaries.txt": hr,
+    }
+
+    os.rename(tmp_path / "project" / "salaries.txt", tmp_path / "hr" / "salaries.txt")
+    os.remove(tmp_path / "a.txt")
+    os.remove(tmp_path / "old" / "b.txt")
+    del lists["/old"]
+    lists["/project"] = staff
+    # With the cursor, sync gives the moved file only. The plan is still there.
+    found, cursor = connector.sync(cursor)
+    assert [one.document for one in found] == ["hr/salaries.txt"]
+    assert connector.lists_of([*before, "hr/salaries.txt"]) == {
+        "a.txt": None,
+        "old/b.txt": None,
+        "project/plan.txt": staff,
+        "project/salaries.txt": None,
+        "hr/salaries.txt": hr,
+    }
+
+    write(tmp_path / "a.txt", b"x", 10**18)
+    connector.sync(cursor)
+    assert connector.lists_of(["a.txt"]) == {"a.txt": staff}
+
+
+def with_documents(connector: FsConnector, path: Path, *documents: str) -> FsConnector:
+    """Let a connector find files with names that not every file system can have."""
+    connector._files = lambda: [(tuple(one.split("/")), path) for one in documents]
+    connector.sync(None)
+    return connector
+
+
+def test_the_folders_that_get_the_same_access_list(tmp_path):
+    """They are those whose paths are equal in Normalization Form C, and no others."""
+    write(tmp_path / "file", b"x", 10**18)
+    # The second one has U+FA19, which this form makes the first character of the first.
+    same = ["\u795e田/a", "\ufa19田/a"]
+    others = ["HR/a", "hr/a", "ＨＲ/a", "hr /a", " hr/a", "hr/HR/a"]
+    connector = FsConnector(
+        tmp_path, account="x", access=lambda path: group(path) if path != "/" else None
+    )
+    with_documents(connector, tmp_path / "file", *same, *others)
+    lists = connector.lists_of([*same, *others])
+    assert [lists[one] for one in same] == [group("/\u795e田")] * 2
+    for one in others:
+        assert lists[one] == group("/" + one.removesuffix("/a"))
+
+
+def test_a_folder_whose_name_is_not_unicode_has_no_access_list(tmp_path):
+    write(tmp_path / "file", b"x", 10**18)
+    connector = FsConnector(tmp_path, account="x", access=lambda path: group("all"))
+    documents = ["report%80/a.txt", "report%80.txt", "report%EF%BF%BE/a.txt"]
+    with_documents(connector, tmp_path / "file", *documents)
+    assert connector.lists_of(documents) == {
+        "report%80/a.txt": None,
+        "report%80.txt": group("all"),
+        "report%EF%BF%BE/a.txt": group("all"),
+    }
+
+
+PERSON = AccessEntry(principal_kind="user", principal="a", person_id=CELL)
+WRONG_LISTS = {
+    "a text": ("sales", TypeError, "is not None or a tuple of AccessEntry objects"),
+    "a missing comma": (group("sales")[0], TypeError, "is not None or a tuple"),
+    "a tuple of texts": (("sales",), TypeError, "is not None or a tuple"),
+    "a generator": (iter(group("sales")), TypeError, "is not None or a tuple"),
+    "a person": ((PERSON,), ValueError, "has a person_id"),
+}
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"), WRONG_LISTS.values(), ids=WRONG_LISTS
+)
+def test_a_wrong_access_list_names_its_folder(value, error, message, tmp_path):
+    write(tmp_path / "hr" / "a.txt", b"x", 10**18)
+    _, cursor = FsConnector(tmp_path, account="x").sync(None)
+    connector = FsConnector(tmp_path, account="x", access=lambda path: value)
+    # With the cursor, the file is not new.
+    for one in (None, cursor):
+        with pytest.raises(error, match=f"access for the folder '/hr' {message}"):
+            connector.sync(one)
+
+
+def test_the_files_of_a_folder_that_cannot_be_listed(tmp_path, monkeypatch):
+    for name in ("a.txt", "away/b.txt"):
+        write(tmp_path / name, b"x", 10**18)
+    connector = FsConnector(tmp_path, account="x", access=lambda path: group("all"))
+    documents = ["a.txt", "away/b.txt"]
+    _, cursor = connector.sync(None)
+    assert connector.lists_of(documents) == dict.fromkeys(documents, group("all"))
+
+    def scandir(path: Path) -> object:
+        if Path(path).name == "away":
+            raise PermissionError("the folder is locked")
+        return real(path)
+
+    real = os.scandir
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", scandir)
+        connector.sync(cursor)
+    assert [path.name for path, _ in connector.unreadable] == ["away"]
+    assert connector.lists_of(documents) == {"a.txt": group("all"), "away/b.txt": None}
+
+    connector.sync(cursor)
+    assert connector.lists_of(documents) == dict.fromkeys(documents, group("all"))
+
+
+def test_an_access_list_can_be_a_list(tmp_path):
+    write(tmp_path / "a.txt", b"x", 10**18)
+    connector = FsConnector(tmp_path, account="x", access=lambda path: [*group("all")])
+    [one] = connector.sync(None)[0]
+    assert one.access == connector.lists_of(["a.txt"])["a.txt"] == group("all")
+
+
+def test_a_folder_without_access_lists(tmp_path):
+    write(tmp_path / "a.txt", b"a", 10**18)
+    connector = FsConnector(tmp_path, account="x")
+    [one] = connector.sync(None)[0]
+    assert one.access is None
+    assert connector.lists_of(["a.txt"]) == {"a.txt": None}
+
+
+def test_a_connector_that_gives_no_lists():
+    assert Fixed().lists_of(["a.txt"]) == {}
+
+
 def test_the_exports_cannot_be_in_the_folder(tmp_path):
     write(tmp_path / "folder" / "a.txt", b"a", 10**18)
     connector = FsConnector(tmp_path / "folder", account="x")

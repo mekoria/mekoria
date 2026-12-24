@@ -6,8 +6,9 @@ import os
 import random
 import string
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -17,6 +18,7 @@ from psycopg import errors
 from psycopg.conninfo import make_conninfo
 from test_run import Fixed, found, sent
 
+import mekoria.sdk.fs
 from mekoria import ids
 from mekoria.errors import ContentUnavailable
 from mekoria.export import ContentState
@@ -33,6 +35,7 @@ from mekoria.models import (
     Version,
 )
 from mekoria.sdk import Draft
+from mekoria.sdk.fs import FsConnector
 from mekoria_core import Principal, Reader, Store, create_store
 
 SOURCE = ids.source_id(CELL, "fixed", "a")
@@ -401,6 +404,180 @@ def test_a_run_that_skips_a_content_keeps_the_lists(store, reader, owner):
     assert seen(store, reader, BOB) == both("a.txt")
     [(later,)] = owner.execute("SELECT checked_ns FROM mekoria.access_check")
     assert later > checked
+
+
+class Listing(Fixed):
+    """Also gives the lists that a test put in `lists`, by the `native_id` of each
+    Document, and keeps the Documents that it was asked for."""
+
+    def __init__(self, account: str = "a") -> None:
+        super().__init__(account)
+        self.lists: dict[str, Any] = {}
+        self.asked: list[str] = []
+
+    def lists_of(self, documents: Iterable[str]) -> dict[str, Any]:
+        self.asked = list(documents)
+        return self.lists
+
+
+def users(*names: str) -> tuple[AccessEntry, ...]:
+    return tuple(entry("user", name) for name in names)
+
+
+@pytest.mark.parametrize("page", [1, 2, 1_000])
+def test_a_connector_gives_the_list_of_every_document(page, store, reader, monkeypatch):
+    monkeypatch.setattr("mekoria_core.store._PAGE", page)
+    other = Listing("b")
+    other.found = [found("z.txt")]
+    store.run(other)
+    connector = Listing()
+    connector.found = [given(f"{name}.txt", "alice") for name in "abc"]
+    store.run(connector)
+    assert (other.asked, connector.asked) == (["z.txt"], ["a.txt", "b.txt", "c.txt"])
+    assert seen(store, reader, ALICE) == both("a.txt") | both("b.txt") | both("c.txt")
+
+    # a.txt and c.txt are gone from the source, and nobody says more of c.txt.
+    connector.found = [given("b.txt", "alice"), given("d.txt", "alice")]
+    connector.lists = {
+        "a.txt": users("bob"),
+        "b.txt": None,
+        "d.txt": users("alice", "bob"),
+        "unknown.txt": users("bob"),
+    }
+    assert store.run(connector).written == 2
+
+    assert connector.asked == ["a.txt", "b.txt", "c.txt", "d.txt"]
+    assert seen(store, reader, ALICE) == both("c.txt") | both("d.txt")
+    assert seen(store, reader, BOB) == both("a.txt") | both("d.txt")
+
+
+def test_a_document_that_names_another_source_in_its_id(store):
+    """Its body has the id that the store looks for, and it is not of the Source."""
+    one, other = Listing(), Listing("b")
+    one.found = [found("a.txt")]
+    other.found = [found(f"{SOURCE}.txt")]
+    store.run(other)
+    store.run(one)
+    assert one.asked == ["a.txt"]
+
+
+def test_a_document_that_no_run_gave_gets_its_list(store, reader, owner):
+    """After a restore, the tables have no list, and a file that is gone since is only
+    in the records."""
+    connector = Listing()
+    connector.found = [given("a.txt", "alice")]
+    store.run(connector)
+    owner.execute("DELETE FROM mekoria.access_entry")
+    owner.execute("DELETE FROM mekoria.access")
+    connector.found = []
+    store.run(connector)
+    assert seen(store, reader, ALICE) == set()
+
+    connector.lists = {"a.txt": users("alice")}
+    store.run(connector)
+    assert seen(store, reader, ALICE) == both("a.txt")
+
+
+def test_a_run_that_gets_no_lists_changes_none(store, owner):
+    connector = Listing()
+    connector.found, connector.cursor = [given("a.txt", "alice")], 1
+    store.run(connector)
+    before = access_state(owner)
+
+    class Failing(Listing):
+        def lists_of(self, documents: Iterable[str]) -> dict[str, Any]:
+            raise ConnectionError("the source is gone")
+
+    failing = Failing()
+    failing.found, failing.cursor = [given("a.txt", "bob")], 2
+    with pytest.raises(ConnectionError, match="the source is gone"):
+        store.run(failing)
+    assert access_state(owner) == before
+
+
+def test_a_run_writes_only_the_entries_that_change(store, owner):
+    connector = Listing()
+    connector.found = [given("a.txt", "alice", "bob"), given("b.txt", "alice")]
+    store.run(connector)
+
+    def rows() -> dict[tuple[str, str], int]:
+        """The transaction that wrote each entry."""
+        found = owner.execute(
+            "SELECT document_id::text, principal, xmin::text FROM mekoria.access_entry"
+        )
+        return {(document, principal): xmin for document, principal, xmin in found}
+
+    before = rows()
+    a, b = document_of("a.txt"), document_of("b.txt")
+    assert before.keys() == {(a, "alice"), (a, "bob"), (b, "alice")}
+    store.run(connector)
+    assert rows() == before
+
+    connector.lists = {"a.txt": users("carol", "bob")}
+    store.run(connector)
+    after = rows()
+    assert after.keys() == {(a, "carol"), (a, "bob"), (b, "alice")}
+    assert after[a, "bob"] == before[a, "bob"]
+
+
+def test_one_name_of_two_kinds_of_principal(store, reader):
+    connector = Fixed()
+    user, group = entry("user", "x"), entry("group", "x")
+    connector.found = [
+        found("a.txt", access=(user, group)),
+        found("b.txt", access=(user, group)),
+    ]
+    store.run(connector)
+    # Each list loses one of the two, and keeps the other.
+    connector.found = [found("a.txt", access=(group,)), found("b.txt", access=(user,))]
+    store.run(connector)
+    assert seen(store, reader, [Principal(SOURCE, "group", "x")]) == both("a.txt")
+    assert seen(store, reader, [Principal(SOURCE, "user", "x")]) == both("b.txt")
+
+
+def test_the_lists_of_a_folder(store, server, database, tmp_path, monkeypatch):
+    """A list that was too wide is corrected for each file, and one that is gone is
+    hidden, while the folder has a file that can never be read."""
+
+    def is_locked(path: Path, version: str) -> Any:
+        if path.name == "locked.txt":
+            raise PermissionError("the file is locked")
+        return opened(path, version)
+
+    opened = mekoria.sdk.fs._open
+    monkeypatch.setattr("mekoria.sdk.fs._open", is_locked)
+    folder = tmp_path / "folder"
+    for name in ("a.txt", "b.txt", "locked.txt", "hr/pay.txt", "50%引き/c.txt"):
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(name)
+    source = ids.source_id(CELL, "fs", "share")
+
+    def names(reader: Reader, group: str) -> list[str]:
+        records = reader.records([Principal(source, "group", group)])
+        return [one.native_id for one in records if isinstance(one, Document)]
+
+    def group(name: str) -> tuple[AccessEntry, ...]:
+        return (entry("group", name),)
+
+    with Reader(conninfo(server, database, READER)) as reader:
+        wide = FsConnector(folder, account="share", access=lambda path: group("all"))
+        assert len(store.run(wide).skipped) == 1
+        everything = ["50%25引き/c.txt", "a.txt", "b.txt", "hr/pay.txt"]
+        assert names(reader, "all") == everything
+
+        (folder / "b.txt").rename(folder / "hr" / "b.txt")
+        lists = {"/": group("sales"), "/hr": group("hr")}
+        right = FsConnector(folder, account="share", access=lists.get)
+        result = store.run(right)
+        # The Document and the Version of hr/b.txt.
+        assert (result.written, len(result.skipped)) == (2, 1)
+        assert names(reader, "all") == []
+        assert names(reader, "sales") == ["a.txt"]
+        assert names(reader, "hr") == ["hr/pay.txt", "hr/b.txt"]
+
+        # Without the function, no file has a list.
+        store.run(FsConnector(folder, account="share"))
+        assert names(reader, "sales") == names(reader, "hr") == []
 
 
 def test_the_lists_are_those_of_the_moment_before_sync(store, owner):

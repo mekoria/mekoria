@@ -131,8 +131,8 @@ CREATE TABLE mekoria.access_entry (
 
 -- When the last run of each Source began that read all that its connector gave, in
 -- nanoseconds since 1970, as the clock of the database said. The access lists of the
--- Source are those of that time, because a connector gives a version again when its
--- access list changes.
+-- Source are those of that time, because a connector gives all of them when the run
+-- ends, or gives a version again when its access list changes.
 CREATE TABLE mekoria.access_check (
     source_id uuid PRIMARY KEY,
     checked_ns bigint NOT NULL

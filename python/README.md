@@ -555,6 +555,13 @@ print(result.export, result.skipped)
   among those files. `run` calls it with the directory of the exports and with each
   export, and a store of [`mekoria-core`](../core/) with its own directories, before
   they call `sync`. Otherwise each run would read what the runs before wrote.
+- If the source says who can read a version, give that in `access`. A store of
+  `mekoria-core` shows a document only by the list that the connector gave last. So
+  give a version again when only its list changes. Or define `lists_of(documents)`,
+  which returns the lists of now by the `document` of each version. The store calls it
+  at the end of each run with all documents of the account. Return `None` for one that
+  is gone, or whose list the source cannot say now. One that you leave out keeps its
+  old list.
 - A connector gives a person only in an event, so an entry of `access` cannot have a
   `person_id`. It cannot give an Edge or a Decision. `run` embeds each new version and
   writes no `embedded` Event.
@@ -610,6 +617,44 @@ file is deleted. A folder that it cannot list, and a file whose size and time
 it cannot get, are left out and listed in `unreadable`. A file that it cannot
 open, or that changes after it was listed, is in `result.skipped`. Its module says
 how it encodes names.
+
+The connector does not read who can open a file. If you keep the records in a store
+of [`mekoria-core`](../core/), say it for each folder. Otherwise a reader of the store
+sees no file:
+
+```python
+from mekoria.models import AccessEntry
+
+sales = (AccessEntry(principal_kind="group", principal="sales"),)
+hr = (AccessEntry(principal_kind="group", principal="hr"),)
+lists = {"/": sales, "/2026": sales, "/hr": hr}
+
+connector = FsConnector("path/to/folder", account="sales-share", access=lists.get)
+```
+
+- `access` is a function that gets the path of a folder under the one that is read,
+  such as `/hr`, and returns who can open the files in it. A list does not count for
+  the folders below: the function gets the path of each of them too.
+- If it returns `None`, as `lists.get` does for a folder that is not in `lists`,
+  nobody sees the files. So a new folder is hidden until you add it.
+- The path has the names as a person writes them, such as `/50%引き`. The records have
+  `/50%25引き` there. It is in Unicode Normalization Form C, so write the paths in
+  `lists` in this form too. Two folders whose paths are equal in this form get the
+  same list. Nobody sees the files of a folder whose name is not Unicode.
+- The store asks for the lists of all files at the end of each run, also for files that
+  did not change. So a list that you correct counts from the end of the next run that
+  does not fail.
+- **A list counts for all Versions of a file:** also for those from before the list
+  changed, and for those of an earlier file with the same path. So if you give a folder
+  to more people, they also see what its files had before.
+- Once a run has ended without an error, nobody sees a file that it did not find under
+  its path. If the file was moved, readers see the new Document, by the list of the new
+  folder. The records of the old one stay in the store and in the exports.
+- If a run cannot list a folder, its files are hidden until a later run can. The same
+  happens if the folder is empty because its disk is not mounted, and then
+  `unreadable` does not name it.
+- Each new Version also keeps the list of its folder in its record, and in the exports.
+  No later run changes that.
 
 The exports cannot be in the folder, nor the folder in the directory of the
 exports: `run` raises a `ValueError`. It does not notice a copy of the exports in

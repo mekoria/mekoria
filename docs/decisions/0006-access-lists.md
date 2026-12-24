@@ -59,13 +59,26 @@ one cursor and mostly read the same.
 ## Consequences
 
 - A connector that gives access lists must give a version again when the list of its
-  Document changes. A run that has read all that the connector gave is taken as a
-  check of every list of the Source.
+  Document changes, or give the lists of all Documents of the Source at the end of
+  each run, with `lists_of`. A run that has read all that the connector gave is taken
+  as a check of every list of the Source.
 - A list is as old as the start of the last such run, at most. A run that takes
   longer than the maximum age hides its Source when it ends.
 - A Document that the connector no longer gives keeps its list, also if the file was
-  deleted in the source or the account can no longer reach it. The SDK has no way
-  yet for a connector to say that a file is gone.
+  deleted in the source or the account can no longer reach it, unless the connector
+  gives it another one in `lists_of`, or none. The store asks for all lists after each
+  run, because the cursor cannot tell which lists are old: it is not saved if a version
+  was skipped, so one file that can never be read would keep the lists of deleted files
+  in force.
+- The connector for a folder gives no list for a file that is gone from its path. If it
+  went by the path alone, a file that was moved out of a folder would be shown to
+  everyone who can open that folder later. So after a move, a reader sees the file only
+  under its new path, and not the versions from before the move.
+- A list counts for the whole Document. If a list gets wider, the new people also see
+  the versions from before. In a folder they could never open those, and one can be of
+  an earlier file with the same path. The README of the package says so. A list for each
+  version would hide the history from everyone who is added to a list later, and needs
+  other tables.
 - A second run of a Source raises an error while the first one goes on. The lock
   belongs to the connection to the database. If a computer dies during a run, no other
   run of the Source can begin until the server ends that connection. If only the
@@ -75,8 +88,9 @@ one cursor and mostly read the same.
 - If a connector gives several versions of a Document in different batches, a person
   can see the Document by the list of an earlier one until the run ends. If the run
   fails, this lasts until the next one that reads all.
-- Each run writes the lists of all the Documents that its connector gave, also those
-  that did not change, and no other store can write meanwhile.
+- Each run compares the lists of all the Documents that its connector gave with those
+  in the tables, and writes what differs. No other store can write meanwhile. With
+  40,000 Documents and no change, this took 0.2 seconds on a laptop.
 - The clock of the database says how old a list is. If it was ahead during a run and
   is right again, the time of the lists is in the future, and nobody sees the
   Documents of the Source until the next complete run, or until the clock reaches that
