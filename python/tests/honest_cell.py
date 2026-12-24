@@ -195,7 +195,10 @@ class HonestCell:
             reason={"kind": "stated", "text": "依頼", "stated_by": person["id"]},
         )
 
-    def event(self, actor: dict, target: dict, labels=None, action="approved") -> dict:
+    def event(
+        self, actor: dict, target: dict, labels=None, action="approved", to=()
+    ) -> dict:
+        recipients = {"recipients": [person["id"] for person in to]} if to else {}
         return self.write(
             "event",
             self.uuid7(),
@@ -203,6 +206,7 @@ class HonestCell:
             action=action,
             actor_id=actor["id"],
             target_id=target["id"],
+            **recipients,
         )
 
     def relabel(

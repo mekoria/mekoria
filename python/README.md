@@ -388,9 +388,16 @@ write_export(
   content, out of an earlier export.
 - The function returns `True` or `False`. The writer raises a `TypeError` at
   another value, so that a mistake in the function does not disclose a record.
-- An Event that the function keeps is held with all its fields. A `relabeled`
-  Event that made a record restricted names that record and the new labels, so
-  leave the Event out too if its reader must not learn of the record.
+- An Event that the function keeps is held with all its fields, or not at all. A
+  `relabeled` Event that made a record restricted names that record and the new
+  labels, so leave the Event out too if its reader must not learn of the record.
+- An Event with `recipients` is left out if one of these Persons is not in the
+  series, whatever the function returns. The `id` of a Person is made from the email
+  address, so a reader who has the `id` can test a guess at the address. If the
+  function leaves out every Person, the export says of no file that it was sent: say
+  so in the description. A `relabeled` or an `embedded` Event whose target is in the
+  series is not under this rule, and the rule does not look at the `actor_id` of an
+  Event.
 - Give the same records as for an export without a filter, those that the filter
   leaves out included. `tree.jsonl` gets the hashes of those, alone or with their
   neighbours, so a reader can still compute the root of the record tree.
@@ -583,9 +590,7 @@ def shared(share):
 - If the source reports an event later, give the version again with it. `run` does not
   read the content again.
 - The first identifier makes the `id` of the Person, character for character, so give
-  the same one first each time. This is provisional: how the `id` is made can change
-  before the next release. A cell that has Persons by then would get each of them
-  again.
+  the same one first each time.
 
 `mekoria.sdk.fs` has an example, which reads the files under a folder with the
 standard library only, and gives no events:

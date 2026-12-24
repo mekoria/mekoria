@@ -43,9 +43,6 @@ class FoundPerson:
 
     The cell writes a Person once for each Source, with the name and the time of the
     first event that they are found in. A later change of the name is not recorded.
-
-    This class is provisional: how the id of a Person is made can change before it is
-    released. The cells that have Persons by then would get each of them again.
     """
 
     name: str

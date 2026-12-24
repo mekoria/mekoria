@@ -1604,6 +1604,76 @@ def test_a_record_is_left_out_with_its_parent(cell, tmp_path):
     assert validate([first.path, second.path]).result == "valid"
 
 
+def test_no_reader_can_test_the_address_of_a_recipient_who_is_left_out(cell, tmp_path):
+    version = cell.version(cell.quote, "1", b"one")
+    shown = cell.person(cell.source_1, "shown@example.com")
+    secret = cell.person(cell.source_1, "secret@example.com")
+    cell.records[secret["id"]]["labels"] = RESTRICTED
+
+    def sent(*people, actor=cell.person_1) -> dict:
+        return cell.event(actor, version, action="sent_external", to=people)
+
+    held = [sent(shown), sent(), sent(shown, cell.person_1)]
+    # The rule is not about the actor.
+    held.append(sent(shown, actor=secret))
+    gone = [sent(secret), sent(shown, secret), sent(secret, shown)]
+    # The filter still decides on the Events whose recipients are all there.
+    gone.append(sent(shown))
+    cell.records[gone[-1]["id"]]["labels"] = RESTRICTED
+    # What targets one of them goes with it.
+    held.append(cell.relabel(cell.person_1, held[0], {"x-a": 1}, labels=RESTRICTED))
+    gone.append(cell.relabel(cell.person_1, gone[0], {"x-a": 1}, labels=RESTRICTED))
+    # These are held for their target, whatever else they say.
+    for labels in (None, RESTRICTED):
+        held.append(cell.relabel(cell.person_1, version, {"x-a": 1}, labels=labels))
+        cell.records[held[-1]["id"]]["recipients"] = [secret["id"]]
+    # Without their target, the filter and their recipients decide.
+    for people, some in (([shown], held), ([shown, secret], gone)):
+        some.append(cell.relabel(cell.person_1, gone[0], {"x-a": 1}))
+        cell.records[some[-1]["id"]]["recipients"] = [one["id"] for one in people]
+    # The target of this one is held after the two of them were looked at.
+    held.append(cell.relabel(cell.person_1, held[0], {"x-a": 1}))
+    cell.records[held[-1]["id"]]["recipients"] = [shown["id"]]
+    for seed in range(5):
+        records = cell.all()
+        random.Random(seed).shuffle(records)
+        path = tmp_path / str(seed)
+        first = cell.send(path, records, content=None, filter=PUBLIC)
+        without = {one["id"] for one in [secret, *gone]}
+        assert ids(first) == set(cell.records) - without
+
+    # A later export does not name them either, whatever its filter answers.
+    cell.clock += DAY
+    everything = RecordFilter(PUBLIC.description, lambda record, labels: True)
+    later = [sent(shown), sent(secret), sent(shown, secret)]
+    new = cell.person(cell.source_1, "new@example.com")
+    later.append(sent(new, shown))
+    second = cell.send(
+        tmp_path / "later",
+        since(cell, first),
+        content=None,
+        previous=Series([first.path]),
+        filter=everything,
+    )
+    assert ids(second) == {later[0]["id"], new["id"], later[3]["id"]}
+    assert validate([first.path, second.path]).result == "valid"
+
+
+def test_a_filter_without_persons_leaves_out_every_event_with_recipients(
+    cell, tmp_path
+):
+    version = cell.version(cell.quote, "1", b"one")
+    sent = cell.event(
+        cell.person_1, version, action="sent_external", to=[cell.person_1]
+    )
+    approved = cell.event(cell.person_1, version)
+    nobody = RecordFilter("the people", lambda one, _: not isinstance(one, Person))
+    export = cell.send(tmp_path / "bag", content=None, filter=nobody)
+    assert ids(export, Event) == {approved["id"]}
+    assert sent["id"] not in ids(export)
+    assert validate([export.path]).result == "valid"
+
+
 def test_arguments_that_make_no_filtered_export(filled, tmp_path):
     path = tmp_path / "bag"
     first = filled.send(tmp_path / "first")

@@ -149,9 +149,11 @@ def write_export(
     its Document is not in the series, a Document if its Source is not, and an
     `embedded` Event if its target is not. A `relabeled` or an `embedded` Event or
     a Tombstone is kept if its target is in the series, and with content, so are the
-    bytes that the `embedded` Event names: filter cannot leave them out. A filtered
-    export keeps all the records in memory. Every export of a series has a filter or
-    none has.
+    bytes that the `embedded` Event names: filter cannot leave them out. A third rule
+    is of this writer: an Event that is not kept for its target is left out if one of
+    its recipients is not in the series. Its reader could test a guess at the address
+    of that Person, because the id is made from it (section 6.4). A filtered export
+    keeps all the records in memory. Every export of a series has a filter or none has.
 
     The export is validated with those of previous before it gets its name, which
     reads all of them, content included, and keeps all their records in memory:
@@ -521,12 +523,16 @@ def _choose(
     chosen: list[Record] = []
     waiting: dict[str, list[Record]] = {}
     """The records that the export holds if it holds the record with an id."""
+    naming: list[Event] = []
+    """The Events that the filter keeps and that name recipients."""
     given: set[str] = set()
 
     def hold(record: Record) -> None:
         found = [record]
         while found:
             one = found.pop()
+            if one.id in held:
+                continue
             chosen.append(one)
             held.add(one.id)
             found.extend(waiting.pop(one.id, ()))
@@ -554,10 +560,22 @@ def _choose(
         elif isinstance(record, Event) and record.content:
             # Both rules are for this one: the filter's answer has no effect.
             needs = record.target_id
+        elif isinstance(record, Event) and record.recipients:
+            if is_kept:
+                naming.append(record)
+            if not record.changes:
+                continue
+            # With its target it is held, whoever it names.
+            needs = record.target_id
         if needs in held or (needs is None and is_kept):
             hold(record)
         elif needs is not None:
             waiting.setdefault(needs, []).append(record)
+    # Only now, since a Person can come after an Event that names them.
+    for event in naming:
+        if held.issuperset(event.recipients or ()):
+            # It does nothing for a relabeled Event that is held with its target.
+            hold(event)
     return chosen
 
 
