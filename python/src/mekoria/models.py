@@ -16,6 +16,7 @@ import json
 import re
 from collections.abc import Callable, Generator, Mapping
 from copy import deepcopy
+from functools import cache
 from itertools import islice
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, Self, TypeVar
 
@@ -203,6 +204,17 @@ _FILLED = Field(min_length=1)
 _READING = object()
 
 
+@cache
+def _defaults(model: type[BaseModel]) -> dict[str, Any]:
+    """Return the default of each field that a model does not require: None if an
+    object can lack the field, and else the one value that the field can have.
+
+    The answer, and the model with it, is kept until the program ends.
+    """
+    fields = model.model_fields.items()
+    return {name: field.default for name, field in fields if not field.is_required()}
+
+
 class _Object(BaseModel):
     """A JSON object of the spec. It cannot be changed.
 
@@ -274,12 +286,11 @@ class _Object(BaseModel):
         """Refuse what only code may leave out or give as None."""
         is_read = info.context is _READING or info.mode == "json"
         if is_read and isinstance(data, dict):
-            for name, field in cls.model_fields.items():
-                if field.is_required():
-                    continue
-                if field.default is not None and name not in data:
-                    raise ValueError(f"{name} is missing")
-                if field.default is None and name in data and data[name] is None:
+            for name, default in _defaults(cls).items():
+                if name not in data:
+                    if default is not None:
+                        raise ValueError(f"{name} is missing")
+                elif default is None and data[name] is None:
                     raise ValueError(f"{name} is null")
         return data
 
@@ -289,9 +300,9 @@ class _Object(BaseModel):
         """Refuse an unknown field also if the caller gives Pydantic's `extra`."""
         made = handler(data)
         if isinstance(data, Mapping):
-            known = set(cls.model_fields)
+            known = cls.model_fields.keys()
             if cls.model_config.get("extra") == "allow":
-                known.update(made.__pydantic_extra__ or {})
+                known = known | (made.__pydantic_extra__ or {}).keys()
             for name in data:
                 if name not in known:
                     raise ValueError(f"{str(name)[:60]!r} is not one of its fields")
@@ -299,11 +310,11 @@ class _Object(BaseModel):
 
     @model_serializer(mode="wrap")
     def _leave_out_absent(self, handler) -> dict[str, Any]:
-        fields = type(self).model_fields
+        defaults = _defaults(type(self))
         return {
             name: value
             for name, value in handler(self).items()
-            if value is not None or name not in fields or fields[name].is_required()
+            if value is not None or name not in defaults
         }
 
     def to_dict(self) -> dict[str, Any]:

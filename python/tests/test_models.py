@@ -350,6 +350,12 @@ def test_object_inside_a_record_is_checked_again():
     assert same == version
 
 
+def test_a_required_field_that_nobody_checked_is_written_as_null():
+    version = record_from_dict(example("version"))
+    unchecked = Version.model_construct(**{**fields(version), "document_id": None})
+    assert unchecked.to_dict() == {**version.to_dict(), "document_id": None}
+
+
 def test_copy_is_checked():
     event = record_from_dict({**event_relabeled(), "labels": {"x-a": [1]}})
     assert event.model_copy() == event == event.model_copy(deep=True)

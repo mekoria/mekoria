@@ -35,6 +35,13 @@ def _is_type(value, name: str) -> bool:
     return isinstance(value, _TYPES[name])
 
 
+def _is_same(value, other) -> bool:
+    """Tell whether two JSON values are the same: 1 and 1.0 are, 1 and true are not."""
+    if isinstance(other, str):
+        return value == other
+    return canonical(value) == canonical(other)
+
+
 def _show(value) -> str:
     text = canonical(value)
     return text if len(text) <= 60 else f"{text[:57]}..."
@@ -79,10 +86,10 @@ def _apply(schema: dict | bool, value, path: str, file: str) -> _Check:
                 if not _is_type(value, rule):
                     fail(f"{_show(value)} is not of type {rule}")
             case "const":
-                if canonical(value) != canonical(rule):
+                if not _is_same(value, rule):
                     fail(f"{_show(value)} is not {_show(rule)}")
             case "enum":
-                if canonical(value) not in map(canonical, rule):
+                if not any(_is_same(value, one) for one in rule):
                     fail(f"{_show(value)} is not one of {', '.join(rule)}")
             case "format":
                 if rule != "date-time":

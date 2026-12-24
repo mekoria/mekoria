@@ -65,11 +65,13 @@ def _depth(text: str) -> int:
 
 
 def _object(pairs: list[tuple[str, Any]]) -> dict:
-    found = {}
-    for name, value in pairs:
-        if name in found:
-            raise NotIJson(f"an object has two members named {name[:60]!r}")
-        found[name] = value
+    found = dict(pairs)
+    if len(found) < len(pairs):
+        for name, _ in pairs:
+            # The first member with a name takes it out, so the second does not find it.
+            if name not in found:
+                raise NotIJson(f"an object has two members named {name[:60]!r}")
+            del found[name]
     return found
 
 
@@ -96,13 +98,22 @@ def _constant(literal: str) -> None:
     raise NotIJson(f"{literal} is not a JSON value")
 
 
+_DECODER = json.JSONDecoder(
+    object_pairs_hook=_object,
+    parse_int=_integer,
+    parse_float=_float,
+    parse_constant=_constant,
+)
+
+
 def check_i_json(value: Any) -> None:
     """Raise NotIJson if a JSON value has a string or a number I-JSON forbids."""
     waiting = [value]
     while waiting:
         item = waiting.pop()
         if isinstance(item, str):
-            bad = _NOT_ALLOWED.search(item)
+            # I-JSON forbids no character of ASCII.
+            bad = None if item.isascii() else _NOT_ALLOWED.search(item)
             if bad:
                 raise NotIJson(f"a string has U+{ord(bad.group()):04X}")
         elif isinstance(item, int | float):
@@ -164,16 +175,13 @@ def parse(data: bytes, limits: Limits) -> Any:
     """Return the value of an I-JSON message, or raise NotIJson or LimitReached."""
     text = json_text(data, limits)
     try:
-        value = json.loads(
-            text,
-            object_pairs_hook=_object,
-            parse_int=_integer,
-            parse_float=_float,
-            parse_constant=_constant,
-        )
+        value = _DECODER.decode(text)
     except json.JSONDecodeError as error:
         raise NotIJson(f"it is not JSON: {error.msg}, at {error.pos}") from None
-    check_i_json(value)
+    # The decoder has checked the numbers. A string can have a character that I-JSON
+    # forbids only if the text has one that is not ASCII, or an escape for one.
+    if "\\u" in text or not text.isascii():
+        check_i_json(value)
     return value
 
 
@@ -201,15 +209,47 @@ def _canonical_number(value: int | float) -> str:
     return f"{sign}{digits[0]}{rest}e{point - 1:+d}"
 
 
+_ENCODER = json.JSONEncoder(
+    ensure_ascii=False, check_circular=False, sort_keys=True, separators=(",", ":")
+)
+
+
 def canonical(value: Any) -> str:
     """Serialize with the JSON Canonicalization Scheme, RFC 8785."""
+    # Python's encoder is in C, and most records have only what it writes as RFC 8785
+    # does.
+    return _ENCODER.encode(value) if _is_plain(value) else _canonical(value)
+
+
+def _is_plain(value: Any) -> bool:
+    """Tell whether a value has only what Python's encoder writes as RFC 8785 does.
+
+    It writes a float in another way, and any integer with all its digits. It sorts
+    names by their code points, which is the order of RFC 8785 if they are ASCII.
+    """
+    kind = type(value)
+    if kind is dict:
+        for name, item in value.items():
+            if type(name) is not str or not name.isascii():
+                return False
+            if type(item) is not str and not _is_plain(item):
+                return False
+        return True
+    if kind is list:
+        return all(map(_is_plain, value))
+    if kind is int:
+        return -MAX_INTEGER <= value <= MAX_INTEGER
+    return kind is str or kind is bool or value is None
+
+
+def _canonical(value: Any) -> str:
     if isinstance(value, dict):
         # RFC 8785 sorts names by their UTF-16 code units.
         names = sorted(value, key=lambda name: name.encode("utf-16-be"))
-        members = (f"{canonical(name)}:{canonical(value[name])}" for name in names)
+        members = (f"{_canonical(name)}:{_canonical(value[name])}" for name in names)
         return "{" + ",".join(members) + "}"
     if isinstance(value, list):
-        return "[" + ",".join(map(canonical, value)) + "]"
+        return "[" + ",".join(map(_canonical, value)) + "]"
     if isinstance(value, int | float) and not isinstance(value, bool):
         return _canonical_number(value)
     return json.dumps(value, ensure_ascii=False)

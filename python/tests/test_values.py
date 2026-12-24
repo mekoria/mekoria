@@ -68,6 +68,13 @@ def test_canonical_numbers_agree_with_another_implementation():
             assert canonical(number).encode() == rfc8785.dumps(number), repr(number)
 
 
+def test_a_canonical_integer_is_written_as_a_double():
+    # No record has one of these, but a caller of leaf_hash can give them.
+    assert canonical([2**53 + 1]) == "[9007199254740992]"
+    assert canonical([-(2**53) - 1]) == "[-9007199254740992]"
+    assert canonical([-(10**30)]) == "[-1e+30]"
+
+
 def test_canonical_names_are_in_utf_16_order():
     names = ["€", "\r", "דּ", "1", "\U0001f600", "\u0080", "ö"]
     ordered = ["\r", "1", "\u0080", "ö", "€", "\U0001f600", "דּ"]
@@ -81,6 +88,46 @@ def test_canonical_strings():
     assert canonical(text) == '"€$\\u000f\\nA\'B\\"\\\\\\\\\\"/"'
 
 
+def random_json(rng: random.Random, names: list[str], others: list, depth: int = 0):
+    """Return an object, an array, or one of the names or the others."""
+    size = rng.randrange(5) if depth < 5 else 0
+    if depth and rng.random() < 0.5 or not size:
+        return rng.choice(names + others)
+    items = [random_json(rng, names, others, depth + 1) for _ in range(size)]
+    if rng.random() < 0.4:
+        return items
+    return {"".join(rng.choices(names, k=2)): item for item in items}
+
+
+ASCII = ["", "a", "B", "_", "~", '"', "\\", "/", "\x00", "\x1f", "\x7f", "10", "9"]
+WHOLE = [0, 1, -7, 2**53 - 1, 1 - 2**53, True, False, None]
+
+
+@pytest.mark.parametrize(
+    ("names", "others"),
+    [
+        (ASCII, WHOLE),
+        (ASCII, [*WHOLE, 1.0, -0.0, 0.1, 1e-7, 123456.789]),
+        # Of the last two, UTF-16 has the second one first, and code points the first.
+        ([*ASCII, "é", "見積", "\u2028", "\uffe5", "\U0001f600"], WHOLE),
+    ],
+    ids=["plain", "with fractions", "with other names"],
+)
+def test_canonical_values_agree_with_another_implementation(names, others):
+    rng = random.Random(6)
+    for _ in range(3000):
+        value = random_json(rng, names, others)
+        assert canonical(value).encode() == rfc8785.dumps(value), repr(value)
+
+
+def test_a_value_inside_itself_has_no_canonical_form():
+    endless: list = []
+    endless.append({"a": endless})
+
+    with pytest.raises(RecursionError):
+        canonical(endless)
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -89,8 +136,13 @@ def test_canonical_strings():
         '{"a": 1, "a": 2}',
         '{"a": 1, "\\u0061": 2}',
         '"\\ud800"',
+        '"\\uD800"',
         '"\\uffff"',
+        '"\\uFFFF"',
         '"﷐"',
+        '{"a": [{"b\\ufdd0": 1}]}',
+        '{"a": [{"b﷐": 1}]}',
+        '{"a": 1, "b": 2, "c": {"d": 3, "e": 4, "d": 3}}',
         "9007199254740992",
         "-9007199254740992",
         "1" * 100_000,
@@ -109,6 +161,14 @@ def test_canonical_strings():
 def test_not_i_json(text):
     with pytest.raises(NotIJson):
         read(text)
+
+
+def test_the_error_gives_the_name_that_two_members_have():
+    with pytest.raises(NotIJson, match="two members named 'b'"):
+        read('{"a": 1, "b": 2, "c": 3, "b": 4}')
+    # The first one that comes again, if there are several.
+    with pytest.raises(NotIJson, match="two members named 'b'"):
+        read('{"a": 1, "b": 2, "b": 3, "a": 4, "a": 5}')
 
 
 def test_i_json():
@@ -240,6 +300,20 @@ def mutate(value, pool: list, rng: random.Random):
         case _ if isinstance(container[key], str):
             container[key] += rng.choice([" ", "\n", "0", "\u0000", "/"])
     return value
+
+
+@pytest.mark.parametrize("value", [True, False, 1, 1.0, "true", None])
+def test_only_true_is_the_constant_true(value):
+    [event, *_] = [found for _, found in samples() if "changes" in found]
+    event = {**event, "changes": {"set": {"withdrawn": value}}}
+
+    assert (errors("event.schema.json", event) == []) == (value is True)
+
+
+def test_a_number_is_not_a_constant_text():
+    event = {**example("event"), "spec_version": 0.2}
+
+    assert errors("event.schema.json", event) == ['spec_version: 0.2 is not "0.2"']
 
 
 def test_schema_checks_agree_with_jsonschema():
