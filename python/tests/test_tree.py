@@ -33,6 +33,8 @@ def test_the_hash_of_a_record():
         assert tree.to_text(tree.leaf_hash(record.to_dict())) == expected
         assert record.leaf_hash() == expected
         assert tree.from_text(expected) == tree.leaf_hash(record.to_dict())
+        # Pydantic gives an array as a tuple here.
+        assert tree.from_text(expected) == tree.leaf_hash(record.model_dump())
 
 
 def test_the_root_of_each_number_of_records():

@@ -88,6 +88,11 @@ def test_canonical_strings():
     assert canonical(text) == '"€$\\u000f\\nA\'B\\"\\\\\\\\\\"/"'
 
 
+def test_a_tuple_is_written_as_an_array():
+    assert canonical(({"b": (), "a": (1, "x")},)) == '[{"a":[1,"x"],"b":[]}]'
+    assert canonical({"é": (0.5, {"b": (), "a": 1})}) == '{"é":[0.5,{"a":1,"b":[]}]}'
+
+
 def random_json(rng: random.Random, names: list[str], others: list, depth: int = 0):
     """Return an object, an array, or one of the names or the others."""
     size = rng.randrange(5) if depth < 5 else 0

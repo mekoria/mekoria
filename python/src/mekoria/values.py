@@ -215,7 +215,10 @@ _ENCODER = json.JSONEncoder(
 
 
 def canonical(value: Any) -> str:
-    """Serialize with the JSON Canonicalization Scheme, RFC 8785."""
+    """Serialize with the JSON Canonicalization Scheme, RFC 8785.
+
+    A tuple is written as an array, like a list.
+    """
     # Python's encoder is in C, and most records have only what it writes as RFC 8785
     # does.
     return _ENCODER.encode(value) if _is_plain(value) else _canonical(value)
@@ -248,7 +251,7 @@ def _canonical(value: Any) -> str:
         names = sorted(value, key=lambda name: name.encode("utf-16-be"))
         members = (f"{_canonical(name)}:{_canonical(value[name])}" for name in names)
         return "{" + ",".join(members) + "}"
-    if isinstance(value, list):
+    if isinstance(value, list | tuple):
         return "[" + ",".join(map(_canonical, value)) + "]"
     if isinstance(value, int | float) and not isinstance(value, bool):
         return _canonical_number(value)
