@@ -13,7 +13,13 @@ EXCEL, WORD, LINK = (
     "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
 )
+DRAWING, SHEET_DRAWING = (
+    "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+)
 STRICT = {
+    DRAWING: "http://purl.oclc.org/ooxml/drawingml/main",
+    SHEET_DRAWING: "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing",
     EXCEL: "http://purl.oclc.org/ooxml/spreadsheetml/main",
     WORD: "http://purl.oclc.org/ooxml/wordprocessingml/main",
     LINK: "http://purl.oclc.org/ooxml/officeDocument/relationships",

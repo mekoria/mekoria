@@ -190,17 +190,17 @@ def test_an_edge_for_a_sent_copy_with_the_same_text(company, is_mail_first, tmp_
         (
             docx(["a", "b"]),
             docx(["a", "", "b"]),
-            "2 paragraphs, in the same order.",
+            "the same 2 paragraphs, in the same order.",
         ),
-        (docx(["a"]), docx(["a", ""]), "paragraph, and no other."),
-        (xlsx([["a"]]), xlsx([["a"], []]), "value, and no other."),
+        (docx(["a"]), docx(["a", ""]), "one paragraph, and it is the same."),
+        (xlsx([["a"]]), xlsx([["a"], []]), "one value, and it is the same."),
     ],
 )
 def test_what_the_edge_says(company, data, other, words):
     company.save("a", data)
     company.send("a", other)
     [found] = company.edges()
-    assert found.evidence[0].description == f"Both files have the same {words}"
+    assert found.evidence[0].description == f"Both files have {words}"
 
 
 def test_files_whose_texts_are_not_equal(company):

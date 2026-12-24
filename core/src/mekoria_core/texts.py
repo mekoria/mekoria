@@ -704,7 +704,8 @@ def _evidence(text: _Text) -> str:
         what, how = "paragraph", "in the same order"
     if text.count > 1:
         return f"Both files have the same {text.count} {what}s, {how}."
-    return f"Both files have the same {what}, and no other."
+    # The text in shapes does not count, so there can be more than this.
+    return f"Both files have one {what}, and it is the same."
 
 
 # What the texts ask the store

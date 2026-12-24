@@ -276,31 +276,35 @@ for id, candidate in texts.candidates(reader, tanaka, sends).items():
   Edges, with two files that both have its text.
 - **Two texts are the same** if each cell with a value has the same sheet, place and
   value, or if the paragraphs are the same, in the same order and in the same cells of
-  the tables. Struck-out words and the answers in form controls and form fields have to
-  be the same too. `5` and `5.0` are one value.
+  the tables. Struck-out words, the answers in form controls and form fields, and the
+  text in each text box or other shape have to be the same too. `5` and `5.0` are one
+  value.
 - **A content control of Word can show data from another part of the file.** If a
   document has such a control, three more things have to be the same: which data each
   control shows and the choices of its lists, all such data, and the properties of the
   file, such as its title. So two files that look the same can differ here.
 - Not compared: a formula that has a saved value, merged cells and hidden rows or sheets
-  of a workbook, charts, shapes, text boxes, images, comments, headers, footers,
+  of a workbook, charts and the text boxes in them, images, comments, headers, footers,
   footnotes and endnotes, where a page begins, list numbers, the readings over Japanese
-  text, and what Word marks as deleted. Also no format but struck-out words: `10²` with a
-  raised `2` is `102`. Excel 2007 saves form controls as shapes, so their answers do not
-  count. The module `mekoria_core.office` has the whole list.
+  text, and what Word marks as deleted. Also not where a shape is: **if a circle is drawn
+  around one of two answers, both answers give the same text.** An empty shape only
+  counts if one with a text comes right after it. Also no format but struck-out words:
+  `10²` with a raised `2` is `102`. Excel 2007 saves form controls in an older form, so
+  their answers do not count. The module `mekoria_core.office` has the whole list.
 - `candidates` writes nothing. For each sent copy, it returns the file that is most likely
   the right one. A person has to say whether it is. It also answers for a send that needs
   no question, because a file has the same bytes or an Edge says what the file is.
   - `equal-text` is a file with the same text. If there are several, it is the last one
     that was saved before the send.
-  - `near-text` compares the values or the paragraphs, if no file has the same text. What
-    nearly all of the 20 nearest files have is their template, and does not count. If the
-    person can read no other file that has a fifth of the values of the copy, the two
-    texts have to be nearer to each other. If all of the nearest files have everything
-    that the copy shares with any of them, there is no candidate.
-  - `same-name` is for a copy with no text that the store can read, such as a PDF. It
-    looks for an `.xlsx`, `.xls`, `.docx` or `.doc` with the same filename without the
-    ending. If two of these differ, there is no candidate.
+  - `near-text` compares the values or the paragraphs, but not the text in shapes, if no
+    file has the same text. What nearly all of the 20 nearest files have is their
+    template, and does not count. If the person can read no other file that has a fifth
+    of the values of the copy, the two texts have to be nearer to each other. If all of
+    the nearest files have everything that the copy shares with any of them, there is no
+    candidate.
+  - `same-name` is for a copy with no text that the store can read, such as a PDF, or
+    with text only in shapes. It looks for an `.xlsx`, `.xls`, `.docx` or `.doc` with the
+    same filename without the ending. If two of these differ, there is no candidate.
   - `similarity` is the share of the different values or paragraphs that both files have.
   - For `near-text`, the nearest Document comes first, and then its version from before
     the send. `was_saved_before` is False if none of its versions from before is near

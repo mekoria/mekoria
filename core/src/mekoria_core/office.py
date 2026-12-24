@@ -15,17 +15,23 @@ What is compared, and what is not:
   if none was saved, as its formula. A text counts without the reading that Japanese
   Excel saves with it. Not compared: a formula that has a value, the formats of numbers
   and cells, merged cells, whether a sheet or a row is hidden, the headers and footers
-  of a printed page, comments, charts, shapes, the text beside a form control, images,
-  also one in a cell, and data types in a cell such as a stock. Excel 2007 saves form
-  controls only as shapes, so their answers are not compared either.
+  of a printed page, comments, an image or a data type such as a stock in a cell, and
+  slicers and timelines. Excel 2007 saves form controls in an older form, so neither
+  their answers nor the texts beside them are compared.
 - **Word:** each paragraph of the body that has a text, the cell of a table that it is
   in, also a merged one, and the answers in form fields. If a content control is bound
   to data in another part of the file: which data it shows, all such data, the choices
   of each list, and the properties of the file, such as its title. Not compared:
-  headers, footers, footnotes, endnotes, comments, shapes, text boxes, images, the
-  numbers and bullets of lists, where a page begins, the readings over characters, how
-  an equation is built, how a content control shows a date, and what tracked changes
-  have deleted or moved away.
+  headers, footers, footnotes, endnotes, comments, where a page begins, the readings
+  over characters, how a content control shows a date, and what tracked changes have
+  deleted or moved away.
+- **Both:** the text in text boxes and other shapes, and how many empty ones come right
+  before it, because a form can have a box for each digit of a number. This is only in
+  the exact form, and not in the pieces. Not compared: where a shape is, such as a
+  circle around one of two answers, any other empty one, WordArt of Word 2007, SmartArt,
+  images, and charts with the text boxes in them. Also not the numbers and bullets of
+  lists, and how an equation is built. In Word, an embedded object, a picture in the
+  form of Word 2007 or a horizontal line is saved as an empty shape and counts as one.
 - **Both:** which words are struck out, as in a form where one of two answers is. In
   Excel, it does not count if a condition strikes them out, and in Word, if a style
   does. Not compared: any other format of the characters, so `10²` with a raised `2` is
@@ -73,7 +79,7 @@ NAMES = 10_000
 The parser keeps each one in memory."""
 SPACE = 200
 """How many bytes the name of a namespace can have. It stands in the file once, and the
-parser gives it with each element. The longest one that this reads has 67."""
+parser gives it with each element. The longest one that this reads has 73."""
 TAG = 8 * 1024 * 1024
 """How many bytes one tag can have. The parser gives all of its attributes at once. Word
 saves a whole drawing in one."""
@@ -114,6 +120,14 @@ _WORD = (
     "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
     "http://purl.oclc.org/ooxml/wordprocessingml/main",
 )
+_DRAWING = (
+    "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "http://purl.oclc.org/ooxml/drawingml/main",
+)
+_SHEET_DRAWING = (
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+    "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing",
+)
 _MATH = (
     "http://schemas.openxmlformats.org/officeDocument/2006/math",
     "http://purl.oclc.org/ooxml/officeDocument/math",
@@ -129,7 +143,10 @@ _CUSTOM = (
 _CORE = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
 _DUBLIN = "http://purl.org/dc/elements/1.1/"
 _EXCEL_2010 = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+_WORD_2010 = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
 _WORD_2012 = "http://schemas.microsoft.com/office/word/2012/wordml"
+_VML = "urn:schemas-microsoft-com:vml"
+"""The shapes of Word 2007."""
 
 
 class Unreadable(ValueError):
@@ -155,10 +172,11 @@ class OfficeText:
     kind: Literal["cells", "paragraphs"]
     count: int
     """How many cells with a value and form controls with an answer the file has, or how
-    many paragraphs with a text."""
+    many paragraphs with a text. Those in shapes do not count."""
     digest: bytes | None
     """The digest of the exact form. Two files with the same digest have the same text.
-    None if there is no text: two empty forms do not come from one another."""
+    None if there is no text, or only in shapes: two empty forms do not come from one
+    another."""
     pieces: frozenset[str]
 
 
@@ -168,21 +186,38 @@ def _names(spaces: Iterable[str], names: str) -> dict[str, str]:
 
 
 _RELATIONSHIP = _names([_PACKAGE], "Relationship")
+_BOXES = dict.fromkeys(
+    _names(_WORD, "txbxContent")
+    | _names([_WORD_2010], "wsp")
+    | _names([_VML], "shape rect oval roundrect line polyline arc curve")
+    | _names([*_DRAWING, *_SHEET_DRAWING], "sp txBody"),
+    "box",
+)
+"""The shapes, and what has the text in one. Office often leaves that out if there is no
+text, so the shape is a box too, and what has its text is a box in this one."""
+_SHAPES = (
+    _BOXES
+    | _names(_DRAWING, "p r fld rPr br t")
+    | _names(_MATH, "r t")
+    | _names([_COMPATIBILITY], "Fallback")
+)
+"""Those of the part with the shapes of a sheet. Excel saves the text beside a form
+control there too."""
 _MAIN = (
     _names(_EXCEL, "workbook workbookPr sheet")
     | _names(_WORD, "document p r t tab ptab br cr noBreakHyphen sym strike dstrike")
     | _names(_WORD, "tbl tr tc gridBefore gridSpan vMerge altChunk subDoc control")
     | _names(_WORD, "checkBox ddList checked default result listEntry")
-    | _names(_WORD, "del moveFrom rt txbxContent rPrChange trPrChange tcPrChange")
-    | _names(_WORD, "listItem")
+    | _names(_WORD, "del moveFrom rt rPrChange trPrChange tcPrChange listItem")
     | _names([*_WORD, _WORD_2012], "dataBinding")
-    | _names(_MATH, "r t")
-    | _names([_COMPATIBILITY], "Fallback")
+    | _SHAPES
 )
-"""Those of the part that the file starts from. A document has its text there."""
+"""Those of the part that the file starts from. A document has its text there, also that
+of its text boxes. Word saves some drawings in a locked canvas, with the elements that a
+sheet has for its shapes."""
 _STYLES = _names(_EXCEL, "fonts font strike cellXfs xf")
 _STRINGS = _names(_EXCEL, "si r rPr strike t rPh")
-_CELLS = _names(_EXCEL, "row c v f r rPr strike t rPh control")
+_CELLS = _names(_EXCEL, "row c v f r rPr strike t rPh control drawing")
 _CONTROL = _names([_EXCEL_2010], "formControlPr item")
 _PROPERTY = (
     _names([_DUBLIN], "title subject creator description")
@@ -197,10 +232,10 @@ _DATA = _names(_CUSTOM, "datastoreItem")
 _BINDING = ("prefixMappings", "xpath", "storeItemID")
 """The attributes that say what a content control shows: the short names of namespaces,
 the place of the value, and the id of the part."""
-_HIDDEN = {"del", "moveFrom", "rt", "txbxContent", "Fallback"}
+_HIDDEN = {"del", "moveFrom", "rt", "Fallback"}
 _HIDDEN |= {"rPrChange", "trPrChange", "tcPrChange"}
 """The elements of a document that do not count. The last three have the format from
-before a tracked change, and `Fallback` repeats a shape for older programs."""
+before a tracked change, and `Fallback` repeats a text box for older programs."""
 _SPANS = {"gridBefore": "0", "gridSpan": "1", "vMerge": ""}
 """What says that a cell of a table is shifted or merged, with the value that says that
 it is not."""
@@ -239,22 +274,63 @@ def read_office(data: bytes) -> OfficeText | None:
         raise Damaged(f"{type(error).__name__}: {error}") from error
 
 
-class _Exact:
-    """Collects the text of a file, and counts what it has against the limits."""
+class _Lines:
+    """The exact form of a text, line by line. Only its digest is in memory."""
+
+    def __init__(self) -> None:
+        self._digest = hashlib.sha256()
+        self._is_empty = True
+        self._empty = 0
+        """How many boxes without a text came after the last line."""
+
+    def note(self, *texts: str) -> None:
+        """Add texts to the exact form."""
+        last = texts[-1]
+        if len(last) <= _CHUNK:
+            self._digest.update(_line(*texts))
+        else:
+            # The same bytes, without having all of them in memory once more.
+            self._digest.update(_line(*texts[:-1])[:-1] + f"{len(last)}:".encode())
+            for start in range(0, len(last), _CHUNK):
+                self._digest.update(last[start : start + _CHUNK].encode())
+            self._digest.update(b"\n")
+        self._is_empty = False
+        self._empty = 0
+
+    def add(self, value: str, *texts: str) -> None:
+        """Add a cell or a paragraph. texts say where and what it is."""
+        self.note(*texts, value)
+
+    def add_paragraph(self, runs: _Runs) -> None:
+        """Add a paragraph if it has a text. This takes the text out of runs first, so
+        that a long one is not in memory twice, and one in 100 elements is not read 100
+        times."""
+        text, formats = runs.text(), runs.formats
+        runs.clear()
+        if text and not text.isspace():
+            self.add(text, "paragraph", *_struck(formats, len(text)))
+
+    def add_box(self, box: _Lines) -> None:
+        """Add the text of a text box or a shape. One without a text only counts if the
+        next line is that of a box: then it says which of the boxes has the text."""
+        if box._is_empty:
+            self._empty += 1
+        else:
+            self.note("box", str(self._empty), box._digest.hexdigest())
+
+
+class _Exact(_Lines):
+    """Collects the text of a file, and counts what it has against the limits. A text
+    box does not count, and its text is not in the pieces."""
 
     def __init__(self, kind: Literal["cells", "paragraphs"]) -> None:
+        super().__init__()
         self._kind: Literal["cells", "paragraphs"] = kind
-        self._digest = hashlib.sha256()
         self._count = 0
         self._characters = 0
         self._values: set[str] = set()
 
-    def note(self, *texts: str) -> None:
-        """Add texts to the exact form."""
-        self._digest.update(_line(*texts))
-
     def add(self, value: str, *texts: str) -> None:
-        """Add a cell or a paragraph. texts say where and what it is."""
         self._count += 1
         self._characters += len(value)
         if self._count > ITEMS:
@@ -285,6 +361,8 @@ def _pieces(values: set[str]) -> frozenset[str]:
             size += len(parts[-1])
             if size > CHARACTERS:
                 raise TooLarge(f"its pieces have over {CHARACTERS:,} characters")
+        # Joining a long one takes as much memory again.
+        del value
         pieces.add("".join(parts))
     pieces.discard("")
     return frozenset(pieces)
@@ -298,7 +376,10 @@ and whether it is struck out."""
 class _Runs:
     """Collects one text after another, and which parts of it are struck out."""
 
-    def __init__(self) -> None:
+    def __init__(self, around: _Runs | None = None) -> None:
+        # A text box can be in a text that is still open: around. Both are in memory, so
+        # they have one limit.
+        self._limit = around._limit - around._size if around else CHARACTERS
         self._parts: list[str] = []
         self._joined: list[str] = []
         """The text before `_parts`."""
@@ -316,7 +397,7 @@ class _Runs:
     def add(self, text: str) -> None:
         self._parts.append(text)
         self._size += len(text)
-        if self._size > CHARACTERS:
+        if self._size > self._limit:
             raise TooLarge(f"a text has over {CHARACTERS:,} characters")
         if len(self._parts) > _JOIN:
             self._joined.append("".join(self._parts))
@@ -489,8 +570,17 @@ class _Package:
             sheet = _Sheet(exact, strings, struck)
             _, target = links[link]
             self._parse(target, _CELLS, sheet.start, sheet.end, sheet.characters)
-            if sheet.controls:
-                self._controls(exact, self._links(target), sheet.controls)
+            if not sheet.controls and not sheet.drawing:
+                continue
+            of_sheet = self._links(target)
+            self._controls(exact, of_sheet, sheet.controls)
+            if sheet.drawing:
+                _, target = of_sheet[sheet.drawing]
+                shapes = _Document()
+                self._parse(
+                    target, _SHAPES, shapes.start, shapes.end, shapes.characters
+                )
+                exact.add_box(shapes.exact)
         return exact.text()
 
     def _controls(
@@ -775,6 +865,8 @@ class _Sheet:
     ) -> None:
         self.controls: dict[str, str] = {}
         """The name of each control by the id of its part."""
+        self.drawing = ""
+        """The id of the part with the shapes."""
         self._exact = exact
         self._strings = strings
         self._struck = struck
@@ -828,6 +920,9 @@ class _Sheet:
             self.controls[_link(attributes)] = attributes.get("name", "")
             if len(self.controls) > PARTS:
                 raise TooLarge(f"a sheet has over {PARTS:,} controls")
+        elif name == "drawing":
+            _check_names(attributes)
+            self.drawing = _link(attributes)
         elif name == "t" and not self._readings:
             self._into = self._value
 
@@ -888,7 +983,8 @@ class _Sheet:
 
 
 class _Document:
-    """Reads the paragraphs of a document."""
+    """Reads the paragraphs of a document, or the shapes of one sheet: a document that
+    has only text boxes."""
 
     def __init__(self) -> None:
         self.exact = _Exact("paragraphs")
@@ -897,10 +993,15 @@ class _Document:
         self.choices = hashlib.sha256()
         """The choices of the lists in content controls. The data can have only the
         value of one, and Word shows the text that the list has for it."""
+        self._into: _Lines = self.exact
+        """Where the next paragraph goes: the text box that is open, or the document."""
         self._text = _Runs()
         self._is_text = False
         self._runs = 0
         """How many runs are open: a tab outside a run only sets a position."""
+        self._outer: list[tuple[_Lines, _Runs, int]] = []
+        """The last three from around each text box that is open. A text box stands in a
+        run of a paragraph, which goes on after it."""
         self._hidden = 0
         """How many elements are open that do not count."""
         self._field: dict[str, str | None] = {}
@@ -915,19 +1016,21 @@ class _Document:
             return
         elif name == "t":
             self._is_text = True
-        elif name == "r":
+        elif name in ("r", "fld"):
             self._runs += 1
-        elif name == "p":
-            self._text.clear()
+        elif name == "box":
+            self._outer.append((self._into, self._text, self._runs))
+            self._into, self._text, self._runs = _Lines(), _Runs(self._text), 0
         elif name in _SIGNS:
-            if self._runs:
+            # In a shape, a new line is no part of a run.
+            if self._runs or name == "br":
                 self._text.add(_SIGNS[name])
         elif name in ("tbl", "tr", "tc"):
-            self.exact.note(name)
+            self._into.note(name)
         elif name in _SPANS:
             value = _get(attributes, "val") or "continue"
             if value != _SPANS[name]:
-                self.exact.note(name, value)
+                self._into.note(name, value)
         elif name in ("altChunk", "subDoc"):
             raise Unsupported("it has the text of another file, which only Word reads")
         elif name == "control":
@@ -937,7 +1040,7 @@ class _Document:
             # What it shows: where the value is, and in which part. The element of Word
             # 2013 has attributes of the older one.
             binding = {key.rpartition("}")[2]: one for key, one in attributes.items()}
-            self.exact.note("bound", *(binding.get(one, "") for one in _BINDING))
+            self._into.note("bound", *(binding.get(one, "") for one in _BINDING))
         elif name == "listItem":
             value = _get(attributes, "value") or ""
             self.choices.update(_line(value, _get(attributes, "displayText") or value))
@@ -950,6 +1053,10 @@ class _Document:
         elif name in ("strike", "dstrike"):
             if self._runs:
                 self._text.strike(_get(attributes, "val"))
+        elif name == "rPr":
+            # The format of a run in a shape. An equation has some that are of no run.
+            if self._runs and attributes.get("strike", "noStrike") != "noStrike":
+                self._text.strike(None)
         elif name == "sym":
             # A character of a font such as Wingdings, by its number there.
             font, number = _get(attributes, "font"), _get(attributes, "char") or ""
@@ -962,17 +1069,18 @@ class _Document:
             return
         elif name == "t":
             self._is_text = False
-        elif name == "r":
+        elif name in ("r", "fld"):
             self._runs -= 1
             self._text.end_run()
         elif name == "p":
-            text = self._text.text()
-            if text and not text.isspace():
-                struck = _struck(self._text.formats, len(text))
-                self.exact.add(text, "paragraph", *struck)
+            self._into.add_paragraph(self._text)
+        elif name == "box":
+            box = self._into
+            self._into, self._text, self._runs = self._outer.pop()
+            self._into.add_box(box)
         elif name == "tbl":
             # Otherwise the next paragraph could be one of the last cell.
-            self.exact.note("end of the table")
+            self._into.note("end of the table")
         elif name == "checkBox":
             is_on = _is_on(self._field.get("checked", self._field.get("default", "0")))
             self._text.add("\u2612" if is_on else "\u2610")

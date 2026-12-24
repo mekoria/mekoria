@@ -9,8 +9,11 @@ from collections.abc import Callable
 import pytest
 from office_files import (
     COMPATIBILITY,
+    DRAWING,
     EXCEL,
     LINK,
+    MATH,
+    SHEET_DRAWING,
     STRICT,
     book,
     docx,
@@ -366,6 +369,127 @@ def test_a_workbook_with_an_activex_control():
         read_office(pack(form(("CheckBox1", ""), kind="control")))
 
 
+def draw(parts: dict, shapes: str, sheet: int = 1) -> dict:
+    """Add the part with the shapes of a sheet."""
+    name, target = f"xl/worksheets/sheet{sheet}.xml", f"drawing{sheet}.xml"
+    spaces = f"xmlns:d='{SHEET_DRAWING}' xmlns:a='{DRAWING}' xmlns:m='{MATH}'"
+    body = f"<d:wsDr {spaces} xmlns:mc='{COMPATIBILITY}'>{shapes}</d:wsDr>"
+    parts = attach(parts, name, "drawing", target, body)
+    end = f"<drawing xmlns:r='{LINK}' r:id='{target}'/></worksheet>"
+    return parts | {name: str(parts[name]).replace("</worksheet>", end)}
+
+
+def shape(*lines: str) -> str:
+    """A shape, from the XML of each paragraph in it."""
+    body = "".join(f"<a:p><a:pPr/>{one}<a:endParaRPr/></a:p>" for one in lines)
+    text = f"<d:txBody><a:bodyPr/>{body}</d:txBody>"
+    return f"<d:twoCellAnchor><d:sp><d:spPr/>{text}</d:sp></d:twoCellAnchor>"
+
+
+def line(text: str, form: str = "") -> str:
+    return f"<a:r><a:rPr lang='ja-JP' {form}/><a:t>{text}</a:t></a:r>"
+
+
+def drawn(*shapes: str) -> OfficeText:
+    """The text of a workbook that has the value 1 and these shapes."""
+    text = read(draw(book("<row><c><v>1</v></c></row>"), "".join(shapes)))
+    assert (text.count, text.pieces) == (1, {"1"})
+    return text
+
+
+def test_the_text_in_a_shape():
+    """In a form, the name of the applicant can be there."""
+    x, y = line("x"), line("y")
+    texts = [
+        cells("<row><c><v>1</v></c></row>"),
+        *(drawn(shape(x)), drawn(shape(y)), drawn(shape(x + y)), drawn(shape(x, y))),
+        *(drawn(shape(x), shape(y)), drawn(shape(y), shape(x))),
+        *(drawn(shape(f"{x}<a:br/>{y}")), drawn(shape(x + line(" ") + y))),
+        drawn(shape(x), shape(line("y", "strike='sngStrike'"))),
+        drawn(shape(line("x", "strike='sngStrike'")), shape(y)),
+    ]
+    assert len({text.digest for text in texts}) == len(texts)
+
+
+def test_how_a_program_saves_the_text_in_a_shape():
+    whole = drawn(shape(line("ab"), line("c", "strike='sngStrike'") + line("d")))
+    equation = "<m:oMath><m:r><a:rPr/><m:t>b</m:t></m:r></m:oMath>"
+    ways = [
+        shape(line("a", "strike='noStrike'") + line("b"), "", line(" ")),
+        shape(f"<a:fld type='TxLink'><a:rPr/><a:t>a</a:t></a:fld>{line('b')}"),
+        shape(f"{line('a')}{equation}"),
+        f"<d:grpSp>{shape(line('ab'))}</d:grpSp>",
+        # As the text beside a check box.
+        f"<mc:AlternateContent><mc:Choice Requires='a14'>{shape(line('ab'))}"
+        f"</mc:Choice><mc:Fallback>{shape(line('x'))}</mc:Fallback>"
+        "</mc:AlternateContent>",
+    ]
+    plain, next_one = drawn(shape(line("ab"))), shape(line("y"))
+    assert {drawn(one).digest for one in ways} == {plain.digest}
+    # What comes after it counts too.
+    both = drawn(shape(line("ab")), next_one)
+    assert {drawn(one, next_one).digest for one in ways} == {both.digest}
+    last = line("c", "strike='dblStrike'") + line("d")
+    assert drawn(shape(line("ab"), last)) == whole != plain
+    parts = draw(book("<row><c><v>1</v></c></row>"), shape(line("ab")))
+    assert read(strict(parts)) == plain
+
+
+def test_a_shape_without_a_text():
+    """Such as a line, a picture, or a box that nobody has written in."""
+    others = ["", "<d:pic/>", shape(), shape(""), shape("", line("\u3000 "))]
+    plain = cells("<row><c><v>1</v></c></row>")
+    assert {drawn(one).digest for one in others} == {plain.digest}
+    x = shape(line("x"))
+    assert {drawn(x, one).digest for one in others} == {drawn(x).digest}
+    # Nor does one count in the sheet before.
+    row = "<row><c><v>1</v></c></row>"
+    parts = draw(book({"a": row, "b": row}), x, 2)
+    assert read(draw(parts, shape(""), 1)) == read(parts)
+
+
+def test_which_of_some_shapes_has_the_text():
+    """In a form, it can be the answer to the one or to the other question."""
+    x, empty = shape(line("x")), shape("")
+    texts = [drawn(x, empty), drawn(empty, x), drawn(empty, empty, x), drawn(x, x)]
+    texts += [drawn(x, empty, x), drawn(empty, x, x)]
+    assert len({text.digest for text in texts}) == len(texts)
+    # Excel can leave out the place for the text. A picture never has one.
+    alone = "<d:sp><d:spPr/></d:sp>"
+    assert drawn(alone, x) == texts[1] and drawn(alone, empty, x) == texts[2]
+    assert drawn("<d:pic/>", x) == drawn(x)
+
+
+def test_what_is_struck_out_in_a_shape_ends_with_its_run():
+    out = "strike='sngStrike'"
+    a, b, b_out = line("a", out), line("b"), line("b", out)
+    assert drawn(shape(a + b)) != drawn(shape(a + b_out))
+    assert drawn(shape(a, b)) != drawn(shape(a, b_out))
+    assert drawn(shape(a), shape(b)) != drawn(shape(a), shape(b_out))
+    # A field is a run, and a new line has a format of its own.
+    field = f"<a:fld><a:rPr {out}/><a:t>a</a:t></a:fld>"
+    assert drawn(shape(field + b)) == drawn(shape(a + b))
+    new_line = f"<a:br><a:rPr {out}/></a:br>"
+    assert drawn(shape(new_line + b)) == drawn(shape("<a:br/>" + b))
+    # So has the line of a fraction.
+    of_line = f"<m:fPr><m:ctrlPr><a:rPr {out}/></m:ctrlPr></m:fPr>"
+    one = "<m:num><m:r><m:t>1</m:t></m:r></m:num>"
+    whole = drawn(shape(f"<m:oMath><m:f>{of_line}{one}</m:f></m:oMath>"))
+    assert whole == drawn(shape(f"<m:oMath><m:f>{one}</m:f></m:oMath>"))
+
+
+def test_the_sheet_that_a_shape_is_in():
+    row = "<row><c><v>1</v></c></row>"
+    parts = book({"a": row, "b": row})
+    first, second = (read(draw(parts, shape(line("x")), sheet)) for sheet in (1, 2))
+    assert first.pieces == second.pieces and first.digest != second.digest
+    # A sheet can have controls too.
+    box = form(("a", BOX))
+    texts = [read(box), *(read(draw(box, shape(line(one)))) for one in "xy")]
+    assert len({text.digest for text in texts}) == 3
+    assert {text.pieces for text in texts} == {frozenset(["1", "a:Unchecked"])}
+
+
 # Word
 
 
@@ -394,8 +518,6 @@ def test_the_paragraphs_of_a_document():
     [
         f"<w:del>{run('x')}<w:r><w:tab/><w:delText>x</w:delText></w:r></w:del>",
         f"<w:moveFrom>{run('x')}</w:moveFrom>",
-        f"<w:r><w:pict><w:txbxContent><w:p>{run('x')}</w:p></w:txbxContent></w:pict>"
-        "</w:r>",
         f"<w:r><mc:AlternateContent><mc:Fallback>{run('x')}</mc:Fallback>"
         "</mc:AlternateContent></w:r>",
         "<w:r><w:instrText>PAGE</w:instrText></w:r>",
@@ -471,6 +593,9 @@ def test_the_place_in_a_table_counts():
     texts = [paragraphs(body) for body in bodies]
     assert {text.pieces for text in texts} == {frozenset("abc")}
     assert len({text.digest for text in texts}) == len(texts)
+    # Paragraphs with the names of the elements are no table.
+    names = docx(["tbl", "tr", "tc", "a", "end of the table"])
+    assert paragraphs(table("a")).digest != read(names).digest
     wide = bodies[0].replace("<w:tc>", "<w:tc><w:tcPr><w:tcW w:w='9'/></w:tcPr>")
     assert paragraphs(wide).digest == texts[0].digest
 
@@ -566,14 +691,204 @@ def test_the_answer_in_a_form_field(answer, piece):
     assert text.pieces == {f"他\u2612回答{piece}"}
 
 
+def box(inside: str | None, name: str = "shape") -> str:
+    """A text box, which stands in a run, as Word 2007 saves it. None is a shape that
+    nobody has written in."""
+    text = f"<w:txbxContent>{inside}</w:txbxContent>"
+    text = "" if inside is None else f"<v:textbox>{text}</v:textbox>"
+    return f"<w:pict xmlns:v='{VML}'><v:{name}>{text}</v:{name}></w:pict>"
+
+
+VML = "urn:schemas-microsoft-com:vml"
+
+
+def boxed(*inside: str | None) -> OfficeText:
+    """The text of a document with the paragraph `ab` that has these text boxes."""
+    boxes = "".join(f"<w:r>{box(one)}</w:r>" for one in inside)
+    text = paragraphs(f"<w:p>{run('a')}{boxes}{run('b')}</w:p>")
+    # The candidates are not found by the text in a box.
+    assert (text.count, text.pieces) == (1, {"ab"})
+    return text
+
+
+def lines(*texts: str) -> str:
+    return "".join(f"<w:p>{run(one)}</w:p>" for one in texts)
+
+
+def nested(text: str, *inner: str) -> str:
+    """A text box with a paragraph that has the next text box after its text."""
+    after = nested(*inner) if inner else ""
+    return f"<w:r>{box(f'<w:p>{run(text)}{after}</w:p>')}</w:r>"
+
+
+def test_the_text_in_a_text_box():
+    """In a form, the name of the applicant can be there."""
+    out = "<w:p><w:r><w:strike/><w:t>x</w:t></w:r></w:p>"
+    texts = [
+        read(docx(["ab"])),
+        *(boxed(lines("x")), boxed(lines("y")), boxed(lines("xy")), boxed(out)),
+        *(boxed(lines("x", "y")), boxed(lines("x"), lines("y"))),
+        *(boxed(lines("y"), lines("x")), boxed(table("xy")), boxed(table("x", "y"))),
+        *(boxed(f"<w:p>{field(one)}</w:p>") for one in (TICKED, "<w:checkBox/>")),
+        # In another paragraph, or in none.
+        paragraphs(f"<w:p>{run('ab')}</w:p><w:p><w:r>{box(lines('x'))}</w:r></w:p>"),
+        read(docx(["ab", "x"])),
+    ]
+    assert len({text.digest for text in texts}) == len(texts)
+
+
+TICKED = "<w:checkBox><w:checked/></w:checkBox>"
+
+
+def test_how_word_saves_a_text_box():
+    """Word 2010 and later saves it twice, the second time for older programs."""
+    space = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+
+    def twice(inside: str | None) -> str:
+        text = f"<w:txbxContent>{inside}</w:txbxContent>"
+        text = "" if inside is None else f"<s:txbx>{text}</s:txbx>"
+        now = f"<s:wsp xmlns:s='{space}'><s:spPr/>{text}</s:wsp>"
+        return (
+            f"<w:r><mc:AlternateContent><mc:Choice Requires='wps'>{now}</mc:Choice>"
+            f"<mc:Fallback>{box(inside)}</mc:Fallback></mc:AlternateContent></w:r>"
+        )
+
+    x = lines("x")
+    for some in ((x,), (None, x), ("", x), (x, None, x)):
+        shapes = "".join(twice(one) for one in some)
+        body = f"<w:p>{run('a')}{shapes}{run('b')}</w:p>"
+        assert paragraphs(body) == boxed(*some) == read(strict(paper(body)))
+
+
+def test_a_text_box_without_a_text():
+    """Such as an arrow. Word gives it an empty paragraph, or none."""
+    for one in ("", "<w:p/>", lines("", " \u3000"), None):
+        assert boxed(one) == read(docx(["ab"]))
+        assert boxed(lines("x"), one) == boxed(lines("x"))
+    # Nor does one count in the paragraph before.
+    after = f"<w:p>{run('c')}<w:r>{box(lines('x'))}</w:r></w:p>"
+    empty = f"<w:p><w:r>{box('')}</w:r>{run('ab')}</w:p>"
+    assert paragraphs(empty + after) == paragraphs(f"<w:p>{run('ab')}</w:p>{after}")
+
+
+def test_which_of_some_text_boxes_has_the_text():
+    """A form can have a box for each digit, and those of two numbers side by side."""
+    x = lines("x")
+    texts = [boxed(x, ""), boxed("", x), boxed("", "", x), boxed(x, x)]
+    texts += [boxed(x, "", x), boxed("", x, x)]
+    assert len({text.digest for text in texts}) == len(texts)
+    # Word can leave out the place for the text.
+    assert boxed(None, x) == texts[1] and boxed(None, "", x) == texts[2]
+    for name in "shape rect oval roundrect line polyline arc curve".split():
+        first, second = box(None, name), box(x, name)
+        body = f"<w:p>{run('a')}<w:r>{first}{second}</w:r>{run('b')}</w:p>"
+        assert paragraphs(body) == texts[1]
+
+
+def test_where_a_text_is_in_a_text_box():
+    """In a cell of a table, in a merged one, or after the table."""
+
+    def cell(inside: str, form: str = "") -> str:
+        return f"<w:tc><w:tcPr>{form}</w:tcPr>{inside}</w:tc>"
+
+    def row(*cells: str) -> str:
+        return f"<w:tbl><w:tr>{''.join(cells)}</w:tr></w:tbl>"
+
+    x, y, wide = lines("x"), lines("y"), "<w:gridSpan w:val='2'/>"
+    for one, other in (
+        (table("x-"), table("-x")),
+        (row(cell(x, wide), cell(y)), row(cell(x), cell(y, wide))),
+        (row(cell(x)) + y, row(cell(x + y))),
+    ):
+        assert boxed(one).digest != boxed(other).digest
+
+
+def test_a_drawing_with_the_elements_of_another_program():
+    """Word calls it a locked canvas. Its shapes are those of a sheet of Excel."""
+
+    def canvas(*texts: str) -> OfficeText:
+        shapes = "".join(texts).replace("<d:", "<a:").replace("</d:", "</a:")
+        drawing = f"<w:drawing xmlns:a='{DRAWING}'>{shapes}</w:drawing>"
+        body = f"<w:p>{run('a')}<w:r>{drawing}</w:r>{run('b')}</w:p>"
+        text = paragraphs(body)
+        assert text == read(strict(paper(body)))
+        return text
+
+    x, y, out = line("x"), line("y"), line("y", "strike='sngStrike'")
+    of_word = "<w:r><w:strike/><w:t>y</w:t></w:r>"
+    assert canvas(shape(x)) == boxed(lines("x"))
+    assert canvas(shape(x, y), shape(""), shape(y)) == boxed(
+        lines("x", "y"), "", lines("y")
+    )
+    assert canvas(shape(x + out)) == boxed(f"<w:p>{run('x')}{of_word}</w:p>")
+    assert canvas(shape(f"{x}<a:br/>{y}")) == boxed(
+        f"<w:p>{run('x')}<w:r><w:br/></w:r>{run('y')}</w:p>"
+    )
+    assert canvas(shape("")) == canvas() == read(docx(["ab"]))
+    assert canvas("<d:sp/>", shape(x)) == boxed("", lines("x"))
+    # A cell of a table there has a text and no shape.
+    cells = (
+        "<d:tc><d:txBody/></d:tc>",
+        f"<d:tc><d:txBody><a:p>{x}</a:p></d:txBody></d:tc>",
+    )
+    assert canvas(*cells) != canvas(*reversed(cells))
+
+
+def test_a_paragraph_goes_on_after_a_text_box():
+    """The run that has the box is still open, with its format."""
+    inside = (
+        "<w:p><w:pPr><w:tabs><w:tab/></w:tabs></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"
+    )
+    end = "<w:tab/><w:t>b</w:t></w:r></w:p>"
+    form = "<w:rPr><w:strike/></w:rPr>"
+    whole = paragraphs(f"<w:p>{run('a')}<w:r>{form}{box(inside)}{end}")
+    alone = f"<w:r>{box(lines('x'))}</w:r>"
+    assert whole == paragraphs(f"<w:p>{run('a')}{alone}<w:r>{form}{end}")
+    assert whole.pieces == {"ab"}
+    assert whole != paragraphs(f"<w:p>{run('a')}{alone}<w:r>{end}")
+
+
+def test_a_text_box_in_a_text_box():
+    one, two = (
+        boxed(f"<w:p>{run('x')}<w:r>{box(lines(text))}</w:r>{run('y')}</w:p>")
+        for text in "12"
+    )
+    assert one.digest != two.digest
+    # It is not one beside the other.
+    assert one != boxed(lines("1"), lines("xy"))
+    # The outer one has no other text.
+    only = [boxed(f"<w:p><w:r>{box(lines(text))}</w:r></w:p>") for text in "12"]
+    assert len({text.digest for text in [*only, boxed()]}) == 3
+
+
+def test_a_text_is_read_once():
+    """Word has no paragraph in a paragraph, but a file that is made to hurt can."""
+    many = f"{'<w:p>' * 50}{run('x')}{'</w:p>' * 50}"
+    assert paragraphs(many) == read(docx(["x"]))
+    assert boxed(many) == boxed(lines("x"))
+    # Nothing is lost of the outer one.
+    assert paragraphs(f"<w:p>{run('a')}{lines('b')}</w:p>") == read(docx(["ab"]))
+
+
+def test_a_long_text_is_read_in_parts(monkeypatch):
+    """This saves memory and changes nothing."""
+    struck = "<w:r><w:strike/><w:t>\U00020000見出し</w:t></w:r>"
+    parts = paper(f"<w:p>{run('ab')}{struck}{run('cdefg')}</w:p>")
+    whole = read(parts)
+    for size in (1, 4, 11):
+        monkeypatch.setattr(office, "_CHUNK", size)
+        assert read(parts) == whole
+
+
+@pytest.mark.parametrize("form", ["{}", f"<w:p><w:r>{box('{}')}</w:r></w:p>"])
 @pytest.mark.parametrize(
     "element", ["<w:altChunk/>", "<w:subDoc/>", "<w:p><w:control w:name='a'/></w:p>"]
 )
-def test_a_document_with_a_text_that_only_word_reads(element):
+def test_a_document_with_a_text_that_only_word_reads(form, element):
     """That of another file, or the answer in an ActiveX control. This does not read it,
     so no file is equal to it."""
     with pytest.raises(Unsupported, match="only Word"):
-        paragraphs(f"<w:p>{run('a')}</w:p>{element}")
+        paragraphs(f"<w:p>{run('a')}</w:p>{form.format(element)}")
 
 
 # Both
@@ -784,14 +1099,25 @@ def test_the_properties_that_a_content_control_can_show():
     assert read(report("A社", 1, strict_app)).digest == one
 
 
+def test_a_content_control_in_a_text_box():
+    """The box can have no other text, and Word shows the data there."""
+    other = BOUND.replace("/a/b", "/a/c")
+    texts = [
+        letter(data, bound=f"<w:txbxContent>{bound}</w:txbxContent>")
+        for data, bound in ((TANAKA, BOUND), (SATO, BOUND), (SATO, other), (SATO, ""))
+    ]
+    # One before the box is another one.
+    empty, inside = "<w:txbxContent/>", f"<w:txbxContent>{BOUND}</w:txbxContent>"
+    texts += [letter(SATO, bound=BOUND + empty), letter(SATO, bound=empty + inside)]
+    assert len({read(text).digest for text in texts}) == 6
+
+
 def test_data_that_no_content_control_shows():
     """Many files have some, such as those of SharePoint."""
     texts = [
         letter(bound=""),
         letter(TANAKA, bound=""),
         letter(SATO, title="a", bound=""),
-        # A shape is not compared, so what is in it does not count either.
-        letter(SATO, bound=f"<w:txbxContent>{BOUND}</w:txbxContent>"),
     ]
     assert len({read(text).digest for text in texts}) == 1
     # A document that names no other part needs no list of them.
@@ -937,9 +1263,10 @@ def test_files_that_are_no_workbook_and_no_document():
 def test_a_file_without_a_text_is_equal_to_none():
     for empty in (cells(""), cells("<row><c s='1'/></row>"), paragraphs("<w:p/>")):
         assert (empty.count, empty.digest, empty.pieces) == (0, None, frozenset())
-    # There is only white space in it.
-    blank = xlsx([["\u3000"]])
-    assert read(blank).digest is None
+    # There is only white space in it, or a text in a shape.
+    for one in (xlsx([["\u3000"]]), draw(book(""), shape(line("x")))):
+        assert read(one).digest is None
+    assert paragraphs(f"<w:p><w:r>{box(lines('x'))}</w:r></w:p>").digest is None
 
 
 def without(name: str) -> dict:
@@ -953,6 +1280,8 @@ def without(name: str) -> dict:
     [
         *(without("xl/workbook.xml"), without("xl/_rels/workbook.xml.rels")),
         *(without("xl/worksheets/sheet1.xml"), without("xl/sharedStrings.xml")),
+        leave_out(draw(book(""), ""), "xl/worksheets/drawing1"),
+        leave_out(draw(book(""), ""), "xl/worksheets/_rels"),
         # No Excel gives these numbers to a text.
         *(
             book(f"<row><c t='s'><v>{one}</v></c></row>", ("<t>a</t>", "<t>b</t>"))
@@ -1035,6 +1364,10 @@ FORMATTED = "<r><rPr/><t>a</t></r>"
         ("CHARACTERS", 8, book("<row/>", ["<t>abcd</t><t>efgh</t>"])),
         ("CHARACTERS", 8, book("<row/>", ["<t>abcd</t>", "<t>efgh</t>"])),
         ("CHARACTERS", 15, paper(f"<w:p>{run(chr(0xFDFA))}</w:p>")),
+        ("CHARACTERS", 8, paper(f"<w:p><w:r>{box(lines('abcdefgh'))}</w:r></w:p>")),
+        ("CHARACTERS", 8, draw(book(""), shape(line("abcd") + line("efgh")))),
+        # A paragraph waits in memory for the text boxes in it.
+        ("CHARACTERS", 8, paper(f"<w:p>{run('ab')}{nested('cd', 'efgh')}</w:p>")),
         ("LEVELS", 8, paper("<w:p>" * 6 + "</w:p>" * 6)),
         # Two in the part that names the document, and then document, body and four.
         ("ELEMENTS", 8, paper("<w:p><w:a/><w:a/></w:p><w:a/>")),
@@ -1044,6 +1377,7 @@ FORMATTED = "<r><rPr/><t>a</t></r>"
         ("NAME", 100, book({"a" * 100: ""})),
         ("NAME", 100, form(("a" * 100, BOX))),
         ("NAME", 100, attach(book(""), "xl/workbook.xml", "a", "a" * 100, "")),
+        ("NAME", 100, book("</sheetData><drawing a='" + "a" * 100 + "'/><sheetData>")),
         ("PARTS", 3, book({"a": "", "b": ""})),
         ("PARTS", 3, book("") | {"xl/workbook.xml": sheets(3)}),
         ("PARTS", 3, form(*[("a", BOX)] * 3)),

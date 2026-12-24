@@ -15,8 +15,10 @@ be wrong in a way that matters.
 workbook, each sheet has the same name, and each cell has the same place and the same
 value. For a document, the paragraphs are the same, in the same order and in the same
 cells of the tables. In both, the answers in form controls or form fields are the same,
-and the same words are struck out, because a form can ask for that as the answer. A file
-with an ActiveX control is not read, because only Office can read each of its answers. A
+and the same words are struck out, because a form can ask for that as the answer. The
+text in each text box or other shape is the same too, because a form can have the name
+and the address of the applicant there, or a box for each digit of a number. A file with
+an ActiveX control is not read, because only Office can read each of its answers. A
 content control of Word can show data from another part of the file in place of the text
 that was saved in it, so two letters to two customers can have the same paragraphs. If a
 document has such a control, the data has to be the same too, and which of it each
@@ -79,9 +81,10 @@ content, and destroyed with it. In memory, the index of 10,000 files takes 41 MB
   start takes time: see [core](../../core/README.md#the-file-behind-a-sent-copy).
 - A formula counts by its saved value. Two files whose formulas differ and whose values
   are equal have the same text. So do two that differ only in a comment, a chart, a
-  header, a number format, a raised character, or in whether a sheet is hidden. The
-  evidence of the Edge says how many values or paragraphs were compared, and the module
-  `mekoria_core.office` has the list of what was not.
+  header, a number format, a raised character, a circle that is drawn around one of two
+  answers, or in whether a sheet is hidden. The evidence of the Edge says how many values
+  or paragraphs were compared, and the module `mekoria_core.office` has the list of what
+  was not.
 - Two programs that read the files at the same time can write two Edges for one sent
   file, with two files that both have its text. Both Edges are true.
 - If the right file is not in the cell, the candidate can be another file from the same
