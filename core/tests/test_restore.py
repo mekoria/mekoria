@@ -456,7 +456,8 @@ def test_contents_that_are_damaged(keeping, restore, tmp_path, monkeypatch):
     copy = copy_of(tmp_path, tmp_path / "copy")
     store_other_bytes(keeping, changed, copy)
     path = stored_file(keeping, file, copy)
-    path.write_bytes(path.read_bytes()[:-1] + b"\x00")
+    data = path.read_bytes()
+    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     stored_file(keeping, gone, copy).unlink()
     shutil.rmtree(stored_file(keeping, lost, copy).parents[2])
     lines = copy / "content" / "wrapped-keys.jsonl"
