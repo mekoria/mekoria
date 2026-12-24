@@ -69,7 +69,7 @@ one of these.
 | FR4 | Destroy the bytes that the cell keeps of a version, only when that is allowed, and say so. | DP4: a new master key for all the other contents, and a Tombstone ([0005](decisions/0005-content-keys.md)) | CN8 | works for the store; a person removes the exports and the backups that have the file |
 | FR5 | Give all of it, or a part, to someone in a form that they can read without Mekoria. | DP5: exports, which are BagIt bags with JSON Lines and OCFL (spec 6 and 7) | CN2, CN4, CN6 | works from Python; there is no command |
 | FR6 | Let that person check it without trusting the one who gave it. | DP6: a validator that reads exports only, and checkpoints that the reader keeps elsewhere (spec 8 and 3.6) | CN2 | works; a checkpoint is not signed |
-| FR7 | Say which version was sent, and why. | DP7: rules that connect versions with events, and questions to a person for the rest | CN1 | the store finds the events about the same bytes; there are no rules and no questions |
+| FR7 | Say which version was sent, and why. | DP7: rules that connect versions with events, and questions to a person for the rest | CN1 | the store finds the events about the same bytes, and the file of the cell that a sent copy was made from ([0009](decisions/0009-equal-text.md)); it asks no questions |
 | FR8 | Show each person only what the sources let them see. | DP8: the access list that each source gave last, kept by the store, and row-level security for the role of the readers ([0006](decisions/0006-access-lists.md)) | CN9 | works in the store; the connector for sent mail gives access lists, the one for a folder gives those that the caller writes, and no app gives principals |
 | FR9 | Change the software only when the customer decides, and show which public source it was built from. | DP9: releases that the customer pulls, with an attestation ([releasing](releasing.md)) | CN7 | the Python package only |
 | FR10 | Continue a cell from a copy of it. | DP10: a series of exports, and a copy of the directory of the content, which also has the keys and a log of every record ([0007](decisions/0007-restore.md)) | CN6, CN10 | works from Python; there is no command, and nothing makes the copies |
@@ -93,8 +93,8 @@ one of these.
 
 The design has three couplings, and is decoupled apart from them. FR10 comes after FR6,
 because a restore takes only exports that the validator calls valid. FR11 comes before
-FR7, because DP7 reads the label of DP11. The row FR7 is what we expect, because the
-rules and the questions of DP7 do not exist yet.
+FR7, because DP7 reads the label of DP11. A part of the row FR7 is what we expect,
+because the questions of DP7 do not exist yet.
 
 - **The column DP1** is the widest one. Every part reads or writes records, so a
   change to the format can reach all of them. This follows from C3.
@@ -123,15 +123,21 @@ rules and the questions of DP7 do not exist yet.
   taken back.
 - **FR7 and DP11.** An answer must leave out a withdrawn record (spec 3.4). So DP7
   reads the effective labels of each record that it uses.
+- **FR7 and DP3.** The text of a file is read from the content that the cell keeps. So
+  a file or a sent copy that no run kept has only its name.
 - **FR8 and DP5, DP7.** Someone can read a document through an answer or through an
-  export. DP7 chooses with what the app can read, which is every Source, and
-  `Store.events` checks no access list. So an answer can show a person only what the
+  export. The candidates for a sent copy are worked out only from the files that the
+  person can read, so also a missing one tells of no other file. The other parts of DP7
+  use every Source: `Store.events` checks no access list, and the rule `equal-text`
+  writes its Edges from all the files. So an answer can show a person only what the
   role of the readers gives for that person. An export for one person needs a filter
   that asks the access lists, and the store has none yet. A filtered export also holds
   each `relabeled` and `embedded` Event and each Tombstone of a record that it holds,
   whatever the filter says (spec [6.3](../spec/spec.md#63-scope)). It holds no other
   Event that names a recipient whom it leaves out, because the id of a Person confirms
-  a guess at the address ([0008](decisions/0008-sent-mail.md)).
+  a guess at the address ([0008](decisions/0008-sent-mail.md)). It holds no Edge, no
+  Decision and no Tombstone that names a record which it leaves out, because these say
+  something about that record ([0009](decisions/0009-equal-text.md)).
 - **FR8 and DP3.** A reader reads a content through the store of DP3, and sees its key
   only with its Version.
 - **FR8 and DP2.** A run takes the lists of a Source as current, if the connector
@@ -245,27 +251,31 @@ The parts of FR1 to FR5, of FR7, of FR8 and of FR10 that `core/` satisfies:
 | S16 | FR10 | The directory of the content has every record and every key that the database has, and no older database writes to it, except in the case that [0007](decisions/0007-restore.md) names. | An encrypted copy of each key, and an encrypted log with a line for each transaction, on the disk before the database commits; and a comparison of the end of the log and of the first line of that copy with the database before each write (`add_keys`, `log`, `repair`) |
 | S17 | FR10 | A new store has every record at its position, and each content or its Tombstone. | One transaction that takes the records from the exports, and the later ones and the keys from the directory of S16, and refuses what does not fit (`restore_store`) |
 | S18 | FR7 | The app finds every valid Event about the bytes of a Version, in each Source. | The digest of each Version, saved with its record, and a search by it that leaves out withdrawn Events and checks no access list (`_insert`, `events`) |
+| S19 | FR7 | A sent copy is connected with a file of the cell that has the same text, and no rule connects it with a file that has another text. | The exact text of each Office file that the cell keeps, read as a stream with limits, and an Edge whose id has the name of the rule (`read_office`, `Texts.update`) |
+| S20 | FR7, FR8 | A person gets the file that a sent copy was most likely made from, and learns nothing of a file that they cannot see. | A comparison with only the files that the role of the readers gives for that person, by their texts or by their names (`Texts.candidates`, `Reader.visible`) |
 
-| | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 | S14 | S15 | S16 | S17 | S18 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| S1 no change | X | | | | | | | | | | | | | | | | | |
-| S2 order | x | X | | | | | | | | | | | | | | | | |
-| S3 time | | | X | | | | | | | | | | | | | | | |
-| S4 follows the spec | | x | | X | | | | | | | | | | | | | | |
-| S5 change noticed | | x | | | X | | | | | | | | | | | | | |
-| S6 nothing twice | | x | | | | X | | | | | | | | | | | | |
-| S7 nothing left out | | | | | | x | X | | | | | | | | | | | |
-| S8 secret | | | | | | | | X | | | | | | | | | | |
-| S9 check without key | | | | | | | | x | X | | | | | | | | | |
-| S10 both or none | | x | | | | | | x | x | X | | | | | | | | |
-| S11 destroyed | | x | | | | | | x | | x | X | | (x) | | | | (x) | |
-| S12 held | | x | x | | | | | | | | | X | | | | | (x) | |
-| S13 complete | | x | | | x | | | x | x | | x | | X | | | | | |
-| S14 by the source | | x | | | | x | x | x | | | x | | | X | | | | |
-| S15 no hidden content | | | | x | | | | | | x | x | | x | | X | | | |
-| S16 log and keys | | x | | | x | | | x | | x | x | | | | | X | | |
-| S17 made again | | x | | | x | | | x | x | x | x | | x | | | x | X | |
-| S18 events by the bytes | | x | | | | | | | | | | | | | | | x | X |
+| | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 | S14 | S15 | S16 | S17 | S18 | S19 | S20 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| S1 no change | X | | | | | | | | | | | | | | | | | | | |
+| S2 order | x | X | | | | | | | | | | | | | | | | | | |
+| S3 time | | | X | | | | | | | | | | | | | | | | | |
+| S4 follows the spec | | x | | X | | | | | | | | | | | | | | | | |
+| S5 change noticed | | x | | | X | | | | | | | | | | | | | | | |
+| S6 nothing twice | | x | | | | X | | | | | | | | | | | | | | |
+| S7 nothing left out | | | | | | x | X | | | | | | | | | | | | | |
+| S8 secret | | | | | | | | X | | | | | | | | | | | | |
+| S9 check without key | | | | | | | | x | X | | | | | | | | | | | |
+| S10 both or none | | x | | | | | | x | x | X | | | | | | | | | | |
+| S11 destroyed | | x | | | | | | x | | x | X | | (x) | | | | (x) | | | |
+| S12 held | | x | x | | | | | | | | | X | | | | | (x) | | | |
+| S13 complete | | x | | | x | | | x | x | | x | | X | | | | | | | |
+| S14 by the source | | x | | | | x | x | x | | | x | | | X | | | | | | |
+| S15 no hidden content | | | | x | | | | | | x | x | | x | | X | | | | | |
+| S16 log and keys | | x | | | x | | | x | | x | x | | | | | X | | | | |
+| S17 made again | | x | | | x | | | x | x | x | x | | x | | | x | X | | | |
+| S18 events by the bytes | | x | | | | | | | | | | | | | | | x | X | | |
+| S19 same text | | x | | | | x | | x | | | x | | | | | | | x | X | |
+| S20 candidate | | | x | | | | | x | | | x | | | x | | | | | x | X |
 
 The marks above the diagonal are the two couplings of FR4. S11 and S13: a destruction
 waits until an export with content has all its files. S11 and S12 with S17: a store that
@@ -305,6 +315,18 @@ hold that was set since.
   record explains stops it, unless a killed writer left it.
 - **S18 and S17.** No export has the column with the digests. The restore fills it from
   the records, because it adds them with the same function as a run (`_insert`).
+- **S19 and S6.** The id of an Edge has the two Versions and the rule. So the store
+  leaves out one that it has, and an Edge that a person withdrew is not written again.
+  Two programs that call `Texts.update` at the same time can choose two files with the
+  same text, and then a copy has two Edges.
+- **S19 and S18.** No Edge is written if a Version outside the mailboxes has the same
+  bytes: S18 finds the send of that file already.
+- **S19, S20 and S11.** The texts are in memory only. The next `Texts.update` removes
+  that of a destroyed content. Before that, `Texts.candidates` asks S11 whether the
+  content of a file is still there. The Edge stays, and its evidence says how many values
+  or paragraphs the file had.
+- **S20 and S3.** The date of a message can be in the future. The time of a send is then
+  that of S3.
 
 - **The column S2** is the widest one here. While a store has the lock, nothing that
   it read can change: a name that a record refers to, an id that exists, a label, the
@@ -385,6 +407,8 @@ one.
 | DP2 | For sent mail: someone reads `left_out` after each run. | Nobody knows of the files that went out in encrypted mail or in a message that could not be read. |
 | S7 | Each thing that a connector finds fits the types of records. | The run fails, and so does the next one. What comes after it is never read. |
 | S14 | The app gives the principals of the person who logs in, as each source names them. A connector that gives access lists gives a version again when a list changes, or gives all of them at the end of each run. The lists that a person writes for a folder say who can open its files. A run takes less time than the maximum age. The clock of the database is right. No software but `Reader` uses the role of the readers, and the owner gives this role nothing more. No address of a mailbox is given to another person. | A person sees a Document that they cannot see in the source, or misses one that they can see. |
+| S19, S20 | The runs keep the Office files of the folders and of the sent mail (`keeps`), and `Texts.update` is called after each run. | A sent copy has no file, or only a candidate with the same name. |
+| S20 | A person looks at the candidate before they say that it is the file. | A file from the same template, such as the invoice of another month, is recorded as the one that was sent. |
 | S10, E6 | The disk keeps what it was told to flush. | After a power loss, a record can be there without its content, or an export without all of its files. |
 
 ## Open points

@@ -126,7 +126,7 @@ def test_the_golden_bag_without_its_content(tmp_path):
 def test_every_export_that_a_cell_writes(seed, tmp_path):
     rng = random.Random(seed)
     (tmp_path / "new").mkdir()
-    for last in history(tmp_path / "old", seed):
+    for last in history(tmp_path / "old", seed, is_discreet=True):
         before = [tmp_path / "new" / export.id for export in last.series[:-1]]
         previous = Series(before) if before else None
         path = tmp_path / "new" / last.id
@@ -149,9 +149,9 @@ def has_grown(export) -> bool:
 
 def test_histories_have_what_the_test_above_needs(tmp_path):
     grown = empty = omitted = forced = later = raised = lowered = 0
-    filled = filled_later = back = 0
+    filled = filled_later = back = silent = 0
     for seed in range(40):
-        for last in history(tmp_path / str(seed), seed):
+        for last in history(tmp_path / str(seed), seed, is_discreet=True):
             if len(last.series) > 1:
                 back += last.series[-2].created > last.created
             if "filter" in last.manifest["scope"]:
@@ -165,6 +165,9 @@ def test_histories_have_what_the_test_above_needs(tmp_path):
 
                 # Records that the filter would leave out, and that a rule keeps.
                 forced += not all(map(now, last.records))
+                # Claims that the filter keeps, and that name a record it leaves out.
+                claims = [r for r in covered if r["type"] in ("edge", "decision")]
+                silent += any(now(r) and r not in last.records for r in claims)
                 later += len(last.series) > 1
                 # Records whose relabels change what the filter answers.
                 new = [r for r in last.cell_records if r["id"] not in before(last)]
@@ -173,7 +176,7 @@ def test_histories_have_what_the_test_above_needs(tmp_path):
                 continue
             empty += bool(last.empty)
             grown += has_grown(last)
-    assert min(grown, empty, omitted, forced, later, raised, lowered) > 5
+    assert min(grown, empty, omitted, forced, later, raised, lowered, silent) > 5
     assert min(filled, back) > 5 and filled_later > 2
 
 
@@ -1432,7 +1435,6 @@ def test_a_filter_leaves_records_out(cell, tmp_path):
         cell.event(cell.person_1, kept, RESTRICTED),
         cell.event(cell.person_1, secret),
     ]
-    edge = cell.edge(kept, left_out)
     asked = []
 
     def keeps(record, labels):
@@ -1446,12 +1448,12 @@ def test_a_filter_leaves_records_out(cell, tmp_path):
     assert sorted(asked) == sorted(cell.records)
     gone = {secret["id"], under_secret["id"], left_out["id"], events[1]["id"]}
     assert ids(export) == set(cell.records) - gone
-    # A record that is held can name one that was left out.
-    assert {events[2]["id"], edge["id"]} <= ids(export)
+    # An Event that is held can name a record that was left out.
+    assert events[2]["id"] in ids(export)
     assert tree_lines(export) == [(3, 1), (4, 1), (6, 1), (8, 1)]
     manifest = export.manifest
     assert manifest.scope.filter.description == "the restricted"
-    assert (manifest.tree.base, manifest.tree.size) == (0, 11)
+    assert (manifest.tree.base, manifest.tree.size) == (0, 10)
     assert manifest.tree.root == tree_root(list(map(leaf_hash, cell.records.values())))
     info = (export.path / "bag-info.txt").read_text()
     assert "Mekoria-Export-Scope: full, metadata-only, filtered\n" in info
@@ -1492,24 +1494,26 @@ def test_a_filter_is_asked_with_the_effective_labels(cell, tmp_path):
         assert asked[twice["id"]] == {"confidentiality": "internal", "x-b": 2}
         assert asked[last["id"]] == RESTRICTED
         assert asked[hidden["id"]] == RESTRICTED
-        assert ids(export) == set(cell.records) - {raised["id"], hidden["id"]}
-        # An Event that hides a record is held if the filter keeps it, and it names
-        # the record.
-        held = [to_raised, to_lowered, last, of_event, to_hidden]
-        assert {event["id"] for event in held} <= ids(export)
-        assert tree_lines(export) == [(3, 1), (12, 1)]
+        # The filter keeps the Events that hide the two, which would name them.
+        gone = {one["id"] for one in (raised, hidden, to_raised, to_hidden)}
+        assert ids(export) == set(cell.records) - gone
+        assert {event["id"] for event in (to_lowered, last, of_event)} <= ids(export)
+        assert tree_lines(export) == [(3, 1), (6, 1), (12, 2)]
         series = Series([export.path])
         for record in series.records():
             assert series.labels(record).to_dict() == asked[record.id]
     # A later export also has the hashes of what the one before covers.
     cell.clock += DAY
     late = cell.version(cell.quote, "4", b"four")
-    to_late = cell.relabel(cell.person_1, late, RESTRICTED)
+    cell.relabel(cell.person_1, late, RESTRICTED)
+    # The target of this one is not among the records of the later export.
+    cell.relabel(cell.person_1, raised, {"x-a": 2})
+    shown = cell.event(cell.person_1, twice)
     options["previous"] = series
     second = cell.send(tmp_path / "later", since(cell, export), **options)
     assert asked[late["id"]] == RESTRICTED
-    assert ids(second) == {to_late["id"]}
-    assert tree_lines(second) == [(0, 8), (8, 4), (12, 2), (14, 1)]
+    assert ids(second) == {shown["id"]}
+    assert tree_lines(second) == [(0, 8), (8, 4), (12, 2), (14, 2), (16, 1)]
     paths = [export.path, second.path, cell.export().path]
     assert validate(paths).result == "valid"
 
@@ -1585,12 +1589,8 @@ def test_a_record_is_left_out_with_its_parent(cell, tmp_path):
     version = cell.version(document, "1", b"one")
     relabeled = cell.relabel(cell.person_1, version, {"x-a": 1})
     first = cell.send(tmp_path / "0", content=None, filter=PUBLIC)
-    assert ids(first) == set(cell.records) - {
-        source["id"],
-        document["id"],
-        version["id"],
-    }
-    assert relabeled["id"] in ids(first)
+    gone = {one["id"] for one in (source, document, version, relabeled)}
+    assert ids(first) == set(cell.records) - gone
     # A later Version of a Document that was left out stays out, and what targets it.
     cell.clock += DAY
     later = cell.version(document, "2", b"two")
@@ -1602,6 +1602,125 @@ def test_a_record_is_left_out_with_its_parent(cell, tmp_path):
     assert ids(second) == set()
     assert tree_lines(second) == [(0, 4), (4, 2), (6, 1), (7, 1), (8, 1)]
     assert validate([first.path, second.path]).result == "valid"
+
+
+def test_a_tombstone_is_left_out_with_its_target(cell, tmp_path):
+    """The id of a Version is made from the path of its file, so a reader could test a
+    guess at the path."""
+    shown, secret, early = (
+        cell.version(cell.quote, name, name.encode(), labels=labels)
+        for name, labels in (("1", None), ("2", RESTRICTED), ("3", RESTRICTED))
+    )
+    # The Person who destroyed a content can be left out, and the Tombstone is held.
+    person = {
+        "display_name": "secret",
+        "identifiers": [{"scheme": "email", "value": "secret@example.com"}],
+        "source_id": cell.quote["source_id"],
+    }
+    id = cell.uuid5(person["source_id"], "person:email:secret@example.com")
+    hidden = cell.write("person", id, labels=RESTRICTED, **person)
+    graves = [cell.destroy(hidden, one) for one in (shown, secret)]
+    first = cell.send(tmp_path / "0", content=None, filter=PUBLIC)
+    gone = {one["id"] for one in (secret, early, hidden, graves[1])}
+    assert ids(first) == set(cell.records) - gone
+    # The second one is held although the filter leaves it out: its target is there.
+    cell.clock += DAY
+    cell.destroy(cell.person_1, early)
+    held = cell.destroy(
+        cell.person_1, shown, method="content_purged", labels=RESTRICTED
+    )
+    second = cell.send(
+        tmp_path / "1",
+        since(cell, first),
+        content=None,
+        previous=Series([first.path]),
+        filter=PUBLIC,
+    )
+    assert ids(second) == {held["id"]}
+    paths = [first.path, second.path, cell.export().path]
+    assert validate(paths).result == "valid"
+
+
+def test_an_edge_is_held_only_with_every_record_that_it_names(cell, tmp_path):
+    """So is a Decision. The id of a hidden file is made from its path."""
+    ends = [cell.version(cell.quote, name, name.encode()) for name in ("1", "2")]
+    secret = cell.version(cell.quote, "3", b"3", labels=RESTRICTED)
+    shown = cell.person_1
+    boss = cell.person(cell.source_1, "boss@example.com")
+    cell.records[boss["id"]]["labels"] = RESTRICTED
+    approval = cell.event(shown, ends[0])
+    to_boss = cell.event(shown, ends[0], action="sent_external", to=[boss])
+
+    def edge(subject, target, person, *evidence) -> dict:
+        return cell.write(
+            "edge",
+            cell.uuid7(),
+            relation="derived_from",
+            subject_id=subject["id"],
+            object_id=target["id"],
+            evidence=[
+                {"description": "a"},
+                *({"record_id": e["id"]} for e in evidence),
+            ],
+            decided_by={"kind": "person", "person_id": person["id"]},
+        )
+
+    decision = cell.decision
+
+    def inferred(subject, *evidence) -> dict:
+        one = decision(subject, shown)
+        items = [{"record_id": e["id"]} for e in evidence]
+        reason = {"kind": "inferred", "text": "a", "confidence": "low"}
+        one["reason"] = reason | {"evidence": items}
+        return one
+
+    held = [
+        *(edge(*ends, shown), edge(*ends, shown, approval, ends[1])),
+        *(decision(approval, shown), inferred(ends[0], ends[1])),
+    ]
+    held.append(inferred(ends[0], held[0]))
+    gone = [
+        *(edge(ends[0], secret, shown), edge(secret, ends[0], shown)),
+        *(edge(*ends, boss), edge(*ends, shown, approval, secret)),
+        *(edge(*ends, shown, to_boss), edge(*ends, shown)),
+        *(decision(secret, shown), decision(ends[0], boss), decision(to_boss, shown)),
+        *(inferred(ends[0], ends[1], secret), decision(ends[0], shown)),
+    ]
+    # The filter still decides on those that name nothing hidden.
+    gone[5]["labels"] = gone[10]["labels"] = RESTRICTED
+    # What names one of them goes with it, one step after the other.
+    gone.append(inferred(ends[0], approval, gone[0]))
+    gone.append(cell.relabel(shown, gone[0], {"withdrawn": True}))
+    gone.append(decision(gone[-1], shown))
+    held.append(cell.relabel(shown, held[0], {"withdrawn": True}, labels=RESTRICTED))
+    held.append(decision(held[-1], shown))
+    without = {one["id"] for one in [secret, boss, to_boss, *gone]}
+    for seed in range(5):
+        records = cell.all()
+        random.Random(seed).shuffle(records)
+        path = tmp_path / str(seed)
+        first = cell.send(path, records, content=None, filter=PUBLIC)
+        assert {one["id"] for one in held} <= ids(first)
+        assert ids(first) == set(cell.records) - without
+
+    # A later export does not name them either, whatever its filter answers.
+    cell.clock += DAY
+    everything = RecordFilter(PUBLIC.description, lambda record, labels: True)
+    edge(ends[1], secret, shown)
+    cell.relabel(shown, gone[1], {"withdrawn": True})
+    inferred(ends[0], gone[0])
+    late = [edge(*ends, shown, held[1]), cell.relabel(shown, held[1], {"x-a": 1})]
+    late.append(inferred(ends[1], late[0]))
+    second = cell.send(
+        tmp_path / "later",
+        since(cell, first),
+        content=None,
+        previous=Series([first.path]),
+        filter=everything,
+    )
+    assert ids(second) == {one["id"] for one in late}
+    paths = [first.path, second.path, cell.export().path]
+    assert validate(paths).result == "valid"
 
 
 def test_no_reader_can_test_the_address_of_a_recipient_who_is_left_out(cell, tmp_path):
@@ -1627,13 +1746,10 @@ def test_no_reader_can_test_the_address_of_a_recipient_who_is_left_out(cell, tmp
     for labels in (None, RESTRICTED):
         held.append(cell.relabel(cell.person_1, version, {"x-a": 1}, labels=labels))
         cell.records[held[-1]["id"]]["recipients"] = [secret["id"]]
-    # Without their target, the filter and their recipients decide.
-    for people, some in (([shown], held), ([shown, secret], gone)):
-        some.append(cell.relabel(cell.person_1, gone[0], {"x-a": 1}))
-        cell.records[some[-1]["id"]]["recipients"] = [one["id"] for one in people]
-    # The target of this one is held after the two of them were looked at.
-    held.append(cell.relabel(cell.person_1, held[0], {"x-a": 1}))
-    cell.records[held[-1]["id"]]["recipients"] = [shown["id"]]
+    # Without their target, these are left out, also if they name nobody hidden.
+    for people in ([shown], [shown, secret]):
+        gone.append(cell.relabel(cell.person_1, gone[0], {"x-a": 1}))
+        cell.records[gone[-1]["id"]]["recipients"] = [one["id"] for one in people]
     for seed in range(5):
         records = cell.all()
         random.Random(seed).shuffle(records)
@@ -1745,6 +1861,12 @@ def test_records_that_make_no_filtered_export(filled, tmp_path):
         (changed(records, Document, 1, cell_id=UUID_V7), ValueError, "its cell_id"),
         (changed(records, Document, 1, native_id=""), ValueError, "native_id"),
         ([*records, secret.to_dict()], TypeError, "a dict is not a record"),
+        # The third record, a Document, comes before the first, its Source.
+        (
+            renumbered([records[2], *records[:2], *records[3:]]),
+            ValueError,
+            f"^document .*: it names {records[0].id}, which does not come before it$",
+        ),
     ):
         for check in (True, False):
             options = {"content": None, "filter": PUBLIC, "check": check}

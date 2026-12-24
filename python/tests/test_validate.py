@@ -103,10 +103,11 @@ FILE_NAMES = [
 ]
 
 
-def history(directory, seed: int):
+def history(directory, seed: int, *, is_discreet: bool = False):
     """Return the exports of a cell that did random things by the rules."""
     rng = random.Random(seed)
     cell = HonestCell(directory, seed)
+    cell.is_discreet = is_discreet
     source = cell.source()
     people = [cell.person(source, f"{name}@example.com") for name in "ab"]
     documents, versions, contents, edges, destroyed = [], [], [], [], set()

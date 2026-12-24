@@ -240,6 +240,21 @@ class Reader:
             ).fetchall()
 
     @_closing
+    def visible(self, principals: Iterable[Principal], ids: Iterable[str]) -> set[str]:
+        """Return those of some ids that are the id of a record that a person may see.
+
+        An id that is left out can be that of a hidden record or of none. PostgreSQL
+        looks at the access list of each record, which takes about 60 microseconds, so
+        ask for the Documents and not for all their Versions.
+        """
+        wanted = [UUID(id) for id in ids]
+        with self._as(principals):
+            rows = self._connection.execute(
+                "SELECT id FROM mekoria.record WHERE id = ANY(%s)", [wanted]
+            ).fetchall()
+        return {str(id) for [id] in rows}
+
+    @_closing
     def read_content(self, principals: Iterable[Principal], version_id: str) -> bytes:
         """Return the content of a Version that a person may see, after a check of its
         digest.

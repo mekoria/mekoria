@@ -60,6 +60,9 @@ class HonestCell:
         self.until: dict[str, int] = {}
         """The delete_after of each retention policy that has one."""
         self.content: dict[str, bytes] = {}
+        self.is_discreet = False
+        """Whether its filtered exports leave out what `mekoria.export` leaves out, and
+        not only what the spec asks for."""
 
     def uuid7(self) -> str:
         value = self.random.getrandbits(128)
@@ -275,11 +278,21 @@ class HonestCell:
         )
 
     def is_orphan(self, record: dict, held: set[str]) -> bool:
-        """Tell whether a filter that kept the record would leave out its parent."""
+        """Tell whether a filter that kept the record would leave out its parent, or
+        for a discreet cell, a record that it may not name then."""
         parent = {"version": "document_id", "document": "source_id"}
         name = parent.get(record["type"])
         if record.get("action") == "embedded":
             name = "target_id"
+        changes = record["type"] == "tombstone" or record.get("action") == "relabeled"
+        if self.is_discreet and changes:
+            name = "target_id"
+        if self.is_discreet and record["type"] in ("edge", "decision"):
+            parts = [record, record.get("decided_by", {}), record.get("reason", {})]
+            parts += [item for part in parts for item in part.get("evidence", [])]
+            names = "subject_id", "object_id", "person_id", "stated_by", "record_id"
+            named = {part[name] for part in parts for name in names if name in part}
+            return not named <= held
         return name is not None and record[name] not in held
 
     def renumber(self) -> None:

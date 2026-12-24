@@ -10,7 +10,8 @@ them. A cell that keeps no content can move if the older version writes exports 
 0.2: export it there, and [restore](#restore-a-cell) it here. A cell that keeps content
 cannot move. The connector for a folder does not read who can open a file. A reader sees
 the files by the lists that you [give for each folder](../python/#write-a-connector).
-The triage core, the policy checks and the verification of update signatures are not
+Of the triage, the store finds the [file behind a sent copy](#the-file-behind-a-sent-copy),
+and asks nobody yet. The policy checks and the verification of update signatures are not
 implemented.
 
 ## Use
@@ -76,12 +77,16 @@ with Store("dbname=mekoria user=app") as store:
   the same filter to each export of the directory. A record that one export left out
   stays out of the series, also if its labels change later. Each Tombstone and each
   `relabeled` or `embedded` Event about a record of the series is in the series too,
-  also if the filter does not keep it (spec [6.3](../spec/spec.md#63-scope)). An Event
-  with `recipients` is left out if one of them is not in the series, also if the filter
-  keeps it ([0008](../docs/decisions/0008-sent-mail.md)). If the next export would hold
-  the content of a Version, and the filter leaves out the Version, its Document or its
-  Source by then, `export` refuses: start a new series in another directory. A Version
-  does not get the labels of its Document (spec
+  also if the filter does not keep it (spec [6.3](../spec/spec.md#63-scope)). Four
+  kinds of records are left out, also if the filter keeps them: an Event with
+  `recipients` if one of them is not in the series
+  ([0008](../docs/decisions/0008-sent-mail.md)), an Edge or a Decision if one of the
+  records that it names is not there, and a `relabeled` Event or a Tombstone if its
+  target is not ([0009](../docs/decisions/0009-equal-text.md)). An export can still
+  [name a Source or a Person](../python/README.md#leave-records-out) that it leaves out.
+  If the next export would hold the content of a Version, and the filter leaves out the
+  Version, its Document or its Source by then, `export` refuses: start a new series in
+  another directory. A Version does not get the labels of its Document (spec
   [3.4](../spec/spec.md#34-labels)). So if a Document of the series is restricted
   later, the series still gets the record of each new Version of it, if the store does
   not keep the content. To leave that out too, relabel the Version before the next
@@ -218,6 +223,128 @@ with Reader(
   role reads the key of a content only with its Version. The program that reads has
   the master key and the directory of the content, and with them it can read every
   content: row-level security limits the role, not the program.
+- `visible` tells which of some ids are those of records that the person may see.
+
+### The file behind a sent copy
+
+A file that was sent often has other bytes than the file in the folder: someone saved it
+again, changed a cell, or made a PDF of it. `Texts` finds the file that it was made from.
+It needs a store with [content](#content), and reads only the files that the store keeps.
+
+In this example, `store` and `reader` are open, and both have the content. `files` is the
+connector for a folder with its [access lists](../python/README.md#write-a-connector), and
+`mail` the one for [sent mail](../python/README.md#read-sent-mail):
+
+```python
+from mekoria import ids
+from mekoria.labels import Relabels
+from mekoria_core import Principal, Texts
+
+for connector in (files, mail):
+    store.run(connector, keeps=lambda one: one.filename.endswith((".xlsx", ".docx")))
+
+texts = Texts(store)
+reading = texts.update()
+print(len(reading.written), reading.skipped)
+
+share = ids.source_id(store.cell_id, "fs", "sales-share")
+mailbox = ids.source_id(store.cell_id, "imap", "tanaka@example.co.jp")
+tanaka = [
+    Principal(share, "group", "sales"),
+    Principal(mailbox, "user", "tanaka@example.co.jp"),
+]
+records = list(reader.records(tanaka))
+relabels = Relabels()
+for record in records:
+    relabels.add(record)
+sends = [
+    record
+    for record in records
+    if record.type == "event" and record.action == "sent_external"
+    if not relabels.labels(record).withdrawn
+]
+for id, candidate in texts.candidates(reader, tanaka, sends).items():
+    print(id, candidate.version_id, candidate.rule, candidate.similarity)
+```
+
+- `update` reads the text of each `.xlsx` and `.docx` that is new, and forgets what was
+  destroyed. Call it after each run. A **sent copy** is a Version in a mailbox. If it has
+  the same text as a Version elsewhere, `update` writes a `near_duplicate_of` Edge
+  between the two, with the rule `equal-text`. It writes one for each sent copy, and none
+  if a Version elsewhere has the same bytes. If someone withdraws the Edge, it does not
+  write it again. If two programs call `update` at the same time, a sent copy can get two
+  Edges, with two files that both have its text.
+- **Two texts are the same** if each cell with a value has the same sheet, place and
+  value, or if the paragraphs are the same, in the same order and in the same cells of
+  the tables. Struck-out words and the answers in form controls and form fields have to
+  be the same too. `5` and `5.0` are one value.
+- **A content control of Word can show data from another part of the file.** If a
+  document has such a control, three more things have to be the same: which data each
+  control shows and the choices of its lists, all such data, and the properties of the
+  file, such as its title. So two files that look the same can differ here.
+- Not compared: a formula that has a saved value, merged cells and hidden rows or sheets
+  of a workbook, charts, shapes, text boxes, images, comments, headers, footers,
+  footnotes and endnotes, where a page begins, list numbers, the readings over Japanese
+  text, and what Word marks as deleted. Also no format but struck-out words: `10²` with a
+  raised `2` is `102`. Excel 2007 saves form controls as shapes, so their answers do not
+  count. The module `mekoria_core.office` has the whole list.
+- `candidates` writes nothing. For each sent copy, it returns the file that is most likely
+  the right one. A person has to say whether it is. It also answers for a send that needs
+  no question, because a file has the same bytes or an Edge says what the file is.
+  - `equal-text` is a file with the same text. If there are several, it is the last one
+    that was saved before the send.
+  - `near-text` compares the values or the paragraphs, if no file has the same text. What
+    nearly all of the 20 nearest files have is their template, and does not count. If the
+    person can read no other file that has a fifth of the values of the copy, the two
+    texts have to be nearer to each other. If all of the nearest files have everything
+    that the copy shares with any of them, there is no candidate.
+  - `same-name` is for a copy with no text that the store can read, such as a PDF. It
+    looks for an `.xlsx`, `.xls`, `.docx` or `.doc` with the same filename without the
+    ending. If two of these differ, there is no candidate.
+  - `similarity` is the share of the different values or paragraphs that both files have.
+  - For `near-text`, the nearest Document comes first, and then its version from before
+    the send. `was_saved_before` is False if none of its versions from before is near
+    enough. For `equal-text`, it is False if no file with the same text was saved before
+    the send. An earlier version can still be nearly the same. The candidate is a later
+    one in both cases.
+- **A candidate is worked out only from the files that the person can read.** So neither a
+  candidate nor a missing one tells of another file. An Edge of `equal-text` comes from
+  all files of the cell: do not show it to a person who may not see both.
+- **If the right file is not there, the candidate can be a wrong one,** such as the
+  invoice of the next month to the same customer. If the person can read only a few
+  files, it can also be one that has only the template of the copy.
+- **The right file can be there and still be missed:**
+  - A list that grows and is saved under a new name each week. All of the nearest files
+    have what the copy has, if no value such as a date tells them apart.
+  - A copy that is only a small part of its file, such as one sheet of many.
+  - A file whose values are all in a second file too, such as a large workbook, if the
+    person can read few or no others that are near.
+  - A file with thousands of values that many others have too, and only a few of its
+    own. The nearest files are found by a sample of 512 values.
+- `skipped` has the files that could not be read, with the reason. Only a new `Texts`
+  tries to read them again.
+  - `damaged`: the file is not as Excel or Word writes it, or its content in the store is
+    damaged or gone.
+  - `too large`: a file can have 100 MB, 64 MB of XML, 1,000,000 cells with a value or
+    paragraphs, and 20,000,000 characters in them. The module `mekoria_core.office` has
+    the other limits. They are far above what a normal file has.
+  - `unsupported`: a file with an ActiveX control, or a document of Word that has another
+    file as a part of its text.
+  - `unreadable`: the system refused to read the content, such as for a missing
+    permission.
+- A text with over 100,000 different values, or over 2,000,000 characters in them, is
+  compared only for equality. If no file has the same text, `candidates` goes by the name,
+  as for a PDF.
+- The text of a `.xls`, a `.doc`, a PDF, a scan, a file in an archive or a file with a
+  password is not read, and `skipped` does not list these.
+- The texts are only in memory, so the first `update` after a start reads every file that
+  the cell keeps. On a laptop, this takes about 18 ms for each workbook with 5,000 cells,
+  which is 3 minutes for 10,000 of them. If there are 1,500, `candidates` then takes about
+  0.5 seconds for one sent copy. For 20, it takes 3 seconds if they are near the same
+  files, and about 8 if not. If there are 10,000 files, each call takes up to a second
+  longer.
+
+[Decision 0009](../docs/decisions/0009-equal-text.md) has the reasons.
 
 ### The directories and their backup
 

@@ -4,7 +4,14 @@ import hashlib
 import json
 import os
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from io import BytesIO
@@ -35,7 +42,9 @@ from mekoria.export.series import Series
 from mekoria.ids import uuid7
 from mekoria.labels import Relabels
 from mekoria.models import (
+    Decision,
     Document,
+    Edge,
     Embedded,
     Event,
     Labels,
@@ -46,6 +55,7 @@ from mekoria.models import (
     record_from_dict,
     short_message,
 )
+from mekoria.rules import references
 from mekoria.schema import RECORD_TYPES, SPEC_VERSION, context
 from mekoria.tree import EMPTY_ROOT, Piece, Stack, leaf_hash, missing_nodes, to_text
 from mekoria.validate import Report, validate
@@ -149,11 +159,15 @@ def write_export(
     its Document is not in the series, a Document if its Source is not, and an
     `embedded` Event if its target is not. A `relabeled` or an `embedded` Event or
     a Tombstone is kept if its target is in the series, and with content, so are the
-    bytes that the `embedded` Event names: filter cannot leave them out. A third rule
-    is of this writer: an Event that is not kept for its target is left out if one of
-    its recipients is not in the series. Its reader could test a guess at the address
-    of that Person, because the id is made from it (section 6.4). A filtered export
-    keeps all the records in memory. Every export of a series has a filter or none has.
+    bytes that the `embedded` Event names: filter cannot leave them out. Three more
+    rules are of this writer, because an id can confirm a guess at what a record that
+    is left out says (section 6.4). A `relabeled` Event or a Tombstone is left out if
+    its target is not in the series, another Event if one of its recipients is not, and
+    an Edge or a Decision if any record that it names is not. These rules do not look at
+    the `actor_id` of a record, at the target of another Event, at the `source_id` of a
+    Person or an Event, and at the Persons in the `access` of a Version: filter has to
+    leave out such a record if it must not name them. A filtered export keeps all the
+    records in memory. Every export of a series has a filter or none has.
 
     The export is validated with those of previous before it gets its name, which
     reads all of them, content included, and keeps all their records in memory:
@@ -514,69 +528,64 @@ class _Records:
 
 
 def _choose(
-    records: Iterable[Record], filter: RecordFilter, held: set[str], relabels: Relabels
+    records: Sequence[Record], filter: RecordFilter, held: set[str], relabels: Relabels
 ) -> list[Record]:
     """Return the records that a filtered export holds (section 6.3).
 
-    held has the ids of the records in the earlier exports of the series.
+    held has the ids of the records in the earlier exports of the series, and gets
+    those of this one.
     """
     chosen: list[Record] = []
-    waiting: dict[str, list[Record]] = {}
-    """The records that the export holds if it holds the record with an id."""
-    naming: list[Event] = []
-    """The Events that the filter keeps and that name recipients."""
-    given: set[str] = set()
-
-    def hold(record: Record) -> None:
-        found = [record]
-        while found:
-            one = found.pop()
-            if one.id in held:
-                continue
-            chosen.append(one)
-            held.add(one.id)
-            found.extend(waiting.pop(one.id, ()))
-
-    for record in records:
+    later = {record.id for record in records}
+    """The ids of the records that the loop has not reached."""
+    # A record names only records that come before it (section 3.5). So when the loop
+    # reaches a record, it knows which of those the series holds.
+    for record in sorted(records, key=lambda one: one.seq):
         name = f"{record.type} {record.id}"
         # The validator cannot see this in the records that are left out.
-        if record.id in given or record.id in held:
+        if record.id not in later or record.id in held:
             raise ValueError(f"{name}: another record has its id")
-        given.add(record.id)
+        later.remove(record.id)
         is_kept = filter.keeps(record, relabels.labels(record))
         if not isinstance(is_kept, bool):
             answer = type(is_kept).__name__
             raise TypeError(f"{name}: the filter gave a {answer}, not True or False")
-        # The id of a record that decides in place of the filter's answer.
-        needs = None
-        if isinstance(record, Version) and is_kept:
-            needs = record.document_id
-        elif isinstance(record, Document) and is_kept:
-            needs = record.source_id
-        elif isinstance(record, Tombstone) and not is_kept:
-            needs = record.target_id
-        elif isinstance(record, Event) and record.changes and not is_kept:
-            needs = record.target_id
-        elif isinstance(record, Event) and record.content:
-            # Both rules are for this one: the filter's answer has no effect.
-            needs = record.target_id
-        elif isinstance(record, Event) and record.recipients:
-            if is_kept:
-                naming.append(record)
-            if not record.changes:
-                continue
-            # With its target it is held, whoever it names.
-            needs = record.target_id
-        if needs in held or (needs is None and is_kept):
-            hold(record)
-        elif needs is not None:
-            waiting.setdefault(needs, []).append(record)
-    # Only now, since a Person can come after an Event that names them.
-    for event in naming:
-        if held.issuperset(event.recipients or ()):
-            # It does nothing for a relabeled Event that is held with its target.
-            hold(event)
+        needs = _needs(record, is_kept=is_kept)
+        if needs is None:
+            continue
+        if wrong := later.intersection(needs):
+            message = f"it names {min(wrong)}, which does not come before it"
+            raise ValueError(f"{name}: {message}")
+        if held.issuperset(needs):
+            chosen.append(record)
+            held.add(record.id)
     return chosen
+
+
+def _needs(record: Record, *, is_kept: bool) -> Collection[str] | None:
+    """Return the ids of the records that the series must hold, so that the export holds
+    this one. None means that the export leaves it out in any case.
+
+    is_kept is what the filter answered.
+    """
+    match record:
+        # The filter's answer has no effect on these two: with their target, the reader
+        # needs them, and without it, they would tell of a record that is hidden.
+        case Event() if record.changes or record.content:
+            return (record.target_id,)
+        case Tombstone():
+            return (record.target_id,)
+        case _ if not is_kept:
+            return None
+        case Version():
+            return (record.document_id,)
+        case Document():
+            return (record.source_id,)
+        case Event():
+            return record.recipients or ()
+        case Edge() | Decision():
+            return {target for _, target in references(record.to_dict())}
+    return ()
 
 
 def _blocks_before(document: str, earlier: Sequence[Export]) -> list[_Block]:

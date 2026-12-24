@@ -63,10 +63,10 @@ def test_a_filtered_series(store, tmp_path):
     assert added.manifest.scope.filter.description == OPEN.description
     everything = {record.id for record in first + later}
     secret_four = ids.version_id(FILE.id, "4")
-    # Version 2 was left out, and stays out of the series. Version 3 is in it, and so
-    # are the Events that relabel the two.
-    assert held(directory) == everything - {secret, secret_four}
-    assert other in held(directory)
+    # Version 2 was left out, and stays out of the series, and so does the Event that
+    # relabels it. Version 3 is in it with its Event.
+    assert held(directory) == everything - {secret, later[1].id, secret_four}
+    assert {other, later[0].id} <= held(directory)
 
 
 def test_the_filter_of_a_series(store, tmp_path):

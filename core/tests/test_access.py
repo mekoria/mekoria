@@ -715,6 +715,19 @@ def test_the_records_come_in_pages(store, reader, monkeypatch):
         next(reader.records(ALICE, start=-1))
 
 
+def test_which_of_some_ids_a_person_sees(store, reader):
+    connector = Fixed()
+    connector.found = [given("a.txt", "alice"), given("b.txt", "bob")]
+    store.run(connector)
+    mine = {document_of("a.txt"), version_of("a.txt")}
+    theirs = {document_of("b.txt"), version_of("b.txt")}
+    asked = [*mine, *theirs, SOURCE, ids.uuid7()]
+
+    assert reader.visible(ALICE, asked) == mine
+    assert reader.visible(BOB, iter(asked)) == theirs
+    assert reader.visible([], asked) == reader.visible(ALICE, []) == set()
+
+
 def test_the_principals_end_with_each_read(store, reader):
     connector = Fixed()
     connector.found = [given("a.txt", "alice")]
