@@ -58,13 +58,15 @@ class Office:
         who: tuple[str, ...] = ("alice",),
         is_kept: bool = True,
     ) -> str:
-        """Save a file in the folder, and return the id of its Version."""
+        """Save a file at a path, and return the id of its Version."""
+        [folder, _, filename] = name.rpartition("/")
         return self._run(
             Fixed(),
             is_kept,
             name,
             version=str(on),
-            filename=name.rpartition("/")[2],
+            location=f"/{folder}",
+            filename=filename,
             occurred_at=day(on),
             content=data,
             who=who,
@@ -77,10 +79,12 @@ class Office:
         on: int = 9,
         *,
         owner: str = "alice",
+        who: tuple[str, ...] = (),
         is_kept: bool = True,
         date: str | None = None,
     ) -> Event:
-        """Send a file outside, and return the Event."""
+        """Send a file outside, and return the Event. who can read the message, or if
+        nobody is named, only its owner."""
         date = date or day(on)
         event = FoundEvent(
             action="sent_external",
@@ -98,7 +102,7 @@ class Office:
             occurred_at=date,
             content=data,
             events=(event,),
-            who=(owner,),
+            who=who or (owner,),
         )
         [sent] = [one for one in self.store.events(id) if one.target_id == id]
         return sent

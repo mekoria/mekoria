@@ -15,8 +15,9 @@ about things that do not matter. An answer is a record, and a record is never de
 
 - "Was it made from this file?", if no file that the person can read is known to be the
   right one, and there is a candidate.
-- "Why did you send a new one?", if the file is known, another version of the same
-  Document was sent before, and nobody has stated a reason.
+- "Why did you send a new one?", if the file is known, another version of it was sent
+  before, and nobody has stated a reason. The other version is one of the same Document,
+  or a file whose name differs only in the version ([0011](0011-version-names.md)).
 
 They come for 14 days after the send, at most five at a time, the last send first.
 Several sends of the same bytes or the same text are one question.
@@ -57,19 +58,22 @@ version that they send.
 | no | The Edge `derived_from` that the rule of the candidate would write, and a `relabeled` Event of the person that withdraws it, both in one transaction. |
 | a reason | A Decision about the Event of the send, with the reason as the person stated it. |
 
+[0011](0011-version-names.md) has the answers about two files.
+
 The spec has no record for "this file was not made from that one". An Edge of the rule
 that is withdrawn at once says it, and its `id` is the same each time. So the cell finds
 it again, and two people who say no write one Edge. Nobody can read it as a valid claim
 between the two writes, because there is no moment between them.
 
-The statement of the Decision is always the same sentence. A filename in it would stay
-in a filtered export that leaves out the file.
+The statement of the Decision is always the same sentence. A filename in it, or that
+another version was sent before, would stay in a filtered export that leaves out that
+file.
 
 ## Considered options
 
 **A question about each new version in the folder.** It would ask whether v3 was made
-from v2. Most versions of a folder are never sent. A rule that reads the numbers and the
-dates in the names can answer many of these, so it has to come first.
+from v2. Most versions of a folder are never sent. [0011](0011-version-names.md) asks
+about two files only if both were sent.
 
 **A table with the open questions.** It would have to follow each new record, each
 access list and each destruction, and it would name files that the person can no longer
@@ -99,8 +103,9 @@ nobody stated for this send.
   here says that they were equal. Until the 14 days are over, a question about another
   file can come, and a question about a reason can go away.
 - The form of the answers cannot change for the cells that have some. A later version
-  has to read an Edge that is withdrawn, with the rules `equal-text`, `near-text` and
-  `same-name`, as a no. If one of these rules changes, it needs a new name.
+  has to read an Edge that is withdrawn, with the rules `equal-text`, `near-text`,
+  `same-name` and `version-name`, as a no. If one of these rules changes, it needs a new
+  name.
 - The store does not check who answered. The app gives the Person, and the principals.
 - A person who cannot read the right file can be asked about a wrong one.
 - If a file is changed after it was moved, and no version that the person can read has

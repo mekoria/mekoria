@@ -354,9 +354,11 @@ for id, candidate in texts.candidates(reader, tanaka, sends).items():
 ### Questions about what was sent
 
 Two things are in no file: which file a sent copy was made from, if none has the same
-text, and why another version was sent than before. `questions` works out what to ask a
-person about the files that were sent outside in the last 14 days. An answer becomes a
-record. This goes on with the example above, after `texts.update()`:
+text, and why another version was sent than before. That can be a version of the same
+file, or [a file of its own](#versions-that-are-files-of-their-own), such as
+`見積書_v3.xlsx` after `見積書_v2.xlsx`. `questions` works out what to ask a person about
+the files that were sent outside in the last 14 days. An answer becomes a record. This
+goes on with the example above, after `texts.update()`:
 
 ```python
 from mekoria_core import questions
@@ -364,8 +366,11 @@ from mekoria_core import questions
 person = ids.person_id(mailbox, "email", "tanaka@example.co.jp")
 skip = set()  # keep it for the next call, such as in a table of the app
 
-for one in questions(texts, reader, tanaka, skip=skip):
-    drafts = []
+for _ in range(5):  # people stop answering if there are many
+    found = questions(texts, reader, tanaka, skip=skip)
+    if not found:
+        break
+    one, drafts, answer = found[0], [], "yes"
     print("You sent", one.version.filename, one.event.occurred_at)
     if one.kind == "file":
         print("Was it made from this file?", one.file.filename, one.file.occurred_at)
@@ -375,16 +380,29 @@ for one in questions(texts, reader, tanaka, skip=skip):
         elif answer == "no":
             drafts = one.no(person)
     else:
-        print("Another version went out before:", one.earlier.occurred_at)
-        answer = input("Why did you send a new one? ")
-        if answer.strip():
-            drafts = one.because(answer, person)
+        other = one.earlier_file
+        print(
+            "Sent before it:", other.location, other.filename, one.earlier.occurred_at
+        )
+        if one.is_other_file:
+            print("The file that you sent now is in", one.file.location)
+            print("Are these two versions of one file?")
+            answer = input("yes, no, or nothing if you do not know: ")
+        if answer == "no":
+            drafts = one.different_files(person)
+        elif answer == "yes":
+            reason = input("Why did you send this one after that one? ")
+            if reason.strip():
+                drafts = one.because(reason, person)
     if drafts:
         store.append(drafts)
     else:
         skip.add(one.key)
 ```
 
+- **Call `questions` again after each answer,** because an answer can end other questions,
+  or bring one. So the example takes only the first one of each call. It ends after five,
+  because each call can return five others.
 - **"Was it made from this file?"** comes if the person can read no file that is known
   to be the right one, and there is a [candidate](#the-file-behind-a-sent-copy).
   - A file is known if it has the same bytes or the same text as the sent copy, or if a
@@ -402,9 +420,10 @@ for one in questions(texts, reader, tanaka, skip=skip):
     question about that one.
   - If a file was moved after the answer, so that nobody can read it at its old path, the
     answer counts for every Document that has a version with its bytes.
-- **"Why did you send a new one?"** comes if the file is known, another version of the
-  same Document was sent before, and no Decision has a reason that a person stated.
-  `because` returns this Decision. Its subject is the Event of the send.
+- **"Why did you send this one after that one?"** comes if the file is known, another
+  version of it was sent before, and no Decision has a reason that a person stated. If
+  versions of several Documents were sent before, the last send counts. `because` returns
+  this Decision. Its subject is the Event of the send.
   - Several Documents can have the same bytes, as after a copy of a file. If one of them
     has the filename of the sent copy without its ending, only that one counts. If both
     versions were sent under the same filename, all of them count: a folder can have a
@@ -436,20 +455,94 @@ for one in questions(texts, reader, tanaka, skip=skip):
 - **Keep the object of a question until its answer comes,** in memory or with `pickle`. A
   second call can return another version of the file or a later send under the same `key`,
   and the answer would be about something that the person never saw. If you look a question
-  up again by its `key`, compare `event.id` and `file.id` with what you showed.
-- One question takes one answer. If the connection was lost, give the drafts of `yes`,
-  `no` or `because` to `append` again: they keep their ids, so the answer is written once.
-  Another answer to the same object raises `ValueError`. If `append` refuses the drafts
-  with a `ValueError`, such as for the id of an unknown Person, call `questions` again.
+  up again by its `key`, compare `event.id` and `file.id` with what you showed, and for a
+  question about a reason also `earlier_file.id` and `is_closed`.
+- One question takes one answer. If the connection was lost, give the drafts of the
+  answer to `append` again: they keep their ids, so the answer is written once. Another
+  answer to the same object raises `ValueError`. If `append` refuses the drafts with a
+  `ValueError`, such as for the id of an unknown Person, call `questions` again.
 - `report` says what became of each file that was sent in these 14 days, and so why there
   is no question about one. Its `state` is `known`, `open`, `answered`, `no candidate` or
   `not compared`, and `why` has the reason for the last one. For `open` and `answered`,
-  `question` has the question about the candidate. If `documents` is 0, the person can
-  read no Office file, and gets no question about a file.
+  `question` has the question about the candidate. `reason` has the question about the
+  reason, if there is one. If `documents` is 0, the person can read no Office file, and
+  gets no question about a file.
 - In a cell with 1,400 workbooks and 140 files that were sent in the 14 days,
-  `questions` took 0.1 to 0.2 seconds on a laptop, and `report` 0.3 to 1 second.
+  `questions` took 0.1 to 0.3 seconds on a laptop, and `report` 0.3 to 1.1 seconds.
 
 [Decision 0010](../docs/decisions/0010-questions.md) has the reasons.
+
+#### Versions that are files of their own
+
+If a file is sent after another one whose name differs only in the version, the question
+about the reason is about these two: `is_other_file` is `True`, `earlier_file` is the one
+that was sent before, and `different_files` is one more answer.
+
+- **Ask: "Are these two versions of one file, and why did you send this one after that
+  one?"**
+  - Show both names and both folders. After "different files", the next question can be
+    about a file with the same name in another folder.
+  - Show "different files" as a choice of its own. Do not read it out of the text of the
+    reason: every text is a reason, also a "no".
+  - Do not ask whether the second one is a new version. If v2 is sent again after v3, a
+    person would say no, and end the questions about both.
+- **Two files are asked about** if their names are the same without the version, and not
+  the same with it. Spaces, hyphens, dots and the like count as equal. Both have to be
+  workbooks (`.xlsx`, `.xlsm`, `.xls`), or both documents (`.docx`, `.docm`, `.doc`). Both
+  are in one folder, or one folder is directly in the other, such as `旧/`.
+- **A version is a number** such as `v2`, `Ver.2.1`, `rev 3`, `第2版` or `初版`. A number
+  alone is none, because it can also count the sheets, the branches or the months.
+  `Texts(names=…)` takes other rules, and with `names=()` there are no such questions:
+
+  ```python
+  from mekoria_core import full_date, version_number
+
+
+  def newest(name):
+      """Find a word that your company uses for a version."""
+      at = name.find("最新版")
+      return None if at < 0 else (at, at + 3)
+
+
+  texts = Texts(store, names=(version_number, full_date, newest))
+  ```
+
+  - `full_date` finds dates such as `20260901` and `2026年9月1日`. If the cell uses it, each
+    weekly report is a version of the last one, and a person is asked about each.
+  - A rule gets a name without its ending, with letters in lower case and of normal width,
+    and returns the start and the end of one mark, or `None`. It is called again without
+    this mark until no rule finds one.
+  - If a rule raises an error, or returns something that is no mark, there are no such
+    questions about this file. The result of `update` has it in `unnamed`, once, with
+    the error. An error can have the filename in it, so do not show it to everybody.
+- **`because` returns the Decision,** and in most cases a `derived_from` Edge between the
+  two files. The Edge is left out if the times of the files do not say that the earlier
+  one is older, or if the versions in their names say the opposite.
+- **`different_files` returns the Edge of the rule `version-name`,** and an Event that
+  withdraws it. If both files are in one folder, nobody is asked about this name in the
+  folder again. If not, the answer is only about files of these two folders together.
+  Then the version that was sent can still bring a question about a file in its own
+  folder, and none about other folders, also if the same text is sent again. In both cases,
+  there can still be a question about an older version of the same file.
+- An answer counts for each person who can read both files, or both sends that the
+  question was about. So it stays for the person who gave it first, also if one of the
+  files is moved or deleted.
+- **To correct `different_files`,** use `reason` in `report`. If `is_closed` is `True`, an
+  answer closed the question, and `questions` does not return it. Ask for it: "Was this
+  one made from that one, and why did you send it?" `because` then opens the series in both
+  folders. Other pairs that someone called different stay closed. Get the report again
+  after each answer, because one can change the others. The question is there for the 14
+  days, and only if no other question about the same send takes its place. If a person said
+  "different files" twice about one send, `report` has only the question about the file in
+  the same folder, because that answer closed the whole folder. The other answer cannot be
+  corrected there. So show both names and both folders here too.
+- **To take back a reason about two files,** withdraw the Decision and the Edge. With only
+  the Decision withdrawn, the cell still says that one was made from the other.
+- With 3,000 files that all have one name without their versions, `questions` took 0.8 to
+  2.6 seconds on a laptop, and `report` 2.3 to 3.7 seconds.
+
+[Decision 0011](../docs/decisions/0011-version-names.md) has the reasons, and says what
+other people can notice of an answer.
 
 ### The directories and their backup
 

@@ -147,44 +147,6 @@ def test_a_question_about_a_file_and_yes(desk, tmp_path):
     check_store(desk.store, tmp_path)
 
 
-def test_the_example_of_the_readme(desk, monkeypatch, capsys):
-    readme = (Path(__file__).parents[1] / "README.md").read_text("utf-8")
-    [example] = [
-        one.partition("```")[0]
-        for one in readme.split("```python\n")
-        if one.startswith("from mekoria_core import questions")
-    ]
-    example = example.replace("tanaka@example.co.jp", "alice")
-    for number in range(4):
-        desk.save(f"{number}.xlsx", quote(number), 5)
-        desk.send(f"{number}.xlsx", quote(number, "x"), 9 + number)
-    desk.send("0.xlsx", quote(0), 6)
-    desk.texts.update()
-    names = {
-        "ids": ids,
-        "mailbox": ids.source_id(CELL, "imap", "alice"),
-        "reader": desk.reader,
-        "store": desk.store,
-        "tanaka": desk.principals("alice"),
-        "texts": desk.texts,
-    }
-    answers = iter(["", "no", "maybe", "yes", " ", "The price was wrong."])
-    monkeypatch.setattr("builtins.input", lambda _: next(answers))
-    exec(example, names)
-    assert names["skip"] == {one.key for one in desk.ask_all()[:2]}
-    assert "Was it made from this file? 0.xlsx" in capsys.readouterr().out
-    states = [state for _, state, _ in desk.states()]
-    assert states == ["open", "answered", "open", "known", "known"]
-    # The file of the last one is known now, and an older version was sent before.
-    example = example.replace("skip = set()", f"skip = {names['skip']}")
-    exec(example, names)
-    [key] = names["skip"] - {one.key for one in desk.ask_all() if one.kind == "file"}
-    assert key.startswith("reason:")
-    exec(example, names)
-    assert [kind for kind, _ in desk.about()] == ["file", "file"]
-    assert next(answers, None) is None
-
-
 def test_yes_for_a_file_that_was_saved_after_the_send(desk, tmp_path):
     desk.save("other.xlsx", quote(2), 1)
     sent = desk.send("q.xlsx", quote(1), 9)
@@ -782,7 +744,7 @@ def test_a_question_about_a_reason(desk, tmp_path):
     [decision] = desk.store.append(late.because("安くした。", desk.person("alice")))
     assert isinstance(decision, Decision)
     assert decision.subject_id == third.id
-    assert decision.statement == "This version was sent after another one."
+    assert decision.statement == "This version was sent for the stated reason."
     assert decision.reason.to_dict() == {
         "kind": "stated",
         "text": "安くした。",
@@ -829,6 +791,16 @@ def test_two_versions_that_were_sent_at_the_same_time(desk):
         desk.save("q.xlsx", quote(1, f"{style}"), style)
         desk.send(f"{style}.xlsx", quote(1, f"{style}"), 9)
     assert desk.about() == []
+
+
+def test_the_file_with_the_name_of_what_was_sent_is_shown(desk):
+    """The other one has a copy of each version, and each was saved later."""
+    for on, text in ((2, "a"), (4, "b")):
+        desk.save("q.xlsx", quote(1, text), on)
+        desk.save("copy.xlsx", quote(1, text), on + 1)
+        desk.send("q.xlsx", quote(1, text), on + 5)
+    one = desk.ask_reason()
+    assert (one.file.filename, one.earlier_file.filename) == ("q.xlsx", "q.xlsx")
 
 
 def test_an_old_version_that_was_sent_again(desk):

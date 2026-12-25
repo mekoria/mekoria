@@ -32,6 +32,7 @@ from mekoria.sdk import Draft
 from mekoria.tree import from_text
 from mekoria.values import instant
 from mekoria_core import sealing
+from mekoria_core.names import Name, NameRule, is_office, read_name, version_number
 from mekoria_core.office import (
     START,
     Damaged,
@@ -50,7 +51,8 @@ _EQUAL_TEXT = "equal-text"
 """The name of the rule that writes the Edges. If `mekoria_core.office` compares other
 things one day, the rule needs a new name: the ids of the Edges have it."""
 _ENDINGS = (".xlsx", ".xls", ".docx", ".doc")
-"""How the name of a file ends that people make a PDF from."""
+"""How the name of a file ends that people make a PDF from. The formats with macros are
+left out: a tool beside the document would take its candidate away."""
 _FILE_BYTES = 100 * 1024 * 1024
 """How large a file can be whose text is read. It is in memory as a whole."""
 _SAMPLE = 512
@@ -75,6 +77,8 @@ _RUN = 2**18
 """How many pairs of the index are sorted at once."""
 
 type _Why = Literal["damaged", "too large", "unsupported", "unreadable"]
+type _Folder = tuple[str, str]
+"""The id of a Source, and the path of a folder in it."""
 
 
 @dataclass(frozen=True)
@@ -88,6 +92,10 @@ class Reading:
     their ids. `unsupported` is a file with an ActiveX control, or a document of Word
     that shows the text of another file, and `unreadable` a content that the system
     could not open or read."""
+    unnamed: Mapping[str, str]
+    """The Versions whose name a name rule could not read, by their ids, with the error.
+    Nobody is asked whether they are versions of another file. An error can have the
+    name of the file in it, and not everybody may read that."""
 
 
 @dataclass(frozen=True)
@@ -130,6 +138,11 @@ class _File:
     digest: str
     """That of the bytes."""
     is_sent: bool
+    folder: _Folder
+    name: Name | None = None
+    """What the name rules read, if it is no sent copy."""
+    name_error: str | None = None
+    """Why they could not read it."""
     text: _Text | None = None
     why: _Why | None = None
     """Why the text could not be read."""
@@ -223,11 +236,15 @@ class Texts:
     their store.
     """
 
-    def __init__(self, store: Store) -> None:
-        """Raises ValueError if the store was opened without the directories of the
-        content."""
+    def __init__(
+        self, store: Store, *, names: Iterable[NameRule] = (version_number,)
+    ) -> None:
+        """names are the rules that find the version marks in the names of files, for
+        `questions`: see `mekoria_core.names`. Raises ValueError if the store was opened
+        without the directories of the content."""
         store._kept_content()
         self._store = store
+        self._names = tuple(names)
         self._next = 0
         """The first position of the record tree that `update` has not read."""
         self._kinds: dict[str, str] = {}
@@ -236,8 +253,10 @@ class Texts:
         """The sent copies, and each file that has a text."""
         self._of_document: defaultdict[str, dict[str, _File]] = defaultdict(dict)
         self._of_stem: defaultdict[str, dict[str, _File]] = defaultdict(dict)
+        self._of_series: defaultdict[str, dict[str, _File]] = defaultdict(dict)
         """The files that are no sent copies, by their ids. The first one has those with
-        a text or an ending of `_ENDINGS`, and `_of_stem` those with an ending."""
+        a text or the ending of a workbook or a document, `_of_stem` those with an
+        ending of `_ENDINGS`, and `_of_series` those whose name was read."""
         self._texts: dict[bytes, _Text] = {}
         self._numbers = 0
         self._index = _Index()
@@ -249,6 +268,7 @@ class Texts:
         withdrawn."""
         self._written: list[Record] = []
         self._skipped: dict[str, _Why] = {}
+        self._unnamed: dict[str, str] = {}
         """What the next `Reading` says. An error can end the call that did it."""
 
     def update(self) -> Reading:
@@ -266,8 +286,9 @@ class Texts:
         files that both have its text.
 
         A file that cannot be read stops nothing: it is in `skipped` of the result once,
-        and only another `Texts` tries to read it again. This raises what `Store.append`
-        raises. Call it again then: the next result also has what this call did.
+        and only another `Texts` tries to read it again. The same holds for a name that
+        a name rule cannot read, and `unnamed`. This raises what `Store.append` raises.
+        Call it again then: the next result also has what this call did.
         """
         stop = self._store.size()
         while self._next < stop:
@@ -276,8 +297,8 @@ class Texts:
             self._next = end
         for drafts in batched(self._drafts(), _BATCH, strict=False):
             self._written += self._store.append(drafts)
-        reading = Reading(tuple(self._written), self._skipped)
-        self._written, self._skipped = [], {}
+        reading = Reading(tuple(self._written), self._skipped, self._unnamed)
+        self._written, self._skipped, self._unnamed = [], {}, {}
         return reading
 
     def _read_page(self, page: _Page) -> None:
@@ -289,12 +310,17 @@ class Texts:
             text = None
             if file.id in page.kept and file.text is None:
                 text = self._read(file)
-            has_ending = file.filename.lower().endswith(_ENDINGS)
             if not file.is_sent:
-                if text or has_ending:
+                if file.name_error and file.id not in self._of_document.get(
+                    file.document_id, ()
+                ):
+                    self._unnamed[file.id] = file.name_error
+                if text or is_office(file.filename):
                     self._of_document[file.document_id][file.id] = file
-                if has_ending:
+                if file.filename.lower().endswith(_ENDINGS):
                     self._of_stem[_stem(file.filename)][file.id] = file
+                if file.name:
+                    self._of_series[file.name.series][file.id] = file
             if text:
                 self._add(file, text)
             if text or file.is_sent:
@@ -313,7 +339,7 @@ class Texts:
         source = document["source_id"]
         if source not in self._kinds:
             self._kinds[source] = _kind(self._store, source)
-        return _File(
+        file = _File(
             id=version["id"],
             document_id=document["id"],
             seq=seq,
@@ -321,7 +347,16 @@ class Texts:
             filename=version.get("filename", ""),
             digest=version["content"]["digest"],
             is_sent=self._kinds[source] == _MAILBOX,
+            folder=(source, version["location"].rstrip("/")),
         )
+        if not file.is_sent:
+            try:
+                file.name = read_name(file.filename, self._names)
+            except Exception as error:
+                # A rule can come from anybody. Its error costs only the questions about
+                # this file.
+                file.name_error = repr(error)
+        return file
 
     def _read(self, file: _File) -> OfficeText | None:
         try:

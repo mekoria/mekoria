@@ -40,14 +40,34 @@ A file that has the same bytes as a sent copy or equal text, or of which a perso
 that it is the right one.
 _Avoid_: original, source file
 
+**Version mark**:
+The part of a filename that says which version it is, such as `v2`, `第3版` or a date.
+_Avoid_: suffix, tag
+
+**Name rule**:
+A rule that finds a version mark in a filename. A rule pack can add some.
+_Avoid_: pattern, parser
+
+**Series**:
+Files near each other whose names are the same without their version marks. They can be
+versions of one file, and only a person can say so.
+_Avoid_: group, family, version history
+
 **Question**:
 What the cell asks a person because no file says it. There are two: which file a sent
 copy was made from, and why another version was sent than before. It is no record.
 _Avoid_: task, prompt, notification
 
+**Closed question**:
+A question about two files of a series that is not asked, because someone called these two,
+or two others of the series, different files. A person can still answer it to correct
+that.
+_Avoid_: dismissed, resolved
+
 **Answer**:
 What a person says to a question. It stays in the records and cannot be deleted. A yes
-or a reason can be withdrawn, and a wrong no is corrected by a yes.
+or a reason can be withdrawn. A wrong no is corrected by a yes, and a wrong "different
+files" by a reason.
 _Avoid_: feedback, response
 
 **Reason**:

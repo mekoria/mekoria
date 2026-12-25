@@ -6,8 +6,10 @@
 
 There are two questions, because two things are in no file: which file of the cell a
 sent copy was made from, if no file has the same text, and why another version was sent
-than before. `questions` stores nothing. It works the questions out from the records
-each time, and an answer is a record.
+than before. The other version can be a file of its own, with a name that differs only
+in the version. Then the second question also asks whether both are versions of one
+file. `questions` stores nothing. It works the questions out from the records each time,
+and an answer is a record.
 
 Everything here is worked out from what the person may read. So neither a question nor a
 missing one tells them of another file.
@@ -17,9 +19,10 @@ Sections named here are those of the spec, in `spec/spec.md`.
 
 import json
 import time
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain, islice
 from typing import Any, ClassVar, Literal
 from uuid import UUID
@@ -36,6 +39,7 @@ from mekoria.models import (
 )
 from mekoria.sdk import Draft
 from mekoria.values import instant
+from mekoria_core.names import is_older
 from mekoria_core.reader import Principal, Reader
 from mekoria_core.store import Store, _closing
 from mekoria_core.texts import (
@@ -43,6 +47,7 @@ from mekoria_core.texts import (
     Texts,
     _Column,
     _File,
+    _Folder,
     _sent_at,
     _stem,
     _versions,
@@ -54,6 +59,9 @@ _DAYS = 14
 """How long after a send there are questions about it."""
 _MOST = 5
 """How many questions a person gets at a time."""
+_VERSION_NAME = "version-name"
+"""The name of the rule whose withdrawn Edge says that two files are no versions of one.
+Every later version of this module has to read such an Edge like that."""
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -99,6 +107,23 @@ class _Question:
             raise ValueError("this question has another answer already")
         self._answer[:] = [answer]
 
+    def _denied(self, rule: str, edge: dict[str, Any], person_id: str) -> list[Draft]:
+        """Return the Edge that a rule would write, and the Event with which a person
+        withdraws it."""
+        ends = edge["relation"], edge["subject_id"], edge["object_id"]
+        id = ids.edge_id(self.event.cell_id, *ends, rule)
+        decided_by = {"kind": "rule", "rule": rule, "rule_version": "1"}
+        withdrawal = {
+            "action": "relabeled",
+            "actor_id": person_id,
+            "target_id": id,
+            "changes": {"set": {"withdrawn": True}},
+        }
+        return [
+            Draft(Edge, id, edge | {"decided_by": decided_by}),
+            Draft(Event, self._ids[1], withdrawal),
+        ]
+
 
 @dataclass(frozen=True, eq=False, kw_only=True)
 class FileQuestion(_Question):
@@ -125,12 +150,12 @@ class FileQuestion(_Question):
         ValueError if this question has another answer.
         """
         self._take("yes", person_id)
-        claim: dict[str, Any] = {"relation": "derived_from"}
+        edge = self._edge()
         if not self.candidate.was_saved_before:
-            claim["relation"] = "near_duplicate_of"
-            claim["similarity"] = self.candidate.similarity
-        claim["decided_by"] = {"kind": "person", "person_id": person_id}
-        return [self._edge(self._ids[0], claim)]
+            edge["relation"] = "near_duplicate_of"
+            edge["similarity"] = self.candidate.similarity
+        edge["decided_by"] = {"kind": "person", "person_id": person_id}
+        return [Draft(Edge, self._ids[0], edge)]
 
     def no(self, person_id: str) -> list[Draft]:
         """Return what says that the sent copy was not made from the file: the Edge
@@ -146,34 +171,10 @@ class FileQuestion(_Question):
         has another answer.
         """
         self._take("no", person_id)
-        rule = self.candidate.rule
-        ends = "derived_from", self.version.id, self.file.id
-        id = ids.edge_id(self.event.cell_id, *ends, rule)
-        decided_by = {"kind": "rule", "rule": rule, "rule_version": "1"}
-        withdrawal = {
-            "action": "relabeled",
-            "actor_id": person_id,
-            "target_id": id,
-            "changes": {"set": {"withdrawn": True}},
-        }
-        return [
-            self._edge(id, {"relation": "derived_from", "decided_by": decided_by}),
-            Draft(Event, self._ids[1], withdrawal),
-        ]
+        return self._denied(self.candidate.rule, self._edge(), person_id)
 
-    def _edge(self, id: str, claim: dict[str, Any]) -> Draft:
-        ends = self.version, self.file
-        fields = {
-            "subject_id": self.version.id,
-            "object_id": self.file.id,
-            "evidence": [
-                {"record_id": self.event.id},
-                {"description": self._evidence()},
-            ],
-            # As section 3 says for an Edge.
-            "occurred_at": max((one.occurred_at for one in ends), key=instant),
-        }
-        return Draft(Edge, id, fields | claim)
+    def _edge(self) -> dict[str, Any]:
+        return _edge(self.version, self.file, [self.event], self._evidence())
 
     def _evidence(self) -> str:
         one = self.candidate
@@ -185,7 +186,17 @@ class FileQuestion(_Question):
 
 @dataclass(frozen=True, eq=False, kw_only=True)
 class ReasonQuestion(_Question):
-    """You sent this version after another one of the same file. Why?"""
+    """You sent this version after another one. Why?
+
+    If `is_other_file`, the two are files of their own, and only their names say that
+    they can be versions of one. Then ask two things at once: "Are these two versions of
+    one file, and why did you send this one after that one?" Do not ask whether it is a
+    new version. If the older file is sent again, the true answer is no, and that would
+    end the questions about the whole series.
+
+    If `is_closed`, somebody said that files of this series are different files. Then
+    ask: "Was this one made from that one, and why did you send it?"
+    """
 
     kind: ClassVar[Literal["reason"]] = "reason"
     file: Version
@@ -193,10 +204,28 @@ class ReasonQuestion(_Question):
     earlier: Event
     """The last Event before that sent another version of the file."""
     earlier_file: Version
-    """That version of the file."""
+    """That version of the file. It can be one of another Document."""
+    is_closed: bool = False
+    """Whether an answer with `different_files`, about these two files or others of the
+    series, ended this question. `questions` leaves it out, and `SentFile.reason` has
+    it."""
+    _is_derived: bool = field(repr=False)
+    """Whether `because` says that the file was made from the earlier one."""
+
+    @property
+    def is_other_file(self) -> bool:
+        """Whether the two versions are of two Documents."""
+        return self.file.document_id != self.earlier_file.document_id
 
     def because(self, reason: str, person_id: str) -> list[Draft]:
-        """Return the Decision with the reason that the person stated.
+        """Return the Decision with the reason that the person stated. If the two are
+        versions of two Documents, there can also be the Edge `derived_from` between
+        them. Write both in one call of `Store.append`.
+
+        The person said that both are versions of one file, and not which one was made
+        from the other. So there is no Edge if the times or the names do not say that
+        the earlier file is the older one. If `is_closed`, the person was asked just
+        that, and there is always one. It opens the series again.
 
         reason is in the words of the person, and stays in the cell also if the file is
         destroyed. person_id is the id of a Person of the cell. Raises ValueError if the
@@ -204,16 +233,62 @@ class ReasonQuestion(_Question):
         """
         if not reason.strip():
             raise ValueError("the reason is empty")
-        self._take(reason, person_id)
-        fields = {
+        self._take("because", reason, person_id)
+        decision = {
             "subject_id": self.event.id,
-            # It is always the same: a filename in it could name a file that a filtered
-            # export leaves out.
-            "statement": "This version was sent after another one.",
+            # It is always the same, and says nothing of the earlier file: a filtered
+            # export can leave that one out.
+            "statement": "This version was sent for the stated reason.",
             "reason": {"kind": "stated", "text": reason, "stated_by": person_id},
             "occurred_at": self.event.occurred_at,
         }
-        return [Draft(Decision, self._ids[0], fields)]
+        drafts = [Draft(Decision, self._ids[0], decision)]
+        if self._is_derived:
+            decided_by = {"kind": "person", "person_id": person_id}
+            edge = self._edge() | {"decided_by": decided_by}
+            drafts.append(Draft(Edge, self._ids[1], edge))
+        return drafts
+
+    def different_files(self, person_id: str) -> list[Draft]:
+        """Return what says that the two are not versions of one file: an Edge
+        `derived_from` of a rule, and the Event with which the person withdraws it.
+        Write both in one call of `Store.append`.
+
+        If both files are in one folder, nobody who can read them, or the two sends, is
+        asked any more about files of this series there. If one folder is in the other,
+        that holds only for a file of the one and a file of the other. Then the version
+        that was sent can still bring a question about a file of its own folder, and
+        none about other folders. So call `questions` again after this answer. Do not
+        take the label off again: the Edge would say that one file was made from the
+        other. If the person was wrong, answer the question in `SentFile.reason` with
+        `because`.
+
+        person_id is the id of a Person of the cell. Raises ValueError if both are
+        versions of one Document, or if this question has another answer.
+        """
+        if not self.is_other_file:
+            raise ValueError("both are versions of one Document")
+        self._take("different files", person_id)
+        return self._denied(_VERSION_NAME, self._edge(), person_id)
+
+    def _edge(self) -> dict[str, Any]:
+        # The names themselves could name a file that a filtered export leaves out.
+        why = "Their names differ only in the version."
+        return _edge(self.file, self.earlier_file, [self.event, self.earlier], why)
+
+
+def _edge(
+    subject: Version, object: Version, sends: Iterable[Event], why: str
+) -> dict[str, Any]:
+    """Return an Edge `derived_from`, without who decided it."""
+    return {
+        "relation": "derived_from",
+        "subject_id": subject.id,
+        "object_id": object.id,
+        "evidence": [*({"record_id": one.id} for one in sends), {"description": why}],
+        # As section 3 says for an Edge.
+        "occurred_at": max(subject.occurred_at, object.occurred_at, key=instant),
+    }
 
 
 @dataclass(frozen=True)
@@ -239,6 +314,12 @@ class SentFile:
     who said no by mistake can answer it with `yes`, as long as it is about the same
     file. Two of these objects are equal also if their questions are about different
     files."""
+    reason: ReasonQuestion | None = field(default=None, compare=False)
+    """The question about the reason, if nobody has stated one. If it `is_closed`, a
+    person who gave the answer `different_files` by mistake can answer it with
+    `because`. If there were two such answers about this send, it is the question about
+    the file in the same folder. Get the report again after each answer: another line
+    can have the same two files."""
 
 
 @dataclass(frozen=True)
@@ -270,7 +351,9 @@ def questions(
     - a `ReasonQuestion` if the file is known, another version of it was sent before,
       and no Decision has a reason that a person stated. If one of several files with
       the same bytes has the name of what was sent, only that one counts, unless both
-      versions were sent under one name.
+      versions were sent under one name. The other version can be a file of the same
+      series: its name differs only in what the name rules of `Texts` find, and it is in
+      the same folder, or one of the two folders is directly in the other.
 
     The questions about files come first, and of each kind the file that was sent last.
     Two sends of the same bytes or the same text are one file. An answer counts at once:
@@ -325,7 +408,8 @@ class _Send:
     """The name of the sent copy without its ending."""
     files: dict[str, _File]
     """The version of each Document: the last one with the content from before the send,
-    or if there is none, the first one."""
+    or if there is none, the first one. If the Document had several names with this
+    content, those with the name of the sent copy come before the others."""
     named: set[str]
     """The Documents that have this name too, or if there are none, all of them."""
 
@@ -357,18 +441,80 @@ class _Sent:
         """Return the names of a question: one for each send."""
         return tuple(":".join((kind, one.id, *more)) for one in self.events)
 
+    def ids(self) -> Iterator[str]:
+        """Yield the ids of the sends and of the files."""
+        yield from (one.id for one in self.events)
+        yield from (one.id for one in self.files)
+
     def name(self, event: Event) -> str:
         return _stem(self.content.versions[event.target_id].filename)
 
     def send(self, event: Event) -> _Send:
         name = self.name(event)
         [sent_at, _] = _time(event)
-        files: dict[str, _File] = {}
-        for one in self.files:
-            if one.document_id not in files or instant(one.occurred_at) <= sent_at:
-                files[one.document_id] = one
+
+        def fit(item: tuple[int, _File]) -> tuple[bool, bool, int]:
+            [at, one] = item
+            is_before = instant(one.occurred_at) <= sent_at
+            # The nearest one to the send, on both sides of it.
+            return is_before, _stem(one.filename) == name, at if is_before else -at
+
+        best_last = sorted(enumerate(self.files), key=fit)
+        files = {one.document_id: one for _, one in best_last}
         named = {one.document_id for one in self.files if _stem(one.filename) == name}
         return _Send(event, self.content, name, files, named or set(files))
+
+
+@dataclass(eq=False, slots=True)
+class _Pair:
+    """A send of a file, and an earlier one of the same Document or the same series."""
+
+    send: _Send
+    earlier: _Send
+    document: str
+    before: str
+    """The Document of the earlier file."""
+
+    @property
+    def file(self) -> _File:
+        return self.send.files[self.document]
+
+    @property
+    def earlier_file(self) -> _File:
+        return self.earlier.files[self.before]
+
+    def has_two_versions(self) -> bool:
+        """Whether two different versions were sent.
+
+        If both contents have a text, the two texts differ. A PDF has none, so two PDFs,
+        or a workbook and its PDF, can be of one version of the file.
+        """
+        one, earlier = self.send.content, self.earlier.content
+        if one.key == earlier.key:
+            return False
+        if one.has_text and earlier.has_text:
+            return True
+        if self.file.text and self.earlier_file.text:
+            return self.file.text is not self.earlier_file.text
+        return self.file.digest != self.earlier_file.digest
+
+    def order(self) -> tuple[Any, ...]:
+        """Return what decides between several earlier sends: the last one counts. If
+        two were at the same time, the file with the name of what was sent, the same
+        Document, the same folder, and the file that was saved last come first. It never
+        leaves two equal: another call has to name the same files."""
+        file, earlier_file = self.file, self.earlier_file
+        return (
+            _time(self.earlier.event)[0],
+            self.document in self.send.named,
+            self.document == self.before,
+            file.folder == earlier_file.folder,
+            _when(earlier_file),
+            self.earlier.event.seq,
+            self.before,
+            # Several copies of what was sent can be near the earlier file.
+            _when(file),
+        )
 
 
 class _Person:
@@ -562,7 +708,11 @@ class _Person:
             if question and not one.content.is_refused(question.file):
                 yield question
 
-    def about_reasons(self, sent: Sequence[_Sent]) -> Iterator[ReasonQuestion]:
+    def about_reasons(
+        self, sent: Sequence[_Sent], *, also_closed: bool = False
+    ) -> Iterator[ReasonQuestion]:
+        """Yield the questions about a reason that nobody has stated, and if
+        also_closed, those that an answer about the series ended."""
         decided = self._decided(event.id for one in sent for event in one.events)
         asked = [
             one
@@ -570,10 +720,12 @@ class _Person:
             if one.content.files
             if not decided.intersection(event.id for event in one.events)
         ]
-        # What else was sent of the same Documents: their Versions, and the sent copies
-        # that an Edge connects with one of these, or with the same bytes. `contents`
-        # looks at which of these Edges count.
-        documents = {file.document_id for one in asked for file in one.files}
+        # What else was sent of the same Documents and their series: their Versions, and
+        # the sent copies that an Edge connects with one of these, or with the same
+        # bytes. `contents` looks at which of these Edges count.
+        files = [file for one in asked for file in one.files]
+        series = _Series(self, files)
+        documents = {file.document_id for file in files} | series.documents
         versions = self._with("document_id", documents)
         linked = {
             id
@@ -581,31 +733,70 @@ class _Person:
             for edge in self._edges.get(one.id, ())
             for id in _ends(edge)
         }
-        files = [*versions, *self._with("id", linked)]
+        others = [*versions, *self._with("id", linked)]
         sends: defaultdict[str, list[_Send]] = defaultdict(list)
-        for other in self._sends(self.contents(files)):
+        for other in self._sends(self.contents(others)):
             for event in other.events:
                 send = other.send(event)
                 for document in send.files:
                     sends[document].append(send)
+        series.add(sends)
         for one in asked:
-            if not (found := self._earlier(one, sends)):
-                continue
-            send, earlier, document = found
-            yield ReasonQuestion(
-                event=send.event,
-                version=self._store._version(send.event.target_id),
-                _keys=one.keys("reason"),
-                file=self._store._version(send.files[document].id),
-                earlier=earlier.event,
-                earlier_file=self._store._version(earlier.files[document].id),
-            )
+            if pair := self._pair(one, sends, series):
+                yield self._reason_question(one, pair)
+            elif also_closed and (
+                pair := self._pair(one, sends, series, also_closed=True)
+            ):
+                yield self._reason_question(one, pair, is_closed=True)
 
-    def _earlier(
-        self, one: _Sent, sends: Mapping[str, list[_Send]]
-    ) -> tuple[_Send, _Send, str] | None:
-        """Return the last send of a content that came after one of another version of
-        the same Document, the last one of these, and the Document."""
+    def _reason_question(
+        self, one: _Sent, pair: _Pair, *, is_closed: bool = False
+    ) -> ReasonQuestion:
+        is_derived = pair.document != pair.before and (
+            is_closed or self._is_newer(pair.file, pair.earlier_file)
+        )
+        return ReasonQuestion(
+            event=pair.send.event,
+            version=self._store._version(pair.send.event.target_id),
+            _keys=one.keys("reason"),
+            file=self._store._version(pair.file.id),
+            earlier=pair.earlier.event,
+            earlier_file=self._store._version(pair.earlier_file.id),
+            is_closed=is_closed,
+            _is_derived=is_derived,
+        )
+
+    def _is_newer(self, file: _File, other: _File) -> bool:
+        """Whether a file has bytes of its own only since after another one was saved,
+        and the names do not say the opposite.
+
+        A run sees only the last state of a file. So an old version that was saved again
+        before the first run looks like a new one, and only its name can tell.
+        """
+        own = [
+            instant(one.occurred_at)
+            for one in self._texts._of_document[file.document_id].values()
+            if one.digest != other.digest
+        ]
+        if not own or min(own) <= instant(other.occurred_at):
+            return False
+        return not is_older(file.filename, other.filename)
+
+    def _pair(
+        self,
+        one: _Sent,
+        sends: Mapping[str, list[_Send]],
+        series: _Series,
+        *,
+        also_closed: bool = False,
+    ) -> _Pair | None:
+        """Return the last send of a content that came after one of another version, and
+        the last one of these. sends has those of each Document.
+
+        If also_closed, one of a file in the same folder comes first. There can be two
+        answers "different files" about one send, and that one ended the questions of
+        the whole folder.
+        """
         # Two sends with one name can be of the same Documents, and more was sent before
         # the later one.
         last = {one.name(event): event for event in one.events}
@@ -614,18 +805,21 @@ class _Person:
             if sent_at < self._since:
                 break
             send = one.send(event)
-            earlier = [
-                # Of several Documents, the one with the name is shown.
-                (_time(other.event), document in send.named, other, document)
+            pairs = [
+                pair
                 for document in send.files
                 for other in sends[document]
                 if _time(other.event)[0] < sent_at
                 if send.is_of(document, other)
-                if _is_another(send, other, document)
+                if (pair := _Pair(send, other, document, document)).has_two_versions()
             ]
-            if earlier:
-                [*_, other, document] = max(earlier, key=lambda each: each[:2])
-                return send, other, document
+            for document in send.named & send.files.keys():
+                pairs += series.before(one, send, document, also_closed=also_closed)
+            if also_closed:
+                own = [o for o in pairs if o.file.folder == o.earlier_file.folder]
+                pairs = own or pairs
+            if pairs:
+                return max(pairs, key=_Pair.order)
         return None
 
     def _decided(self, event_ids: Iterable[str]) -> set[str]:
@@ -643,11 +837,18 @@ class _Person:
     def report(self) -> Report:
         sent = self.sent()
         found = {one.last.id: question for one, question in self._unknown(sent)}
+        reasons = {
+            question.key: question
+            for question in self.about_reasons(sent, also_closed=True)
+        }
         candidates = self._texts._of_document
         visible = self._reader.visible(self._principals, candidates)
         return Report(
             sent=tuple(
-                self._state(one, found.get(one.last.id))
+                replace(
+                    self._state(one, found.get(one.last.id)),
+                    reason=reasons.get(one.keys("reason")[0]),
+                )
                 for one in sent
                 # The person can have lost the right to read a send during this call.
                 if one.content.files or one.last.id in found
@@ -671,6 +872,165 @@ class _Person:
         return SentFile(*sent, "not compared" if why else "no candidate", why)
 
 
+type _Scope = tuple[str, frozenset[Any]]
+"""What an answer closes: a series, and one folder, two folders, or two files by their
+folders and names."""
+
+
+class _Series:
+    """The files whose names differ only in the version, for some files of a person.
+
+    Two files of a series are near if they are in one folder, or if one of the folders
+    is directly in the other. A file that was sent after a near one brings a question,
+    if no answer closed it.
+
+    The version that was sent says the name and the folder of a file here. An answer is
+    about the names and the folders of its two versions, and about the version that was
+    sent. It counts for whoever can read both files, or both sends in its evidence. The
+    person who gave it first can read these also after a file is gone.
+    """
+
+    def __init__(self, person: _Person, files: Iterable[_File]) -> None:
+        """files are those that are asked about."""
+        of_series = person._texts._of_series
+        series = {file.name.series for file in files if file.name}
+        known = [one for key in series for one in of_series.get(key, {}).values()]
+        self.documents = {file.document_id for file in person._readable(known)}
+        """Those that have a version in one of these series."""
+        self._closed: set[_Scope] = set()
+        self._ended: defaultdict[str | None, set[_Scope]] = defaultdict(set)
+        """The sends and the Versions that a "different files" was about, with the two
+        files. As long as these are closed, the version brings no question about a file
+        of another folder. Otherwise it can bring one for each folder below it, such as
+        one for each customer. If the two were in one folder, it brings none at all."""
+        self._read_answers(person, {one.id: one for one in known})
+        self._sends: defaultdict[tuple[str, _Folder], list[tuple[int, str, _Send]]]
+        self._sends = defaultdict(list)
+        """What was sent of each series in a folder, with the time and the Document, the
+        last send last."""
+        self._below: defaultdict[tuple[str, _Folder], set[_Folder]] = defaultdict(set)
+        """The folders directly in a folder from which a file of a series was sent."""
+
+    def _read_answers(self, person: _Person, files: Mapping[str, _File]) -> None:
+        """Find out what the answers about some files closed, in their order."""
+        bodies = {
+            edge["id"]: edge
+            for id in files
+            for edge in person._edges.get(id, ())
+            if edge["relation"] == "derived_from" and files.keys() >= set(_ends(edge))
+        }
+        if not bodies:
+            return
+        edges, withdrawn = person._read(bodies.values())
+        withdrawn_at = _withdrawn_at(person._store, withdrawn)
+        answers: list[tuple[int, bool, Edge]] = []
+        for edge in edges:
+            assert isinstance(edge, Edge)
+            by = edge.decided_by
+            if by.kind == "person" and edge.id not in withdrawn:
+                answers.append((edge.seq, True, edge))
+            elif by.kind == "rule" and by.rule == _VERSION_NAME:
+                if edge.id in withdrawn:
+                    answers.append((withdrawn_at[edge.id], False, edge))
+        ends = {files[id] for id in chain.from_iterable(map(_ends, bodies.values()))}
+        readable = {one.id for one in person._readable(ends)}
+        named = {id for *_, edge in answers for id in _named(edge)}
+        sends = person._reader.visible(person._principals, named) if named else set()
+        for _, is_yes, edge in sorted(answers, key=lambda one: one[0]):
+            pair, named = {edge.subject_id, edge.object_id}, _named(edge)
+            if pair <= readable or (len(set(named)) == 2 and set(named) <= sends):
+                one, other = files[edge.subject_id], files[edge.object_id]
+                self._take(is_yes, one, other, next(iter(named), None))
+
+    def _take(self, is_yes: bool, one: _File, other: _File, send: str | None) -> None:
+        """Open or close what an answer about two files is about. send is the id of the
+        Event that the question was about, if the answer names it."""
+        assert one.name and other.name
+        key = one.name.series
+        if key != other.name.series or one.document_id == other.document_id:
+            # It answers no question about a series.
+            return
+        folders = {one.folder, other.folder}
+        pair: _Scope = (key, _names(one, other))
+        scopes = {(key, frozenset(folders)), pair}
+        if is_yes:
+            # The two belong together, so the files beside each of them can too. But it
+            # says nothing of two others that someone called different files.
+            self._closed -= scopes | {(key, frozenset([each])) for each in folders}
+        else:
+            self._closed |= scopes
+            # The Version is for the sends of other people, and the send for a file that
+            # is moved.
+            self._ended[one.id].add(pair)
+            self._ended[send].add(pair)
+
+    def add(self, sends: Mapping[str, list[_Send]]) -> None:
+        """Add what was sent of each Document."""
+        for document in self.documents:
+            for send in sends.get(document, ()):
+                file = send.files[document]
+                if file.name and document in send.named:
+                    key, folder = file.name.series, file.folder
+                    one = (_time(send.event)[0], document, send)
+                    self._sends[key, folder].append(one)
+                    self._below[key, _parent(folder)].add(folder)
+        for each in self._sends.values():
+            each.sort(key=lambda one: one[0])
+
+    def before(
+        self, one: _Sent, send: _Send, document: str, *, also_closed: bool
+    ) -> Iterator[_Pair]:
+        """Yield a send of a content and a Document with the last earlier one of a file
+        that has another name, for each folder. There are several for a folder if they
+        were at the same time."""
+        file = send.files[document]
+        closed = set() if also_closed else self._closed
+        if not file.name:
+            return
+        key, here = file.name.series, file.folder
+        near = {here, _parent(here), *self._below.get((key, here), ())}
+        # All sends of a content are one question, so an answer about one is for all.
+        ended = {pair for id in one.ids() for pair in self._ended.get(id, ())}
+        for [series, pair] in closed & ended:
+            if series == key:
+                near &= set() if len({folder for folder, _ in pair}) == 1 else {here}
+        [sent_at, _] = _time(send.event)
+        for there in near:
+            if any(
+                (key, frozenset(one)) in closed
+                for one in ((here,), (there,), (here, there))
+            ):
+                continue
+            sends = self._sends.get((key, there), [])
+            last = None
+            end = bisect_left(sends, sent_at, key=lambda one: one[0])
+            for at in range(end - 1, -1, -1):
+                [time, before, earlier] = sends[at]
+                if last is not None and time < last:
+                    break
+                other = earlier.files[before]
+                # The names are the same if neither has a mark, or in a copy.
+                if other.name and other.name.whole == file.name.whole:
+                    continue
+                if (key, _names(file, other)) in closed:
+                    continue
+                pair = _Pair(send, earlier, document, before)
+                if pair.has_two_versions():
+                    last = time
+                    yield pair
+
+
+def _names(one: _File, other: _File) -> frozenset[Any]:
+    """Return the folders and the names of two files."""
+    return frozenset((file.folder, file.name) for file in (one, other))
+
+
+def _named(edge: Edge) -> list[str]:
+    """Return the ids of the records in the evidence of an Edge. The first one of an
+    answer is the send that the question was about."""
+    return [one.record_id for one in edge.evidence if one.record_id]
+
+
 def _ends(edge: dict[str, Any]) -> tuple[str, str]:
     return edge["subject_id"], edge["object_id"]
 
@@ -681,20 +1041,10 @@ def _time(event: Event) -> tuple[int, int]:
     return _sent_at(event.occurred_at, event.recorded_at), event.seq
 
 
-def _is_another(one: _Send, earlier: _Send, document: str) -> bool:
-    """Whether two sends of a Document sent different versions of it.
-
-    If both contents have a text, the two texts differ. A PDF has none, so two PDFs, or
-    a workbook and its PDF, can be of one version of the file.
-    """
-    if one.content.key == earlier.content.key:
-        return False
-    if one.content.has_text and earlier.content.has_text:
-        return True
-    file, earlier_file = one.files[document], earlier.files[document]
-    if file.text and earlier_file.text:
-        return file.text is not earlier_file.text
-    return file.digest != earlier_file.digest
+def _parent(folder: _Folder) -> _Folder:
+    """Return the folder that has a folder. The top one is its own."""
+    source, path = folder
+    return source, path.rpartition("/")[0]
 
 
 # What the questions ask the store
@@ -717,6 +1067,25 @@ def _withdrawn(store: Store, records: Iterable[Record]) -> set[str]:
     records = list(records)
     relabels = store._relabels(one.id for one in records)
     return {one.id for one in records if relabels.labels(one).withdrawn}
+
+
+@_closing
+def _withdrawn_at(store: Store, ids: Iterable[str]) -> dict[str, int]:
+    """Return the `seq` of the last Event that withdrew each of some records. An Event
+    that gave one another label does not count."""
+    rows = store._connection.execute(
+        """
+        SELECT seq, body FROM mekoria.record
+        WHERE type = 'event' AND target_id = ANY(%s) ORDER BY seq
+        """,
+        [list(map(UUID, ids))],
+    )
+    found = {}
+    for seq, body in rows.fetchall():
+        event = json.loads(body)
+        if event.get("changes", {}).get("set", {}).get("withdrawn"):
+            found[event["target_id"]] = seq
+    return found
 
 
 @_closing
