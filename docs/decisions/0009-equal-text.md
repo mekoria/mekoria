@@ -33,7 +33,7 @@ whether it is the file. Three rules find candidates:
   person who asks may not see that one, or there is a version nearer to the send.
 - `near-text` compares the text of the sent file with those of the other files, if none
   has the same text. What nearly all of the 20 nearest files have is their template, and
-  does not count.
+  counts little or nothing.
 - `same-name` compares the filenames without their endings, if the sent file has no text
   that the cell can read, such as a PDF. If two files with this name differ, there is no
   candidate.

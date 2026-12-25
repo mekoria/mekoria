@@ -10,8 +10,9 @@ them. A cell that keeps no content can move if the older version writes exports 
 0.2: export it there, and [restore](#restore-a-cell) it here. A cell that keeps content
 cannot move. The connector for a folder does not read who can open a file. A reader sees
 the files by the lists that you [give for each folder](../python/#write-a-connector).
-Of the triage, the store finds the [file behind a sent copy](#the-file-behind-a-sent-copy),
-and asks nobody yet. The policy checks and the verification of update signatures are not
+Of the triage, the store finds the [file behind a sent copy](#the-file-behind-a-sent-copy)
+and works out the [questions to a person](#questions-about-what-was-sent). No app shows
+them yet. The policy checks and the verification of update signatures are not
 implemented.
 
 ## Use
@@ -298,10 +299,10 @@ for id, candidate in texts.candidates(reader, tanaka, sends).items():
     that was saved before the send.
   - `near-text` compares the values or the paragraphs, but not the text in shapes, if no
     file has the same text. What nearly all of the 20 nearest files have is their
-    template, and does not count. If the person can read no other file that has a fifth
-    of the values of the copy, the two texts have to be nearer to each other. If all of
-    the nearest files have everything that the copy shares with any of them, there is no
-    candidate.
+    template, and counts little or nothing. If the person can read no other file that has
+    a fifth of the values of the copy, the two texts have to be nearer to each other. If
+    all of the nearest files have everything that the copy shares with any of them, there
+    is no candidate.
   - `same-name` is for a copy with no text that the store can read, such as a PDF, or
     with text only in shapes. It looks for an `.xlsx`, `.xls`, `.docx` or `.doc` with the
     same filename without the ending. If two of these differ, there is no candidate.
@@ -349,6 +350,106 @@ for id, candidate in texts.candidates(reader, tanaka, sends).items():
   longer.
 
 [Decision 0009](../docs/decisions/0009-equal-text.md) has the reasons.
+
+### Questions about what was sent
+
+Two things are in no file: which file a sent copy was made from, if none has the same
+text, and why another version was sent than before. `questions` works out what to ask a
+person about the files that were sent outside in the last 14 days. An answer becomes a
+record. This goes on with the example above, after `texts.update()`:
+
+```python
+from mekoria_core import questions
+
+person = ids.person_id(mailbox, "email", "tanaka@example.co.jp")
+skip = set()  # keep it for the next call, such as in a table of the app
+
+for one in questions(texts, reader, tanaka, skip=skip):
+    drafts = []
+    print("You sent", one.version.filename, one.event.occurred_at)
+    if one.kind == "file":
+        print("Was it made from this file?", one.file.filename, one.file.occurred_at)
+        answer = input("yes, no, or nothing if you do not know: ")
+        if answer == "yes":
+            drafts = one.yes(person)
+        elif answer == "no":
+            drafts = one.no(person)
+    else:
+        print("Another version went out before:", one.earlier.occurred_at)
+        answer = input("Why did you send a new one? ")
+        if answer.strip():
+            drafts = one.because(answer, person)
+    if drafts:
+        store.append(drafts)
+    else:
+        skip.add(one.key)
+```
+
+- **"Was it made from this file?"** comes if the person can read no file that is known
+  to be the right one, and there is a [candidate](#the-file-behind-a-sent-copy).
+  - A file is known if it has the same bytes or the same text as the sent copy, or if a
+    person said that it is the file. If only the text was the same, and the content of
+    one of the two is destroyed, the file is no longer known. Then a question about
+    another file can come, and one about a reason can go away.
+  - **The candidate can be a wrong file,** such as the invoice of the next month. So do
+    not write "You sent this file". Show both files, or at least their names and dates,
+    and let the person say that they do not know.
+  - `yes` returns a `derived_from` Edge from the sent copy to the file. If the file was
+    only saved after the copy was first sent, it is a `near_duplicate_of` Edge.
+  - `no` returns the Edge of the rule that found the candidate, and an Event that
+    withdraws it. Nobody is asked again about this sent copy and this Document, or a
+    file with the same bytes. If a file of another Document is nearer later, there is a
+    question about that one.
+  - If a file was moved after the answer, so that nobody can read it at its old path, the
+    answer counts for every Document that has a version with its bytes.
+- **"Why did you send a new one?"** comes if the file is known, another version of the
+  same Document was sent before, and no Decision has a reason that a person stated.
+  `because` returns this Decision. Its subject is the Event of the send.
+  - Several Documents can have the same bytes, as after a copy of a file. If one of them
+    has the filename of the sent copy without its ending, only that one counts. If both
+    versions were sent under the same filename, all of them count: a folder can have a
+    copy of each version that was sent.
+  - Two PDFs that were made from the same version bring no question.
+- At most five questions come at a time: first those about a file, and of each kind the
+  last send first. The 14 days count from the date of the message, so the first run over
+  an old mailbox brings no questions about old mail. A date in the future counts as the
+  time when the cell learned of the send.
+- Several sends of the same bytes or the same text are one question, about the last one.
+  A question about a reason is about the last one that came after another version.
+- **Everything comes from what the person can read.** If they cannot read the right file,
+  they can get a question that the cell could answer from a hidden one. If several people
+  can read a sent copy, a reason that one of them states ends the question for all of
+  them. A `yes` or a `no` does so for each of them who can read the file in the answer, or
+  another one with the same bytes.
+- **An answer stays in the cell.** That is who answered, the reason in their words, and
+  how many values or paragraphs the two files have in common. To destroy the content of
+  the files does not remove it. Tell the person this before they write a reason.
+- **To take back a `yes` or a reason,** add a `relabeled` Event that gives the Edge or the
+  Decision the label `withdrawn`. **To take back a `no`, answer the question with `yes`:**
+  `report` still has it, in the field `question` of the sent file. It is there for the 14
+  days, and as long as no file of another Document is nearer. After that, the app has to
+  write such an Edge itself, `decided_by` the person. Do not remove the label from the
+  Edge of the `no`. Then the cell would say that the copy was made from the file, as if
+  the rule had decided it.
+- **The app says who answered.** The store does not check that the Person belongs to the
+  one who logged in. `Reader` shows no Edge and no Decision yet.
+- **Keep the object of a question until its answer comes,** in memory or with `pickle`. A
+  second call can return another version of the file or a later send under the same `key`,
+  and the answer would be about something that the person never saw. If you look a question
+  up again by its `key`, compare `event.id` and `file.id` with what you showed.
+- One question takes one answer. If the connection was lost, give the drafts of `yes`,
+  `no` or `because` to `append` again: they keep their ids, so the answer is written once.
+  Another answer to the same object raises `ValueError`. If `append` refuses the drafts
+  with a `ValueError`, such as for the id of an unknown Person, call `questions` again.
+- `report` says what became of each file that was sent in these 14 days, and so why there
+  is no question about one. Its `state` is `known`, `open`, `answered`, `no candidate` or
+  `not compared`, and `why` has the reason for the last one. For `open` and `answered`,
+  `question` has the question about the candidate. If `documents` is 0, the person can
+  read no Office file, and gets no question about a file.
+- In a cell with 1,400 workbooks and 140 files that were sent in the 14 days,
+  `questions` took 0.1 to 0.2 seconds on a laptop, and `report` 0.3 to 1 second.
+
+[Decision 0010](../docs/decisions/0010-questions.md) has the reasons.
 
 ### The directories and their backup
 

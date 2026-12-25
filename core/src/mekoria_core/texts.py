@@ -131,6 +131,8 @@ class _File:
     """That of the bytes."""
     is_sent: bool
     text: _Text | None = None
+    why: _Why | None = None
+    """Why the text could not be read."""
 
 
 @dataclass(eq=False, slots=True)
@@ -242,6 +244,9 @@ class Texts:
         """It has the texts of files, and not those that only sent copies have."""
         self._settled: set[str] = set()
         """The sent copies that need no Edge any more."""
+        self._sent_at: dict[str, int] = {}
+        """When each Version was sent the last time, by its id, also if the Event was
+        withdrawn."""
         self._written: list[Record] = []
         self._skipped: dict[str, _Why] = {}
         """What the next `Reading` says. An error can end the call that did it."""
@@ -279,21 +284,8 @@ class Texts:
         # An error, or Ctrl-C, can stop this between any two steps, and the next call
         # reads the page again. So each step can be done twice, and what tells that a
         # file is done comes last.
-        for seq, version, document in page.versions:
-            file = self._files.get(version["id"])
-            if file is None:
-                source = document["source_id"]
-                if source not in self._kinds:
-                    self._kinds[source] = _kind(self._store, source)
-                file = _File(
-                    id=version["id"],
-                    document_id=document["id"],
-                    seq=seq,
-                    occurred_at=version["occurred_at"],
-                    filename=version.get("filename", ""),
-                    digest=version["content"]["digest"],
-                    is_sent=self._kinds[source] == _MAILBOX,
-                )
+        for row in page.versions:
+            file = self._file(row)
             text = None
             if file.id in page.kept and file.text is None:
                 text = self._read(file)
@@ -309,12 +301,33 @@ class Texts:
                 self._files[file.id] = file
         self._forget(page.destroyed)
         self._settled.update(page.linked)
+        for id, time in page.sends:
+            self._sent_at[id] = max(time, self._sent_at.get(id, time))
+
+    def _file(self, row: _Row) -> _File:
+        """Return what the texts know of a Version, or if they know nothing, what its
+        record says."""
+        seq, version, document = row
+        if known := self._files.get(version["id"]):
+            return known
+        source = document["source_id"]
+        if source not in self._kinds:
+            self._kinds[source] = _kind(self._store, source)
+        return _File(
+            id=version["id"],
+            document_id=document["id"],
+            seq=seq,
+            occurred_at=version["occurred_at"],
+            filename=version.get("filename", ""),
+            digest=version["content"]["digest"],
+            is_sent=self._kinds[source] == _MAILBOX,
+        )
 
     def _read(self, file: _File) -> OfficeText | None:
         try:
             text = _read_text(self._store, file.id)
         except Unreadable as error:
-            self._skipped[file.id] = _why(error)
+            self._skipped[file.id] = file.why = _why(error)
             return None
         return text if text and text.digest else None
 
@@ -409,39 +422,53 @@ class Texts:
 
         If the sent copy has a text, a file with the same text comes first. If there is
         none, this compares the text with that of each file. What nearly all of the
-        nearest files have is their template, and does not count. Without a text, as for
-        a PDF, it looks for the workbook or the document with the same filename without
-        the ending. If two of these differ, there is no candidate.
+        nearest files have is their template, and counts little or nothing. Without a
+        text, as for a PDF, it looks for the workbook or the document with the same
+        filename without the ending. If two of these differ, there is no candidate.
 
         Call `update` first. Raises ValueError if the person may not see one of the
         Events, or if reader is that of another cell.
         """
+        times = [(one, _sent_at(one.occurred_at, one.recorded_at)) for one in sends]
+        found = {
+            send.id: one for send, one in self._candidates(reader, principals, times)
+        }
+        for send, _ in times:
+            if send.id not in found:
+                raise ValueError(f"the person may see no Event {send.id}")
+        return {id: one for id, one in found.items() if one}
+
+    def _candidates(
+        self,
+        reader: Reader,
+        principals: Iterable[Principal],
+        sends: Iterable[tuple[Event, int]],
+    ) -> Iterator[tuple[Event, Candidate | None]]:
+        """Yield each Event with its candidate. To find one takes time, so the caller
+        can stop when it has enough of them.
+
+        Each Event comes with the time of the send, as `Candidate.was_saved_before` uses
+        it. An Event that the person may not see is left out.
+        """
         if reader.cell_id != self._store.cell_id:
             raise ValueError("the reader is that of another cell")
         sends = list(sends)
-        wanted = {send.id for send in sends} | self._of_document.keys()
+        wanted = {send.id for send, _ in sends} | self._of_document.keys()
         visible = reader.visible(principals, wanted)
-        for send in sends:
-            if send.id not in visible:
-                raise ValueError(f"the person may see no Event {send.id}")
         view = _View(self._store, self._index, self._texts.values(), visible)
-        found = {}
-        for send in sends:
+        for send, time in sends:
+            if send.id not in visible:
+                continue
             sent = self._files.get(send.target_id)
             if sent is None or not sent.is_sent:
-                continue
-            # The time comes from the message, where it can have any year.
-            time = min(instant(send.occurred_at), instant(send.recorded_at))
-            if sent.text and (equal := view.equal_text(sent.text, time)):
-                one = equal
+                yield send, None
+            elif sent.text and (equal := view.equal_text(sent.text, time)):
+                yield send, equal
             elif sent.text and sent.text.is_compared:
-                one = view.near_text(sent, time, self._of_document)
+                yield send, view.near_text(sent, time, self._of_document)
             else:
                 files = self._of_stem.get(_stem(sent.filename), {})
-                one = view.same_name(files.values(), time)
-            if one:
-                found[send.id] = one
-        return found
+                yield send, view.same_name(files.values(), time)
 
 
 class _View:
@@ -643,6 +670,12 @@ class _View:
         return Candidate(first.id, "same-name", was_saved_before=True)
 
 
+def _sent_at(occurred_at: str, recorded_at: str) -> int:
+    """Return the time of a send, from the two times of its Event. The first one is that
+    of the message, where it can have any year."""
+    return min(instant(occurred_at), instant(recorded_at))
+
+
 def _when(file: _File) -> tuple[int, int]:
     """Return what files are sorted by: when one was saved, and then the order in which
     the cell got them."""
@@ -710,19 +743,24 @@ def _evidence(text: _Text) -> str:
 
 # What the texts ask the store
 
+type _Row = tuple[int, dict[str, Any], dict[str, Any]]
+"""The `seq` and the body of a Version, and the body of its Document."""
+type _Column = Literal["id", "digest", "document_id"]
+
 
 @dataclass(frozen=True)
 class _Page:
     """What some of the records say that the texts need."""
 
-    versions: list[tuple[int, dict[str, Any], dict[str, Any]]]
-    """The `seq` and the body of each new Version, and of each older one that the cell
-    now keeps, and the body of its Document."""
+    versions: list[_Row]
+    """Each new Version, and each older one that the cell now keeps."""
     kept: set[str]
     """The Versions whose content the cell keeps by one of these records."""
     destroyed: list[str]
     linked: list[str]
     """The Versions that an Edge of the rule names."""
+    sends: list[tuple[str, int]]
+    """The target and the time of each Event that says that something was sent."""
 
 
 @_closing
@@ -755,26 +793,52 @@ def _page(store: Store, start: int, stop: int) -> _Page:
     )
     others = rows(
         """
-        SELECT type, target_id, CASE type WHEN 'edge' THEN body END
-        FROM mekoria.record
-        WHERE seq >= %(start)s AND seq < %(stop)s AND type IN ('tombstone', 'edge')
+        SELECT type, body FROM mekoria.record
+        WHERE seq >= %(start)s AND seq < %(stop)s
+        AND type IN ('tombstone', 'edge', 'event')
         """
     )
-    edges = [json.loads(body) for _, _, body in others if body]
+    of_type = defaultdict(list)
+    for type, body in others:
+        of_type[type].append(json.loads(body))
     return _Page(
-        versions=[
-            (seq, json.loads(version), json.loads(document))
-            for seq, version, document in versions
-        ],
+        versions=_parsed(versions),
         kept={str(id) for [id] in kept},
-        destroyed=[str(id) for type, id, _ in others if type == "tombstone"],
+        destroyed=[one["target_id"] for one in of_type["tombstone"]],
         linked=[
             edge[end]
-            for edge in edges
+            for edge in of_type["edge"]
             if edge["decided_by"].get("rule") == _EQUAL_TEXT
             for end in ("subject_id", "object_id")
         ],
+        sends=[
+            (event["target_id"], _sent_at(event["occurred_at"], event["recorded_at"]))
+            for event in of_type["event"]
+            if event["action"] == "sent_external"
+        ],
     )
+
+
+def _parsed(rows: Iterable[tuple[int, str, str]]) -> list[_Row]:
+    return [
+        (seq, json.loads(version), json.loads(document))
+        for seq, version, document in rows
+    ]
+
+
+@_closing
+def _versions(store: Store, column: _Column, values: Iterable[str]) -> list[_Row]:
+    """Return the Versions that have one of some values in a column, in the order of
+    `seq`. The values are ids or digests, as the records have them."""
+    of_text = from_text if column == "digest" else UUID
+    query = f"""
+        SELECT v.seq, v.body, d.body FROM mekoria.record AS v
+        JOIN mekoria.record AS d ON d.id = v.document_id
+        WHERE v.type = 'version' AND v.{column} = ANY(%s) ORDER BY v.seq
+    """
+    wanted = [of_text(one) for one in set(values)]
+    rows = store._connection.execute(query.encode(), [wanted])
+    return _parsed(rows.fetchall())
 
 
 @_closing

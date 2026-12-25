@@ -6,24 +6,39 @@
 reads them and exports them. It can also keep the content of Versions, encrypted, in a
 directory, and destroy it. `Reader` reads them as one person may see them, by the
 access lists of the sources. `Texts` finds the file that a sent copy was made from.
-`restore_store` makes the store of a cell again, from its exports and a copy of the
-directory of its content.
+`questions` asks a person about the files that they sent, and `report` says what is
+known about each. `restore_store` makes the store of a cell again, from its exports and
+a copy of the directory of its content.
 """
 
 from mekoria_core.reader import Principal, Reader
 from mekoria_core.restore import Restored, restore_store
 from mekoria_core.store import RunResult, Store, create_store
 from mekoria_core.texts import Candidate, Reading, Texts
+from mekoria_core.triage import (
+    FileQuestion,
+    ReasonQuestion,
+    Report,
+    SentFile,
+    questions,
+    report,
+)
 
 __all__ = [
     "Candidate",
+    "FileQuestion",
     "Principal",
     "Reader",
     "Reading",
+    "ReasonQuestion",
+    "Report",
     "Restored",
     "RunResult",
+    "SentFile",
     "Store",
     "Texts",
     "create_store",
+    "questions",
+    "report",
     "restore_store",
 ]

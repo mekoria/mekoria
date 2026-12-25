@@ -479,7 +479,8 @@ class Stop(BaseException):
 def stop_at(place: int, function: Callable[[], object]) -> bool:
     """Stop a call before one of the lines that change the texts, and tell whether it
     had so many."""
-    names = {"_read_page", "_add", "_forget", "_stem", "_sample", "add", "remove"}
+    names = {"_read_page", "_file", "_read", "_add", "_forget", "_stem", "_sample"}
+    names |= {"add", "remove"}
     lines = 0
 
     def tracer(frame: FrameType, kind: str, _: Any) -> Any:
@@ -512,7 +513,11 @@ def state(one: Texts) -> Any:
         {key: (set(text.files), set(text.sent)) for key, text in one._texts.items()},
         {key: set(files) for key, files in one._of_document.items() if files},
         {key: set(files) for key, files in one._of_stem.items() if files},
-        {id: file.text and file.text.digest for id, file in one._files.items()},
+        {
+            id: (file.text and file.text.digest, file.why)
+            for id, file in one._files.items()
+        },
+        one._sent_at,
         {
             (pair >> 24, names[pair & 0xFFFFFF])
             for run in (*index._runs, index._last)
@@ -537,7 +542,7 @@ def test_an_update_that_stops_at_any_line(company, monkeypatch):
     company.texts.update()
 
     def forget(one: Texts, ids: list[str]) -> Callable[[], None]:
-        return lambda: one._read_page(texts._Page([], set(), ids, []))
+        return lambda: one._read_page(texts._Page([], set(), ids, [], []))
 
     for gone in ([], files[:2], [files[0], files[4], files[5]]):
         whole = Texts(company.store)
@@ -588,7 +593,7 @@ def test_a_content_that_is_gone_after_an_update_that_stopped(
         gone.add(files[which])
         one.update()
         if is_destroyed:
-            one._read_page(texts._Page([], set(), [*gone], []))
+            one._read_page(texts._Page([], set(), [*gone], [], []))
             index = one._index
             pairs = [pair for run in (*index._runs, index._last) for pair in run]
             assert {pair & 0xFFFFFF for pair in pairs} == {
