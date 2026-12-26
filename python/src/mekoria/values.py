@@ -1,5 +1,6 @@
 """JSON, digests and timestamps as spec sections 2 and 3 define them."""
 
+import codecs
 import hashlib
 import json
 import math
@@ -210,6 +211,10 @@ def _canonical_number(value: int | float) -> str:
     rest = f".{digits[1:]}" if len(digits) > 1 else ""
     return f"{sign}{digits[0]}{rest}e{point - 1:+d}"
 
+
+# Python imports a codec at its first use, and an interrupt in that import can leave
+# the process without the codec. `_canonical` would then always fail for an object.
+codecs.lookup("utf-16-be")
 
 _ENCODER = json.JSONEncoder(
     ensure_ascii=False, check_circular=False, sort_keys=True, separators=(",", ":")
