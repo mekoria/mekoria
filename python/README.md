@@ -566,8 +566,10 @@ print(result.export, result.skipped)
 - If your connector reads files of the computer that it runs on, define
   `check_directory(directory)` too. It raises a `ValueError` if the directory is
   among those files. `run` calls it with the directory of the exports and with each
-  export, and a store of [`mekoria-core`](../core/) with its own directories, before
-  they call `sync`. Otherwise each run would read what the runs before wrote.
+  export, and a store of
+  [`mekoria-core`](https://github.com/mekoria/mekoria/tree/main/core) with its own
+  directories, before they call `sync`. Otherwise each run would read what the runs
+  before wrote.
 - If the source says who can read a version, give that in `access`. A store of
   `mekoria-core` shows a document only by the list that the connector gave last. So
   give a version again when only its list changes. Or define `lists_of(documents)`,
@@ -632,8 +634,8 @@ open, or that changes after it was listed, is in `result.skipped`. Its module sa
 how it encodes names.
 
 The connector does not read who can open a file. If you keep the records in a store
-of [`mekoria-core`](../core/), say it for each folder. Otherwise a reader of the store
-sees no file:
+of [`mekoria-core`](https://github.com/mekoria/mekoria/tree/main/core), say it for each
+folder. Otherwise a reader of the store sees no file:
 
 ```python
 from mekoria.models import AccessEntry
