@@ -59,9 +59,12 @@ becomes a normal one. Until that release, the name `mekoria` is not reserved.
    ```sh
    cd python
    uv version 0.1.0a1
+   cd ../core
+   uv lock
    ```
 
-   This changes `pyproject.toml` and `uv.lock`.
+   This changes `python/pyproject.toml` and both `uv.lock` files. The one in
+   `core/` has the version too, and CI fails if it is another one.
 
 2. Tag the commit that `main` has after the merge, and push the tag:
 
