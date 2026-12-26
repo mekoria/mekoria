@@ -716,7 +716,8 @@ reads the mailbox from `since` and writes nothing:
 - `outside` has each domain that counts as outside. If one is of the company, add it
   to `inside`. Otherwise each colleague there is recorded as someone outside.
 - `senders` has each address in From that is not the owner's. If one is, such as an
-  alias, add it to the argument `senders`.
+  alias, add it to the argument `senders`. Gmail can replace the address that a program
+  wrote there with another one of the account.
 - `files` has the digest of each file that is in 20 messages or more. Add those that
   say nothing, such as standard terms, to `leave_out`.
 - `left_out` has the messages that a run would not record in full, with the reason.
@@ -742,9 +743,12 @@ while True:
   colleagues there, the message is neither recorded nor listed. Reports from 2010 and
   2011 say that Gmail keeps such a copy of what a program like Thunderbird sends
   through it ([1](https://bugzilla.mozilla.org/show_bug.cgi?id=589303),
-  [2](https://bugzilla.mozilla.org/show_bug.cgi?id=693495)). We have not tested this. So
-  before the first run, send a message with a recipient in To and one in Bcc from each
-  program that the owner uses, and look for the `Bcc:` header in the copy.
+  [2](https://bugzilla.mozilla.org/show_bug.cgi?id=693495)). In our test in December
+  2026, a personal Gmail account kept the header, for one message from its web page and
+  for one from Apple Mail. We have not tested Google Workspace, another program or
+  another server. So before the first run, send a message with a recipient in To and one
+  in Bcc from each program that the owner uses, and look for the `Bcc:` header in the
+  copy.
 - It records no message without a file, no subject, no text of a mail and no recipient
   inside. It also leaves out images that the text shows, signatures, keys, invitations
   and parts of the type `text/rfc822-headers`, which have the subject of another

@@ -138,9 +138,14 @@ at all, because its hash is in the record tree.
   company, and is neither recorded nor listed. Two reports to Mozilla from
   [2010](https://bugzilla.mozilla.org/show_bug.cgi?id=589303) and
   [2011](https://bugzilla.mozilla.org/show_bug.cgi?id=693495) say that Gmail keeps such
-  a copy of what another mail program sends through it. We have not tested this. They do
-  not speak of mail that is written in Gmail itself. So the connector does not refuse
-  Gmail, and the README says how to check a mailbox before the first run.
+  a copy of what another mail program sends through it. On 2026-12-27, a personal Gmail
+  account kept the header in both messages of a test: one from its web page, and one
+  from Apple Mail 16.0 on macOS 27.3.1. The copies were the same on the web page and in
+  Apple Mail, which reads them over IMAP. In the second one, the Bcc is above the lines
+  that the servers of Gmail add, so Gmail seems to write it, and not the program. We
+  have not tested Google Workspace or another program, such as Thunderbird. So the
+  connector does not refuse Gmail, and the README says how to check a mailbox before the
+  first run.
 - If the folder has two copies of a message, the first one that is read gives the Event.
   Only one of them can have the recipients in Bcc. A later copy with another recipient
   is listed if the same run read both, and otherwise nothing tells of it.
