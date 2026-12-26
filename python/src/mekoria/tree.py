@@ -32,7 +32,10 @@ class Piece(NamedTuple):
 
 
 def leaf_hash(record: dict[str, Any]) -> bytes:
-    """Return the hash of a record's leaf."""
+    """Return the hash of a record's leaf.
+
+    Raises what `values.canonical` raises, and a ValueError for any lone surrogate.
+    """
     return hashlib.sha512(b"\x00" + canonical(record).encode("utf-8")).digest()
 
 

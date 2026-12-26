@@ -215,6 +215,16 @@ def _defaults(model: type[BaseModel]) -> dict[str, Any]:
     return {name: field.default for name, field in fields if not field.is_required()}
 
 
+@cache
+def _written(model: type[BaseModel]) -> frozenset[str]:
+    """Return the names of the fields that a model does not exclude from its JSON.
+
+    The answer, and the model with it, is kept until the program ends.
+    """
+    fields = model.model_fields.items()
+    return frozenset(name for name, field in fields if not field.exclude)
+
+
 class _Object(BaseModel):
     """A JSON object of the spec. It cannot be changed.
 
@@ -310,6 +320,7 @@ class _Object(BaseModel):
 
     @model_serializer(mode="wrap")
     def _leave_out_absent(self, handler) -> dict[str, Any]:
+        # For Pydantic's own ways to write an object, which `to_dict` does not use.
         defaults = _defaults(type(self))
         return {
             name: value
@@ -318,8 +329,35 @@ class _Object(BaseModel):
         }
 
     def to_dict(self) -> dict[str, Any]:
-        """Return the JSON object, with only the fields that it has."""
-        return self.model_dump(mode="json")
+        """Return the JSON object, with only the fields that it has.
+
+        A field that a subclass adds is in it as it is, unless it has `exclude`. The
+        other ways to change what Pydantic writes, such as an alias or a
+        `field_serializer`, do nothing here.
+        """
+        # Not with Pydantic: it turns a KeyboardInterrupt in a serializer into a
+        # ValueError, and a good record then looks broken.
+        return _to_json(self)
+
+
+def _to_json(value: Any) -> Any:
+    """Return an object, or a value in one, as JSON has it, in new lists and dicts."""
+    if isinstance(value, _Object):
+        defaults, written = _defaults(type(value)), _written(type(value))
+        fields = {
+            # Most values are a str, and a call for each takes time.
+            name: item if type(item) is str else _to_json(item)
+            # This also has what a cached_property of a subclass has returned.
+            for name, item in vars(value).items()
+            if name in written and (item is not None or name not in defaults)
+        }
+        extra = value.__pydantic_extra__
+        return fields | _to_json(extra) if extra else fields
+    if isinstance(value, dict):
+        return {name: _to_json(item) for name, item in value.items()}
+    if isinstance(value, tuple | list):
+        return [_to_json(item) for item in value]
+    return value
 
 
 T = TypeVar("T", bound=_Object)

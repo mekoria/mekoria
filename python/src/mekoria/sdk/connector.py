@@ -90,6 +90,10 @@ class Connector(ABC):
         connector with no cursor can return everything each time. Leaving out a
         version or an event that the cell does not have loses it.
 
+        Give the versions of a document with the oldest one first. The first one that
+        the cell gets makes the Document, with its own `occurred_at`, and no record is
+        changed later.
+
         Return a version again when there is a new event about it: `run` writes
         the events that the cell does not have, and does not read the content.
 

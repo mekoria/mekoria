@@ -1,9 +1,11 @@
 """The record tree of the package, against the tree that the tests compute from the
 definitions in the spec."""
 
+import builtins
 import json
 import random
 import time
+from datetime import date
 from functools import cache
 
 import pytest
@@ -35,6 +37,25 @@ def test_the_hash_of_a_record():
         assert tree.from_text(expected) == tree.leaf_hash(record.to_dict())
         # Pydantic gives an array as a tuple here.
         assert tree.from_text(expected) == tree.leaf_hash(record.model_dump())
+
+
+@pytest.mark.parametrize("number", ["nan", "inf", "-inf"])
+def test_no_hash_of_a_number_that_json_does_not_have(number):
+    value = float(number)
+    for record in ({"x": value}, {"x": [{"y": value}]}, {"x": (1, value)}):
+        with pytest.raises(ValueError, match=f"JSON has no number {number}"):
+            tree.leaf_hash(record)
+
+
+def test_no_hash_of_a_type_that_json_does_not_have():
+    others: list[object] = [b"x", {1}, date(2026, 1, 5), {1: "x"}, {None: "x"}]
+    # Python 3.15 has one more type that json.dumps takes.
+    if frozen := getattr(builtins, "frozendict", None):
+        others.append(frozen({"b": 1, "a": 2}))
+    for value in others:
+        for record in ({"x": value}, {"é": [value]}):
+            with pytest.raises(TypeError, match="JSON"):
+                tree.leaf_hash(record)
 
 
 def test_the_root_of_each_number_of_records():

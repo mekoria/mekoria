@@ -4,11 +4,16 @@ import copy
 import inspect
 import json
 import random
+import subprocess
+import sys
 from collections import ChainMap
+from collections.abc import Callable
+from functools import cached_property, partial
+from itertools import count, takewhile
 
 import pytest
 import spec_support
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from spec_support import RECORD_TYPES, SCHEMAS, UUID_V5, UUID_V7, example, validator
 from test_spec_schema import (
     NESTED_OBJECTS,
@@ -124,6 +129,40 @@ def test_records_are_written_as_they_were_read():
         assert canonical(read.to_dict()) == canonical(record)
         assert read_record(read.to_json().encode()) == read
         assert "\n" not in read.to_json()
+
+
+def json_of(thing: BaseModel) -> str:
+    return json.dumps(thing.model_dump(mode="json"), ensure_ascii=False)
+
+
+def test_the_json_is_what_pydantic_writes():
+    """The same values in the same order, which has the custom labels last."""
+    labels = {"x-b": [1.5, {"b": None, "a": ""}], "confidentiality": "public"}
+    labels["x-a"] = None
+    for form in record_forms():
+        for record in map(record_from_dict, (form, form | {"labels": labels})):
+            assert json.dumps(record.to_dict(), ensure_ascii=False) == json_of(record)
+        assert list(record.to_dict()["labels"]) == ["confidentiality", "x-b", "x-a"]
+
+
+class Quote(Version):
+    """A version, as a user of the package could extend it."""
+
+    note: str = Field("", exclude=True)
+
+    @cached_property
+    def day(self) -> str:
+        return self.occurred_at[:10]
+
+
+def test_what_is_no_field_of_a_subclass_is_not_written():
+    version = record_from_dict(example("version"))
+    quote = Quote.model_validate({**example("version"), "note": "call them"})
+    assert quote.day == version.occurred_at[:10]
+
+    assert quote.note == "call them"
+    assert quote.to_dict() == version.to_dict()
+    assert quote.leaf_hash() == version.leaf_hash()
 
 
 def test_models_agree_with_the_schemas_on_changed_records():
@@ -585,6 +624,71 @@ def test_record_has_its_leaf_hash(labels):
     for form in record_forms():
         record = {**form, "labels": labels}
         assert record_from_dict(record).leaf_hash() == spec_support.leaf_hash(record)
+
+
+def interrupt(call: Callable[[], object], at: int) -> bool:
+    """Make a call, with a KeyboardInterrupt at one of the lines of Python that it runs,
+    as Ctrl-C can raise it. Return whether it runs so many lines.
+
+    Python and Pydantic lose an interrupt in a few places of their own, such as the
+    callback of a weak reference. The call then goes on. The package loses none.
+    """
+    module = None
+
+    def trace(frame, event, _):
+        nonlocal at, module
+        at -= event == "line"
+        if at < 0:
+            module = frame.f_globals.get("__name__", "")
+            raise KeyboardInterrupt
+        return trace
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        call()
+    except KeyboardInterrupt:
+        pass
+    else:
+        assert not (module or "").startswith("mekoria"), "the interrupt is lost"
+    finally:
+        sys.settrace(before)
+    return module is not None
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda record: record.to_dict(),
+        lambda record: record.to_json(),
+        lambda record: record.leaf_hash(),
+        lambda record: record == record.model_copy(),
+        lambda record: record_from_dict(record.to_dict()),
+        lambda record: read_record(record.to_json().encode()),
+    ],
+    ids=["to_dict", "to_json", "leaf_hash", "equal", "from_dict", "read"],
+)
+def test_an_interrupt_is_no_other_error(call):
+    """Pydantic turns one in a serializer into a ValueError, which blames the record."""
+    for form in record_forms():
+        record = record_from_dict(form)
+        lines = takewhile(partial(interrupt, partial(call, record)), count())
+        assert len(list(lines)) > 5
+
+
+def test_the_first_hash_imports_nothing():
+    """After an interrupt in the import of a codec, Python can be without it."""
+    code = """if True:
+        import sys
+        from mekoria.tree import leaf_hash
+        before = set(sys.modules)
+        leaf_hash({"é": 1.5})
+        print(sorted(set(sys.modules) - before))
+    """
+    command = [sys.executable, "-c", code]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    assert (done.stdout, done.stderr) == ("[]\n", "")
 
 
 def test_leaf_hash_covers_the_position_and_the_salt():

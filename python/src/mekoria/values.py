@@ -1,5 +1,6 @@
 """JSON, digests and timestamps as spec sections 2 and 3 define them."""
 
+import codecs
 import hashlib
 import json
 import math
@@ -188,6 +189,8 @@ def parse(data: bytes, limits: Limits) -> Any:
 def _canonical_number(value: int | float) -> str:
     """Write a number as ECMAScript does, which RFC 8785 asks for."""
     value = float(value)
+    if not math.isfinite(value):
+        raise ValueError(f"JSON has no number {value}")
     if value.is_integer() and abs(value) <= MAX_INTEGER:
         return str(int(value))
     sign = "-" if value < 0 else ""
@@ -209,6 +212,10 @@ def _canonical_number(value: int | float) -> str:
     return f"{sign}{digits[0]}{rest}e{point - 1:+d}"
 
 
+# Python imports a codec at its first use, and an interrupt in that import can leave
+# the process without the codec. `_canonical` would then always fail for an object.
+codecs.lookup("utf-16-be")
+
 _ENCODER = json.JSONEncoder(
     ensure_ascii=False, check_circular=False, sort_keys=True, separators=(",", ":")
 )
@@ -217,7 +224,10 @@ _ENCODER = json.JSONEncoder(
 def canonical(value: Any) -> str:
     """Serialize with the JSON Canonicalization Scheme, RFC 8785.
 
-    A tuple is written as an array, like a list.
+    A tuple is written as an array, like a list. Raises a TypeError for a value of a
+    type that JSON does not have, a ValueError for NaN, the infinities and a name with
+    a lone surrogate, and an OverflowError for an integer that is too large for a
+    double.
     """
     # Python's encoder is in C, and most records have only what it writes as RFC 8785
     # does.
@@ -247,6 +257,8 @@ def _is_plain(value: Any) -> bool:
 
 def _canonical(value: Any) -> str:
     if isinstance(value, dict):
+        if not all(isinstance(name, str) for name in value):
+            raise TypeError("a name in a JSON object is a str")
         # RFC 8785 sorts names by their UTF-16 code units.
         names = sorted(value, key=lambda name: name.encode("utf-16-be"))
         members = (f"{_canonical(name)}:{_canonical(value[name])}" for name in names)
@@ -255,7 +267,11 @@ def _canonical(value: Any) -> str:
         return "[" + ",".join(map(_canonical, value)) + "]"
     if isinstance(value, int | float) and not isinstance(value, bool):
         return _canonical_number(value)
-    return json.dumps(value, ensure_ascii=False)
+    if value is None or isinstance(value, str | bool):
+        return json.dumps(value, ensure_ascii=False)
+    # json.dumps takes more, such as the frozendict of Python 3.15, and does not write
+    # it as RFC 8785 does.
+    raise TypeError(f"JSON has no {type(value).__name__}")
 
 
 def sha512(data: bytes) -> str:

@@ -544,6 +544,8 @@ print(result.export, result.skipped)
   version that can never be read keeps the cursor where it is: leave it out in
   `sync` once you know that.
 - `occurred_at` is a timestamp, which `mekoria.values.timestamp` makes.
+- Give the versions of a document with the oldest one first. The Document gets the
+  `occurred_at` of the first one that the cell gets, and keeps it.
 - The content file in the export has the name `filename` if section 7.3 of the spec
   takes it: every system accepts it as a file name, and it is in Unicode
   Normalization Form C. Otherwise the file is called `content`. The Version's
