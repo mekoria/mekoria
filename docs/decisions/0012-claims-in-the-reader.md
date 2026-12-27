@@ -73,8 +73,9 @@ package that was never released. Export the cell with the older version, and res
 ## Consequences
 
 - **A reason is not shown to the colleagues of a folder.** A send is an Event in a mailbox,
-  so only those who can read the mailbox see the send and its reason. A person cannot
-  share a reason yet.
+  so only those who can read the mailbox see the send and its reason. A person can share
+  the reason with them, and then there is a second Decision, about the file
+  ([0013](0013-shared-reasons.md)). The rule above decides who sees that one too.
 - **What the app has to say before a person writes a reason:** everyone who can read the
   message sees it, also people who get access later. It is free text, so it can name a
   file that they cannot open. And they learn that another version was sent before, also if
@@ -87,20 +88,25 @@ package that was never released. Export the cell with the older version, and res
   the name nor the folder. A file that was moved looks the same to her.
 - **If a file is moved, its links are gone for every reader.** They name the file at its old
   path, and nobody can read that one any more. The reason stays, because it is about the
-  send. `report` finds the file at its new path by its bytes, for the sends of the last 14
-  days, and only if it was not changed before the move. An app that shows older sends has
-  to find the files in the same way.
+  send, and a shared one is gone too. `report` finds the file at its new path by its
+  bytes, for the sends of the last 14 days, and only if it was not changed before the
+  move. An app that shows older sends has to find the files in the same way.
 - **A reason can have no send.** If someone takes back a send, because the message never
-  left, the reason stays. Whoever sees a reason can see its send. So one that is missing
-  was taken back, or the person can no longer see either of the two.
+  left, the reason stays. Whoever sees a reason about a send can see the send. So one that
+  is missing was taken back, or the person can no longer see either of the two. Those who
+  see only a shared reason cannot notice this. So `take_back` withdraws that one with the
+  send ([0013](0013-shared-reasons.md)).
 - **The "no" of a person is not shown.** It is an Edge of a rule that the person withdrew. An
   app that forgets the label would show it as a link. `report` has it for 14 days.
 - **The positions tell of hidden records.** Each record shows its `seq`, so a gap says that
   records were written there that the person may not see. In most cases, a reason about two
   files comes with a link, which has the next position. So if only one position is missing
   after a reason, a person who cannot see the link can guess that the earlier version was a
-  file of its own. A record keeps its position (spec
-  [3.5](../../spec/spec.md#35-the-record-tree)), so this cannot be hidden.
+  file of its own. After a shared reason, the next position is always missing for someone
+  who sees only that one: it has the reason about the send. If two are missing, the same
+  guess is possible. If a shared reason is taken back and the position after that Event is
+  missing, the person who did it may have written other words. A record keeps its position
+  (spec [3.5](../../spec/spec.md#35-the-record-tree)), so this cannot be hidden.
 - Whoever sees a send sees all its recipients with their names, also those in Bcc.
 - The name and the identifiers of a Person are those in the first item of the Source that
   named them, also if that item is hidden. So if it had a telephone number too, and the

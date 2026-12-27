@@ -775,7 +775,9 @@ while True:
 - It changes nothing on the server.
 - A copy in the folder does not prove that the message left. A gateway can hold it,
   or it can come back. To take back such an Event, write a `relabeled` Event with the
-  label `withdrawn`.
+  label `withdrawn`. If the records are in the store of
+  [`mekoria-core`](https://github.com/mekoria/mekoria/tree/main/core), use its `take_back`
+  instead. It also withdraws what else is wrong then.
 - It does not see a link to a file, a file in an archive, a file that is written into
   the text with uuencode, or a message that the mail program did not copy to the folder.
   A forwarded message with a file is in `left_out`.

@@ -128,7 +128,9 @@ at all, because its hash is in the record tree.
 - If two mailboxes have a message, such as that of a person and a shared one, each
   records the send of its own owner.
 - A copy in the folder does not prove that the message left. A gateway can hold it, or
-  it can come back. A person can take back the Event with the label `withdrawn`.
+  it can come back. A person can take back the Event with the label `withdrawn`. In the
+  store, `take_back` does it, because a shared reason is wrong then too
+  ([0013](0013-shared-reasons.md)).
 - The connector does not find a link to a file, a file in an archive, one that is
   written into the text with uuencode, a photo that the text shows, or mail that was not
   copied to the folder.

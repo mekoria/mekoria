@@ -70,7 +70,7 @@ one of these.
 | FR5 | Give all of it, or a part, to someone in a form that they can read without Mekoria. | DP5: exports, which are BagIt bags with JSON Lines and OCFL (spec 6 and 7) | CN2, CN4, CN6 | works from Python; there is no command |
 | FR6 | Let that person check it without trusting the one who gave it. | DP6: a validator that reads exports only, and checkpoints that the reader keeps elsewhere (spec 8 and 3.6) | CN2 | works; a checkpoint is not signed |
 | FR7 | Say which version was sent, and why. | DP7: rules that connect versions with events, and questions to a person for the rest | CN1 | the store finds the events about the same bytes, and the file of the cell that a sent copy was made from ([0009](decisions/0009-equal-text.md)), and works out the questions to a person ([0010](decisions/0010-questions.md)), also about two files whose names differ only in the version ([0011](decisions/0011-version-names.md)); no app shows them |
-| FR8 | Show each person only what the sources let them see. | DP8: the access list that each source gave last, kept by the store, and row-level security for the role of the readers ([0006](decisions/0006-access-lists.md)), also for the links and the reasons of people ([0012](decisions/0012-claims-in-the-reader.md)) | CN9 | works in the store; the connector for sent mail gives access lists, the one for a folder gives those that the caller writes, and no app gives principals |
+| FR8 | Show each person only what the sources let them see. | DP8: the access list that each source gave last, kept by the store, and row-level security for the role of the readers ([0006](decisions/0006-access-lists.md)), also for the links and the reasons of people ([0012](decisions/0012-claims-in-the-reader.md)), and a second Decision about the file if a person shares a reason ([0013](decisions/0013-shared-reasons.md)) | CN9 | works in the store; the connector for sent mail gives access lists, the one for a folder gives those that the caller writes, and no app gives principals |
 | FR9 | Change the software only when the customer decides, and show which public source it was built from. | DP9: releases that the customer pulls, with an attestation ([releasing](releasing.md)) | CN7 | the Python package only |
 | FR10 | Continue a cell from a copy of it. | DP10: a series of exports, and a copy of the directory of the content, which also has the keys and a log of every record ([0007](decisions/0007-restore.md)) | CN6, CN10 | works from Python; there is no command, and nothing makes the copies |
 | FR11 | Take back a claim that was wrong. | DP11: the label `withdrawn`, which only a `relabeled` Event gives, and only to an Edge, a Decision or an Event (spec [3.4](../spec/spec.md#34-labels)) | CN1, CN2 | works in the format and the store |
@@ -140,7 +140,11 @@ FR7, because DP7 reads the label of DP11.
   Event that names a recipient whom it leaves out, because the id of a Person confirms
   a guess at the address ([0008](decisions/0008-sent-mail.md)). It holds no Edge, no
   Decision and no Tombstone that names a record which it leaves out, because these say
-  something about that record ([0009](decisions/0009-equal-text.md)).
+  something about that record ([0009](decisions/0009-equal-text.md)). A label is
+  another matter: if the reason about the send is in the export, it has the `id` of the
+  shared one, also if that one is left out. And the export holds a shared reason without
+  the send, unless the filter leaves out its label
+  ([0013](decisions/0013-shared-reasons.md)).
 - **FR8 and DP3.** A reader reads a content through the store of DP3, and sees its key
   only with its Version.
 - **FR8 and DP2.** A run takes the lists of a Source as current, if the connector
@@ -189,8 +193,9 @@ and DP7: an answer can show a file. FR8 goes first here. Choose the access lists
 the questions, and after each change of DP7, compare the questions of a cell with those
 of one that never had the hidden files (`core/tests/test_triage.py`,
 `core/tests/test_series.py`). The answers of other people are the exception:
-[0010](decisions/0010-questions.md), [0011](decisions/0011-version-names.md) and
-[0012](decisions/0012-claims-in-the-reader.md) say what a person can notice of them.
+[0010](decisions/0010-questions.md), [0011](decisions/0011-version-names.md),
+[0012](decisions/0012-claims-in-the-reader.md) and
+[0013](decisions/0013-shared-reasons.md) say what a person can notice of them.
 
 Version 0.2 of the spec removed two other couplings, of FR1 with DP3 and of FR1 with
 DP5: see [The format](#the-format).
@@ -268,7 +273,7 @@ The parts of FR1 to FR5, of FR7, of FR8, of FR10 and of FR11 that `core/` satisf
 | S18 | FR7 | The app finds every valid Event about the bytes of a Version, in each Source. | The digest of each Version, saved with its record, and a search by it that leaves out withdrawn Events and checks no access list (`_insert`, `events`) |
 | S19 | FR7 | A sent copy is connected with a file of the cell that has the same text, and no rule connects it with a file that has another text. | The exact text of each Office file that the cell keeps, read as a stream with limits, and an Edge whose id has the name of the rule (`read_office`, `Texts.update`) |
 | S20 | FR7, FR8 | A person gets the file that a sent copy was most likely made from, and learns nothing of a file that they cannot see. | A comparison with only the files that the role of the readers gives for that person, by their texts or by their names (`Texts.candidates`, `Reader.visible`) |
-| S21 | FR7, FR11 | What a person answers is a claim that others can check, counts once, and can be taken back. | An Edge decided by the person, an Edge of the rule that they withdraw in the same transaction, or a Decision with their reason; the question has the ids of these records ([0010](decisions/0010-questions.md); `FileQuestion`, `ReasonQuestion`) |
+| S21 | FR7, FR11 | What a person answers is a claim that others can check, counts once, and can be taken back. | An Edge decided by the person, an Edge of the rule that they withdraw in the same transaction, or a Decision with their reason, and one more about the file if they share it; the question has the ids of these records, and labels connect the two Decisions, so that both are withdrawn together; one function withdraws a claim and the shared reasons that are wrong without it ([0010](decisions/0010-questions.md), [0013](decisions/0013-shared-reasons.md); `FileQuestion`, `ReasonQuestion`, `take_back`) |
 | S22 | FR7, FR8 | A person is asked only what nothing that they can read answers, only about a file that was sent outside lately, and learns nothing of what they cannot see. | Questions that are worked out for each call from the Versions that the role of the readers gives for that person, from the Events and the Edges about these, and from the names and the folders of the files; and limits of 14 days and five questions (`questions`, `read_name`) |
 | S23 | FR7, FR8 | A person sees a link or a reason only if they see everything that it names. `get`, `about` and `decisions` never give a withdrawn one, and a missing one tells no more than [0012](decisions/0012-claims-in-the-reader.md) says. | The Documents that a reader must be able to read, written with each record; one function that asks for all of them, for the policy and for the names; no Document for a claim that a rule or other software made; one SQL statement in each of the three methods for a claim and the Events that withdraw it; and only the names and the identifiers of the Persons (`_named`, `may_read_record`, `people`, `Reader`) |
 
@@ -294,7 +299,7 @@ The parts of FR1 to FR5, of FR7, of FR8, of FR10 and of FR11 that `core/` satisf
 | S18 events by the bytes | | x | | | | | | | | | | | | | | | x | X | | | | | |
 | S19 same text | | x | | | | x | | x | | | x | | | | | | | x | X | | | | |
 | S20 candidate | | | x | | | | | x | | | x | | | x | | | | | x | X | | | |
-| S21 answer | | x | | x | | x | | | | | | | | | | | | | | x | X | | |
+| S21 answer | | x | | x | | x | | | | | | | | | | | | x | | x | X | | |
 | S22 question | | x | x | | | | | | | | x | | | x | | | | x | x | x | x | X | |
 | S23 link or reason | | x | | x | | | | | | | | | | x | | | x | | | | x | | X |
 
@@ -353,6 +358,9 @@ before S20, S22 and S23, which take what it gives.
   question takes one answer: the second one would be lost.
 - **S21 and S2.** The Edge of a "no" and the Event that withdraws it are written in one
   transaction. Otherwise the Edge would be a valid claim for a moment.
+- **S21 and S18.** A "yes" counts for each send of the same bytes. So a shared reason that
+  is wrong without it can belong to another send than the "yes". `take_back` finds these
+  sends with S18, which asks no access list. So nobody may see what it returns.
 - **S21 and S20.** The Edge of a "no" has the name of the rule that found the candidate.
   If S20 gets a new rule, S22 finds its answers too, because it does not ask which rule
   it was.
@@ -386,7 +394,10 @@ before S20, S22 and S23, which take what it gives.
   person gives the same answer, S6 leaves out the Edge, and no Edge names their sends.
 - **S23 and S21.** Everything that an answer names decides who sees it. So a record that
   S21 adds to the evidence can hide the answer from someone who sees it today, and one
-  that it leaves out can show it to more people.
+  that it leaves out can show it to more people. A shared reason is a Decision about the
+  file for this cause. S21 writes it before the one about the send, which names it in a
+  label. `decisions` reads the last ones first, so it meets the one about the send first,
+  and leaves out the other one for a person who sees both.
 - **S23, S2 and S4.** The Documents of a claim are taken from the records that it names. So
   these have to come before it, in the tables or in the same call, as S4 checks.
 - **S23 and S17.** No export has these columns. The restore fills them with the same
@@ -479,6 +490,10 @@ one.
 | S21 | The app gives the Person who logged in as the one who answers. | A claim or a reason has the name of someone who did not say it. |
 | S21 | A person knows that their reason stays in the cell before they write it. | It has something that a person can ask to have removed, and only the label `withdrawn` can be added. |
 | S21, S23 | The app says who will see a reason before the person writes it: everyone who can read the message, also later. It says too that a reason tells of an earlier send. | Someone learns of a file or of a send that the person did not mean to show. The reason can be withdrawn, and stays in the records. |
+| S21, S23 | The app lets the person choose whether to share a reason, and shows them the file, its folder and who will see the reason ([0013](decisions/0013-shared-reasons.md)). | People who can open the file read words that were not meant for them. Nobody can stop this later. |
+| S21, S23 | The app takes back an answer or a send with `take_back`, and not with an Event of its own. | A wrong shared reason can stay. Those who can open the file read that it was sent, and cannot notice that this is wrong. |
+| S21, S22 | Before the app writes a shared reason, it works out the question again, and compares it with the one that the person saw. | If the "yes" or the send was taken back meanwhile, colleagues read a reason that is wrong. |
+| S21 | The app decides who may take back a claim: the person who wrote it, or someone who can read the message. | A person withdraws a reason that is right, also for those who can read the message. The records say who did it. |
 | S22 | Someone looks at the questions within 14 days after a send. | Nobody is asked, and the cell never learns the file or the reason. |
 | S10, E6 | The disk keeps what it was told to flush. | After a power loss, a record can be there without its content, or an export without all of its files. |
 

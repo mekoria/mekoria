@@ -58,16 +58,17 @@ version that they send.
 | no | The Edge `derived_from` that the rule of the candidate would write, and a `relabeled` Event of the person that withdraws it, both in one transaction. |
 | a reason | A Decision about the Event of the send, with the reason as the person stated it. |
 
-[0011](0011-version-names.md) has the answers about two files.
+[0011](0011-version-names.md) has the answers about two files. If a person shares a reason,
+there is one more Decision, about the file ([0013](0013-shared-reasons.md)).
 
 The spec has no record for "this file was not made from that one". An Edge of the rule
 that is withdrawn at once says it, and its `id` is the same each time. So the cell finds
 it again, and two people who say no write one Edge. Nobody can read it as a valid claim
 between the two writes, because there is no moment between them.
 
-The statement of the Decision is always the same sentence. A filename in it, or that
-another version was sent before, would stay in a filtered export that leaves out that
-file.
+The statement of the Decision is always the same sentence, and a shared reason has another
+one that is always the same. A filename in it, or that another version was sent before,
+would stay in a filtered export that leaves out that file.
 
 ## Considered options
 

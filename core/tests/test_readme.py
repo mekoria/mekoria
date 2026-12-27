@@ -2,6 +2,7 @@
 answers, as they are printed there."""
 
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +16,8 @@ from test_texts import Mailbox, day, quote
 from test_triage import Desk
 
 from mekoria import ids
-from mekoria.models import Event
-from mekoria_core import Texts
+from mekoria.models import Decision, Event
+from mekoria_core import Texts, take_back
 
 desk = test_triage.desk
 
@@ -32,11 +33,12 @@ def example(start: str) -> str:
 def ask(
     desk: Desk,
     monkeypatch: pytest.MonkeyPatch,
-    *answers: str,
+    *answers: str | Callable[[], str],
     skip: frozenset[str] = frozenset(),
 ) -> tuple[list[str], set[str]]:
-    """Run the example. It has to ask for just these answers. Return the types of the
-    new records, and the keys of the questions to skip the next time."""
+    """Run the example. It has to ask for just these answers. One can be a function that
+    does something while the example waits. Return the types of the new records, and the
+    keys of the questions to skip the next time."""
     code = example("from mekoria_core import questions")
     assert "tanaka@example.co.jp" in code and "skip = set()" in code
     code = code.replace("tanaka@example.co.jp", "alice")
@@ -51,7 +53,13 @@ def ask(
         "texts": desk.texts,
     }
     left = list(answers)
-    monkeypatch.setattr("builtins.input", lambda _: left.pop(0))
+
+    def answer(text: str) -> str:
+        print(text)
+        one = left.pop(0)
+        return one if isinstance(one, str) else one()
+
+    monkeypatch.setattr("builtins.input", answer)
     before = desk.store.size()
     exec(code, names)
     assert not left
@@ -73,7 +81,8 @@ def test_questions(desk, monkeypatch, capsys):
     assert skip == {one.key for one in desk.ask_all()}
     [reason] = [key for key in skip if key.startswith("reason:")]
     others = frozenset(skip - {reason})
-    types, again = ask(desk, monkeypatch, "The price was wrong.", skip=others)
+    answers = "The price was wrong.", "no"
+    types, again = ask(desk, monkeypatch, *answers, skip=others)
     assert (types, again) == (["decision"], others)
     assert ask(desk, monkeypatch, skip=others) == ([], others)
 
@@ -92,9 +101,11 @@ def test_at_most_five_questions(desk, monkeypatch):
     ("answers", "types"),
     [
         (("no",), ["edge", "event"]),
-        (("yes", "It was cheaper."), ["decision", "edge"]),
+        (("yes", "It was cheaper.", "yes"), ["decision", "decision", "edge"]),
+        # It is shared only after a yes.
+        (("yes", "It was cheaper.", ""), ["decision", "edge"]),
         # Every text is a reason after a yes.
-        (("yes", "no"), ["decision", "edge"]),
+        (("yes", "no", "no"), ["decision", "edge"]),
         (("yes", " "), []),
         (("",), []),
         (("No",), []),
@@ -107,6 +118,55 @@ def test_questions_about_two_files(desk, monkeypatch, capsys, answers, types):
     assert found == types and len(skip) == (not types)
     printed = capsys.readouterr().out
     assert "You sent q_v3.xlsx" in printed and "before it: /s q_v2.xlsx" in printed
+    assert "The file of this one: /s q_v3.xlsx\n" in printed
+    # They read who will see the reason, and what else, before they share it.
+    told = " ".join(printed.split())
+    for point in (
+        "with everyone who can open the file, now or later",
+        "who can open another file with the same content",
+        "or a later file with the same name in this folder",
+        "the file was sent outside, when and why",
+        "another version was sent before",
+        "your name and address",
+        "They do not see to whom it was sent, unless your words say it.",
+        "You cannot stop sharing it",
+        "your words stay in the records",
+    ):
+        assert (point in told) == (len(answers) == 3)
+
+
+@pytest.mark.parametrize(
+    ("wrong", "next_answers"),
+    [("yes", [""]), ("send", []), ("file", ["Cheaper.", "yes"])],
+)
+def test_a_question_that_changes_while_it_waits(
+    desk, monkeypatch, capsys, wrong, next_answers
+):
+    """Nobody reads a shared reason at a wrong file, and the person gets the question
+    that is right then."""
+    both, copy = ("alice", "bob"), quote(1, "x", "y")
+    for folder, first in (("beta", 2), ("acme", 1)):
+        desk.save(f"{folder}/q.xlsx", quote(1), first, who=both)
+    desk.send("q.xlsx", quote(1), 3)
+    file = desk.save("beta/q.xlsx", quote(1, "x"), 8, who=both)
+    other = desk.save("acme/q.xlsx", quote(1, "z"), 7, who=both)
+    sent = desk.send("q.xlsx", copy, 9)
+    me = desk.person("alice")
+    yes = desk.write_edge("derived_from", sent.target_id, file)
+
+    def meanwhile() -> str:
+        claim = sent if wrong == "send" else yes
+        desk.store.append(take_back(desk.store, claim, me))
+        if wrong == "file":
+            desk.write_edge("derived_from", sent.target_id, other)
+        return "yes"
+
+    ask(desk, monkeypatch, "It was wrong.", meanwhile, *next_answers)
+    assert capsys.readouterr().out.count("Your reason was not saved.") == 1
+    # Bob can open both files, and not the mailbox.
+    found = desk.reader.decisions(desk.principals("bob"))
+    right = [("Cheaper.", other)] if wrong == "file" else []
+    assert [(one.reason.text, one.subject_id) for one in found] == right
 
 
 def test_the_two_folders(desk, monkeypatch, capsys):
@@ -116,7 +176,7 @@ def test_the_two_folders(desk, monkeypatch, capsys):
     ask(desk, monkeypatch, "no", "no")
     printed = capsys.readouterr().out
     assert printed.index("/q/C m_v1.xlsx") < printed.index("/q m_v1.xlsx")
-    assert printed.count("you sent now is in /q\n") == 2
+    assert printed.count("The file of this one: /q m_v2.xlsx\n") == 2
 
 
 def test_an_answer_ends_other_questions(desk, monkeypatch):
@@ -185,6 +245,70 @@ def test_reasons(desk, capsys):
     assert shown("bob") == ""
     desk.withdraw(sent)
     assert shown("alice") == wrote
+
+
+def test_a_shared_reason(desk, capsys):
+    code = example("for decision in reader.decisions(tanaka)")
+    for path, on in (("s/q_v2.xlsx", 2), ("s/q_v3.xlsx", 5)):
+        desk.save(path, quote(1, path), on, who=("alice", "bob"))
+        desk.send(path[2:], quote(1, path), on + 1)
+    me = desk.person("alice")
+    desk.store.append(desk.ask_reason().because("New price.", me, is_shared=True))
+
+    def shown(who: str) -> list[str]:
+        exec(code, {"reader": desk.reader, "tanaka": desk.principals(who)})
+        return capsys.readouterr().out.splitlines()
+
+    wrote, sent = "alice wrote: New price.", f"about q_v3.xlsx that was sent {day(6)}"
+    assert shown("alice") == [wrote, sent, "to x@out.example"]
+    like_it = f"which was sent, or a file like it, {day(6)}"
+    assert shown("bob") == [wrote, "about /s q_v3.xlsx", like_it]
+
+
+def test_taking_an_answer_back(desk):
+    names: dict[str, Any] = {"person": desk.person("alice"), "store": desk.store}
+    exec(example("from mekoria_core import take_back"), names)
+    withdraw = names["withdraw"]
+
+    def words(who: str) -> list[str]:
+        found = desk.reader.decisions(desk.principals(who))
+        return [one.reason.text for one in found]
+
+    def answer(text: str) -> Decision:
+        """Answer the only question, and share the reason."""
+        drafts = desk.ask_reason().because(text, names["person"], is_shared=True)
+        [_, reason, *_] = desk.store.append(drafts)
+        assert isinstance(reason, Decision)
+        return reason
+
+    both, copy = ("alice", "bob"), quote(1, "x", "y")
+    desk.save("beta/q.xlsx", quote(1), 2, who=both)
+    desk.send("q.xlsx", quote(1), 3)
+    desk.save("beta/q.xlsx", quote(1, "x"), 8, who=both)
+    desk.send("q.xlsx", copy, 9)
+    [yes] = desk.store.append(desk.ask_file().yes(names["person"]))
+    # The reason is about this send, and the yes about the first one.
+    sent = desk.send("q.xlsx", copy, 12)
+
+    withdraw(answer("Wrong words."))
+    assert words("alice") == words("bob") == []
+    withdraw(answer("Wrong words."), "Better words. ")
+    assert (words("alice"), words("bob")) == (["Better words."], [])
+    [reason] = desk.reader.decisions(desk.principals("alice"))
+    withdraw(reason, " ")
+    assert words("alice") == []
+
+    reason = answer("ACME wants 10 % off.")
+    assert words("bob") == ["ACME wants 10 % off."]
+    withdraw(yes)
+    assert (words("alice"), words("bob")) == (["ACME wants 10 % off."], [])
+
+    withdraw(reason)
+    desk.store.append(desk.ask_file().yes(names["person"]))
+    answer("It was cheaper.")
+    assert words("bob") == ["It was cheaper."]
+    withdraw(sent)
+    assert (words("alice"), words("bob")) == (["It was cheaper."], [])
 
 
 def test_reasons_that_are_about_something_else(desk, capsys):

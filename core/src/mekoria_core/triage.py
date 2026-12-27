@@ -41,6 +41,7 @@ from mekoria.sdk import Draft
 from mekoria.values import instant
 from mekoria_core.names import is_older
 from mekoria_core.reader import Principal, Reader
+from mekoria_core.reasons import SHARED_AS, SHARED_REASON, withdrawal
 from mekoria_core.store import Store, _closing
 from mekoria_core.texts import (
     Candidate,
@@ -62,6 +63,16 @@ _MOST = 5
 _VERSION_NAME = "version-name"
 """The name of the rule whose withdrawn Edge says that two files are no versions of one.
 Every later version of this module has to read such an Edge like that."""
+_SENT = "This version was sent for the stated reason."
+"""The statement of each reason. It is always the same, and says nothing of the earlier
+file: a filtered export can leave that one out."""
+_FILE_SENT = (
+    "This version, or a file that was made from it or is nearly the same, was sent "
+    "outside for the stated reason."
+)
+"""The statement of each shared reason, which is about the file and not about the sent
+copy. What was sent can be a PDF of it, or a copy with a changed cell. Or the file was
+saved only after the send."""
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -87,8 +98,10 @@ class _Question:
     _keys: tuple[str, ...] = field(repr=False)
     """The names that the question can have had: one for each send, the first one
     first."""
-    _ids: tuple[str, str] = field(
-        init=False, repr=False, default_factory=lambda: (ids.uuid7(), ids.uuid7())
+    _ids: tuple[str, ...] = field(
+        init=False,
+        repr=False,
+        default_factory=lambda: (ids.uuid7(), ids.uuid7(), ids.uuid7()),
     )
     _answer: list[tuple[str, ...]] = field(init=False, repr=False, default_factory=list)
 
@@ -113,15 +126,9 @@ class _Question:
         ends = edge["relation"], edge["subject_id"], edge["object_id"]
         id = ids.edge_id(self.event.cell_id, *ends, rule)
         decided_by = {"kind": "rule", "rule": rule, "rule_version": "1"}
-        withdrawal = {
-            "action": "relabeled",
-            "actor_id": person_id,
-            "target_id": id,
-            "changes": {"set": {"withdrawn": True}},
-        }
         return [
             Draft(Edge, id, edge | {"decided_by": decided_by}),
-            Draft(Event, self._ids[1], withdrawal),
+            withdrawal(self._ids[1], id, person_id),
         ]
 
 
@@ -217,10 +224,12 @@ class ReasonQuestion(_Question):
         """Whether the two versions are of two Documents."""
         return self.file.document_id != self.earlier_file.document_id
 
-    def because(self, reason: str, person_id: str) -> list[Draft]:
+    def because(
+        self, reason: str, person_id: str, *, is_shared: bool = False
+    ) -> list[Draft]:
         """Return the Decision with the reason that the person stated. If the two are
         versions of two Documents, there can also be the Edge `derived_from` between
-        them. Write both in one call of `Store.append`.
+        them. Write all of them in one call of `Store.append`, in this order.
 
         The person said that both are versions of one file, and not which one was made
         from the other. So there is no Edge if the times or the names do not say that
@@ -234,21 +243,38 @@ class ReasonQuestion(_Question):
         that one is in a mailbox that they cannot read. The app has to say both before
         the person writes.
 
+        If is_shared, everyone who can open `file` sees the reason too, also if they
+        cannot read the message. Then a second Decision with the same words comes first,
+        about `file`. Show the name and the folder of `file` before the person chooses
+        this, and tell them what the README lists. They cannot stop it later. If the
+        reason is wrong, `take_back` withdraws both.
+
         person_id is the id of a Person of the cell. Raises ValueError if the reason is
-        empty, or if this question has another answer.
+        empty, or if this question has another answer. Whether the reason is shared is a
+        part of the answer.
         """
         if not reason.strip():
             raise ValueError("the reason is empty")
-        self._take("because", reason, person_id)
+        if is_shared and len(self._ids) < 3:
+            # An older version of this module pickled it, with no id for the third one.
+            raise ValueError("this question is too old to share a reason: get it again")
+        self._take("because", reason, person_id, *(["shared"] if is_shared else []))
         decision = {
             "subject_id": self.event.id,
-            # It is always the same, and says nothing of the earlier file: a filtered
-            # export can leave that one out.
-            "statement": "This version was sent for the stated reason.",
+            "statement": _SENT,
             "reason": {"kind": "stated", "text": reason, "stated_by": person_id},
             "occurred_at": self.event.occurred_at,
         }
-        drafts = [Draft(Decision, self._ids[0], decision)]
+        drafts = []
+        if is_shared:
+            shared = decision | {
+                "subject_id": self.file.id,
+                "statement": _FILE_SENT,
+                "labels": {SHARED_REASON: True},
+            }
+            drafts.append(Draft(Decision, self._ids[2], shared))
+            decision["labels"] = {SHARED_AS: self._ids[2]}
+        drafts.append(Draft(Decision, self._ids[0], decision))
         if self._is_derived:
             decided_by = {"kind": "person", "person_id": person_id}
             edge = self._edge() | {"decided_by": decided_by}

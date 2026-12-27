@@ -46,9 +46,9 @@ answer is no, and it would end the questions about files that belong together.
   before the other one had bytes of its own, and if the numbers or the dates in the names
   do not say the opposite. The times alone are not enough. A run sees only the last state
   of a file, so an old version that was saved again before the first run looks new.
-- The statement of the Decision is the same for every reason, and no longer says that
-  another version was sent before. In a filtered export without that version, the sentence
-  told of it.
+- The statement of the Decision is the same for every reason about a send, and no longer
+  says that another version was sent before. In a filtered export without that version,
+  the sentence told of it.
 
 **"Different files" is about the folders and the names that the two files had.** Within one
 folder it closes the series there. Between two folders it closes only the link between

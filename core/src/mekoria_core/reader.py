@@ -23,6 +23,7 @@ from psycopg.pq import TransactionStatus
 
 from mekoria.labels import Relabels
 from mekoria.models import Decision, Identifier, Record, Version, read_record
+from mekoria_core.reasons import SHARED_AS, SHARED_REASON
 from mekoria_core.store import (
     _PAGE,
     _TABLES_VERSION,
@@ -307,11 +308,18 @@ class Reader:
         """Yield the Decisions that a person may see, the one that was written last
         first. This leaves out the withdrawn ones.
 
+        A reason that someone shared is in the cell as two Decisions, one about the send
+        and one about the file. A person who may see both gets only the first one here.
+        `get`, `about` and `records` give both.
+
         The `recorded_at` of a Decision says when it was written. This reads up to 100
         of them at a time, each time with the access lists of that moment.
         """
         given = list(principals)
         before = 2**63 - 1
+        # The one about the send comes after the one about the file, so this meets it
+        # first.
+        shared: set[str] = set()
         while True:
             found = self._valid(
                 given,
@@ -324,7 +332,12 @@ class Reader:
             )
             for one, is_withdrawn in reversed(found):
                 if isinstance(one, Decision) and not is_withdrawn:
-                    yield one
+                    labels = one.labels.custom
+                    if one.id not in shared or SHARED_REASON not in labels:
+                        yield one
+                    # Another program can give the label any value.
+                    if isinstance(id := labels.get(SHARED_AS), str):
+                        shared.add(id)
             if len(found) < _FEW:
                 return
             before = found[0][0].seq

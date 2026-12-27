@@ -76,6 +76,11 @@ files" by a reason.
 _Avoid_: feedback, response
 
 **Reason**:
-Why a version was sent, in the words of a person. The spec also has reasons that software
-worked out, and these answer no question.
+Why a version was sent, in the words of a person. Those who can read the message see it.
+The spec also has reasons that software worked out, and these answer no question.
 _Avoid_: comment, note
+
+**Shared reason**:
+A reason that a person also shows to everyone who can open the file. The person chooses
+this with the answer, and cannot stop it later.
+_Avoid_: public reason, published reason

@@ -63,8 +63,10 @@ with Store("dbname=mekoria user=app") as store:
   computer dies during a run, it has none until the server ends the connection.
 - `append` writes records that do not come from a connector, such as a Decision.
   It takes a `Draft` for each one, and gives the record its `seq`, its `salt` and
-  its `recorded_at`. To take back a wrong claim, such as an Edge that a rule wrote by
-  mistake, append a `relabeled` Event that sets the label `withdrawn` on it.
+  its `recorded_at`. To take back a reason, a `yes` or a send, append what
+  [`take_back`](#taking-an-answer-back) returns. For another wrong claim, such as an Edge
+  that a rule wrote by mistake, append a `relabeled` Event that sets the label `withdrawn`
+  on it.
 - `events` gives what people did with the bytes of a Version: the Events about it, and
   about every other Version with the same digest, of any Source. It leaves out those
   that are withdrawn. It checks no access list, so do not show a person what it gives:
@@ -87,6 +89,8 @@ with Store("dbname=mekoria user=app") as store:
   records that it names is not there, and a `relabeled` Event or a Tombstone if its
   target is not ([0009](../docs/decisions/0009-equal-text.md)). An export can still
   [name a Source or a Person](../python/README.md#leave-records-out) that it leaves out.
+  If the filter leaves out a send, or one of its recipients, the reason about it is left
+  out too, but not the one that a person [shared](#sharing-a-reason).
   If the next export would hold the content of a Version, and the filter leaves out the
   Version, its Document or its Source by then, `export` refuses: start a new series in
   another directory. A Version does not get the labels of its Document (spec
@@ -247,14 +251,18 @@ Decision. This example shows the reasons that `tanaka` may see, the last one fir
 for decision in reader.decisions(tanaka):
     for person in reader.people(tanaka, [decision.id]).values():
         print(person.display_name, "wrote:", decision.reason.text)
-    for sent in reader.get(tanaka, [decision.subject_id]).values():
-        if sent.type != "event" or sent.action != "sent_external":
+    for one in reader.get(tanaka, [decision.subject_id]).values():
+        if "x-shared-reason" in decision.labels.custom and one.type == "version":
+            # Someone shared the reason, and tanaka cannot see the message.
+            print("about", one.location, one.filename)
+            print("which was sent, or a file like it,", decision.occurred_at)
+        if one.type != "event" or one.action != "sent_external":
             continue  # the reason is about something else, such as a Document
-        for copy in reader.get(tanaka, [sent.target_id]).values():
+        for copy in reader.get(tanaka, [one.target_id]).values():
             if copy.type == "version":
-                print("about", copy.filename, "that was sent", sent.occurred_at)
-        people = reader.people(tanaka, [sent.id])
-        for id in sent.recipients or ():
+                print("about", copy.filename, "that was sent", one.occurred_at)
+        people = reader.people(tanaka, [one.id])
+        for id in one.recipients or ():
             if id in people:
                 print("to", people[id].display_name)
 ```
@@ -262,7 +270,8 @@ for decision in reader.decisions(tanaka):
 - **A person sees an Edge or a Decision only if they see everything that it names:** both
   Versions of the Edge, the subject of the Decision, and each record in the evidence. So
   a colleague who can open the folder, and not the mailbox, sees the files and not the
-  reason. If the mailbox is shared, everyone who can read it sees the reasons.
+  reason, unless the person [shared it](#sharing-a-reason). If the mailbox is shared,
+  everyone who can read it sees the reasons.
 - **An Edge that a rule wrote is shown to nobody,** and neither is a reason that software
   worked out. Both are made from all the files of the cell, so also a missing one would
   tell of a hidden file. `report` says which files a sent copy is known to be.
@@ -271,19 +280,23 @@ for decision in reader.decisions(tanaka):
   in Bcc. The record of a Person is shown to nobody, because it has the time of the first
   item that named them, which can be a hidden one. The name and the identifiers are those
   of that item too.
-- **A reason that answers a question is always about a send.** An app of yours can write a
-  Decision about a Version, a Document or another Event too, with `append`. So the example
-  looks at the type first.
+- **A reason that answers a question is about a send. If it is shared, a second Decision
+  with the same words is about the file.** `decisions` gives a person who can see both only
+  the one about the send, so each reason comes once. `records`, `get` and `about` give
+  both.
+- An app of yours can write a Decision about a Version, a Document or another Event too,
+  with `append`. So the example looks at the type and the label first.
 - `decisions` reads 100 at a time, so to show the last ones, stop when you have enough.
   `recorded_at` says when a reason was written. The `occurred_at` of an answer is the time
   of the send.
 - **An access list can change between two calls.** Then a later call leaves out something
   that an earlier one named. So the example has a loop for each record, and no index.
-- **A reason can have no send.** If someone withdraws a send, because the message never
-  left, the reason stays, and `get` leaves out the send. `about` with the id of the send
-  gives the Event that says who withdrew it. Show such a reason as one for a send that was
-  taken back. If `about` gives no such Event, the person can no longer see the send, nor
-  the reason: the access list has changed since you read the reason, or is too old.
+- **A reason can have no send.** If someone [takes back](#taking-an-answer-back) a send,
+  because the message never left, the reason stays, and `get` leaves out the send. `about`
+  with the id of the send gives the Event that says who withdrew it. Show such a reason as
+  one for a send that was taken back. If `about` gives no such Event, the person can no
+  longer see the send, nor the reason: the access list has changed since you read the
+  reason, or is too old.
 - **If a file is moved, its Edges are gone.** They name the file at its old path, and nobody
   can read that one any more. The reason stays. `report` finds the file at its new path if
   its bytes are the same, for the sends of the last 14 days.
@@ -425,10 +438,23 @@ the files that were sent outside in the last 14 days. An answer becomes a record
 goes on with the example above, after `texts.update()`:
 
 ```python
-from mekoria_core import questions
+from mekoria_core import questions, report
 
 person = ids.person_id(mailbox, "email", "tanaka@example.co.jp")
 skip = set()  # keep it for the next call, such as in a table of the app
+SHARE = """Share this reason with everyone who can open the file, now or later? Also who
+can open another file with the same content, or a later file with the same name in this
+folder, can see it then. They learn that the file was sent outside, when and why, that
+another version was sent before, and your name and address. They do not see to whom it was
+sent, unless your words say it. You cannot stop sharing it, and your words stay in the
+records. yes or no: """
+
+
+def is_right(one):
+    """Say whether a question about a reason still has this send and this file."""
+    now = [sent.reason for sent in report(texts, reader, tanaka).sent if sent.reason]
+    return (one.event.id, one.file.id) in [(new.event.id, new.file.id) for new in now]
+
 
 for _ in range(5):  # people stop answering if there are many
     found = questions(texts, reader, tanaka, skip=skip)
@@ -448,8 +474,8 @@ for _ in range(5):  # people stop answering if there are many
         print(
             "Sent before it:", other.location, other.filename, one.earlier.occurred_at
         )
+        print("The file of this one:", one.file.location, one.file.filename)
         if one.is_other_file:
-            print("The file that you sent now is in", one.file.location)
             print("Are these two versions of one file?")
             answer = input("yes, no, or nothing if you do not know: ")
         if answer == "no":
@@ -457,7 +483,11 @@ for _ in range(5):  # people stop answering if there are many
         elif answer == "yes":
             reason = input("Why did you send this one after that one? ")
             if reason.strip():
-                drafts = one.because(reason, person)
+                is_shared = input(SHARE) == "yes"
+                if is_shared and not is_right(one):
+                    print("This question has changed. Your reason was not saved.")
+                    continue
+                drafts = one.because(reason, person, is_shared=is_shared)
     if drafts:
         store.append(drafts)
     else:
@@ -487,7 +517,8 @@ for _ in range(5):  # people stop answering if there are many
 - **"Why did you send this one after that one?"** comes if the file is known, another
   version of it was sent before, and no Decision has a reason that a person stated. If
   versions of several Documents were sent before, the last send counts. `because` returns
-  this Decision. Its subject is the Event of the send.
+  this Decision. Its subject is the Event of the send. If the person
+  [shares the reason](#sharing-a-reason), there is a second one about the file.
   - Several Documents can have the same bytes, as after a copy of a file. If one of them
     has the filename of the sent copy without its ending, only that one counts. If both
     versions were sent under the same filename, all of them count: a folder can have a
@@ -513,13 +544,13 @@ for _ in range(5):  # people stop answering if there are many
     should not name a file that these people cannot open.
   - It tells them that another version was sent before, also if that was from a mailbox
     that they cannot read. The question comes only if there was one.
-- **To take back a `yes` or a reason,** add a `relabeled` Event that gives the Edge or the
-  Decision the label `withdrawn`. **To take back a `no`, answer the question with `yes`:**
-  `report` still has it, in the field `question` of the sent file. It is there for the 14
-  days, and as long as no file of another Document is nearer. After that, the app has to
-  write such an Edge itself, `decided_by` the person. Do not remove the label from the
-  Edge of the `no`. Then the cell would say that the copy was made from the file, as if
-  the rule had decided it.
+- **To take back a reason or a `yes`, use `take_back`,** as
+  [below](#taking-an-answer-back).
+- **To take back a `no`, answer the question with `yes`:** `report` still has it, in the
+  field `question` of the sent file. It is there for the 14 days, and as long as no file
+  of another Document is nearer. After that, the app has to write such an Edge itself,
+  `decided_by` the person. Do not remove the label from the Edge of the `no`. Then the
+  cell would say that the copy was made from the file, as if the rule had decided it.
 - **The app says who answered.** The store does not check that the Person belongs to the
   one who logged in.
 - **Keep the object of a question until its answer comes,** in memory or with `pickle`. A
@@ -527,6 +558,13 @@ for _ in range(5):  # people stop answering if there are many
   and the answer would be about something that the person never saw. If you look a question
   up again by its `key`, compare `event.id` and `file.id` with what you showed, and for a
   question about a reason also `earlier_file.id` and `is_closed`.
+- **Before you write a shared reason, get the question again,** as `is_right` does in the
+  example. Somebody can have taken back the `yes` or the send while it waited. Then no sent
+  file in `report` has this question in its field `reason`, or its `event.id` or `file.id`
+  is another one. Do not share the reason in that case: colleagues would read it at a wrong
+  file, or for a send that never happened, and `take_back` did not see it. Do this before
+  you call `because`, and not again after a lost connection: the question is also gone if
+  your own answer was written.
 - One question takes one answer. If the connection was lost, give the drafts of the
   answer to `append` again: they keep their ids, so the answer is written once. Another
   answer to the same object raises `ValueError`. If `append` refuses the drafts with a
@@ -546,6 +584,109 @@ for _ in range(5):  # people stop answering if there are many
   `questions` took 0.1 to 0.3 seconds on a laptop, and `report` 0.3 to 1.1 seconds.
 
 [Decision 0010](../docs/decisions/0010-questions.md) has the reasons.
+
+#### Sharing a reason
+
+Only those who can read the message see a reason. With `is_shared=True`, everyone who can
+open the file sees it too. `because` then returns one more Decision with the same words,
+and its subject is `file`, the Version in the question.
+
+- **Let the person choose it for each reason, and do not choose it for them.** They can
+  share a reason only with the answer, not later.
+- **Show the name and the folder of the file each time.** The folder decides who will see
+  the reason. If the person has the same file in a folder of their own and in one of the
+  team, the question can be about their own. Then nobody else sees the reason.
+- **Tell the person before they share:**
+  - Everyone who can open this file will see the reason, now or later. Also who can open
+    another file with the same content, or a later file with the same name in this folder.
+  - These people learn that this version, or a file that was made from it, was sent
+    outside, when, and why. They learn who said so, with name and address, and that
+    another version was sent before.
+  - They do not see to whom it was sent, unless the words say it.
+  - Sharing cannot be stopped, and the words stay in the cell. The person can only take
+    back a reason that is wrong.
+- `Reader` does not show a shared reason to those who can open only another file with the
+  same content. The person is told of them, because an app that follows a file after a move
+  can show it to them later.
+- **If the file is moved, its readers no longer see the shared reason with `Reader`.** It
+  names the file at its old path. If the file is saved again at the same path, they still
+  see it.
+- The Decision about the file has the label `x-shared-reason`, and the one about the send
+  has `x-shared-as` with the `id` of the first one. So a program can tell a reason that a
+  person shared from a Decision about a file that another program wrote.
+- **An export can have a shared reason without the send.** This is so if its filter leaves
+  out the send, or one of its recipients, and keeps the file and the Person who stated the
+  reason. The person was not told of those who get exports. So let the filter leave out
+  each Decision with the label `x-shared-reason`, unless they may read it. If the export
+  has the reason about the send, its label `x-shared-as` still says that there was a
+  shared one.
+- **Another label counts for one of the two Decisions.** If you label a reason
+  `restricted` later, label the shared one too.
+
+[Decision 0013](../docs/decisions/0013-shared-reasons.md) has the reasons.
+
+#### Taking an answer back
+
+`take_back` returns the Events that withdraw an answer or a send. Give it a Decision, the
+Edge of a `yes`, or the Event of a send, as `Reader` returns it:
+
+```python
+from mekoria_core import take_back
+
+
+def withdraw(claim, words=""):
+    """Take back a wrong claim. A reason can get other words in its place."""
+    drafts = take_back(store, claim, person, instead=words.strip() or None)
+    # If the connection is lost here, append the same drafts again.
+    store.append(drafts)
+```
+
+| What was wrong | What `take_back` withdraws |
+|---|---|
+| a reason | the Decision, and the shared one if there is one |
+| a `yes`, because it named a wrong file | the Edge, and the shared reasons about this file, or one with the same bytes, that belong to a send of the same copy. If another Edge says that the file is the right one, these reasons stay. |
+| a send, because the message never left | the Event, and the shared reasons about it |
+
+- **Do not write these Events yourself.** Those who can open the file would still see the
+  shared reason, and could not notice that it is wrong. The person who takes back a claim
+  often cannot see it either, such as after the file was moved, or if a colleague shared
+  it. So `take_back` looks for it with the rights of the app. Show nobody the drafts: they
+  can name records that this person cannot see.
+- **The app decides who may take back a claim.** The store does not check it. Offer it only
+  to the person who wrote the claim, and to those who can read the message. Someone who
+  can only open the file gets the shared reason, and `take_back` accepts it too. Then both
+  are withdrawn, also for those who can read the message. So the person who wrote a reason
+  can take it back after they lost their access to the mailbox.
+- **With `instead`, there is a new reason about the same send,** stated by the person who
+  corrects it. It is not shared. It has the labels of the old one, such as `restricted`.
+  This works at any time. Do not wait for the question to come back: it does not if the 14
+  days have passed, if one of the two files is gone, or if somebody else has answered it
+  too.
+- **If the reason was taken back already, `instead` raises a `ValueError`.** The screen of
+  the person was old, so load the reasons again. If the shared one is still there, another
+  program withdrew only the one about the send. Then call `take_back` without `instead`.
+  Two people who correct a reason at the same moment can still write two.
+- **After a `yes` or a send was taken back, the reasons about the sends stay.** Those who
+  read them can see the send, or that it was taken back.
+- **Tell the person what cannot be undone.** If they take back a `yes` by mistake and say
+  yes again, the shared reasons do not come back, also not those of colleagues. And
+  everyone who saw such a reason can see who withdrew it, with name and address.
+- **One message in two mailboxes is two sends.** A shared reason belongs to one of them. If
+  the message never left, take back both Events.
+- **`take_back` does not compare texts.** A `yes` also counts for a copy with the same text
+  and other bytes.
+  - If someone shared a reason about a send of that copy, it stays after the `yes` is
+    taken back. The person who stated it can take it back, with the same words as
+    `instead`. Then only the reason about the send is left. Nobody else should do this:
+    the words would then be stated by them.
+  - If the right `yes` is for that copy, and a wrong one for this copy is taken back, a
+    reason that is right can be withdrawn too.
+- **It is not for a person who wants to stop sharing a true reason.** The label `withdrawn`
+  says that a claim is wrong. And `records` still gives the words to those who can open
+  the file.
+- If two files are no versions of one file, take back the Edge between them. It stays if
+  only the reason is taken back.
+- Those who could see a claim can see who took it back, and when.
 
 #### Versions that are files of their own
 
@@ -611,8 +752,9 @@ that was sent before, and `different_files` is one more answer.
   "different files" twice about one send, `report` has only the question about the file in
   the same folder, because that answer closed the whole folder. The other answer cannot be
   corrected there. So show both names and both folders here too.
-- **To take back a reason about two files,** withdraw the Decision and the Edge. With only
-  the Decision withdrawn, the cell still says that one was made from the other.
+- **To take back a reason about two files,** use [`take_back`](#taking-an-answer-back) for
+  the Decision, and once more for the Edge. With only the Decision withdrawn, the cell
+  still says that one was made from the other.
 - With 3,000 files that all have one name without their versions, `questions` took 0.8 to
   2.6 seconds on a laptop, and `report` 2.3 to 3.7 seconds.
 

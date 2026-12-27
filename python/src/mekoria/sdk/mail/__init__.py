@@ -32,7 +32,8 @@ say whether Microsoft 365 does so too. The connector knows Exchange by its greet
 administrator can change that text: then do not use this connector.
 
 A copy in the folder does not prove that the message left: a gateway can hold it, or it
-can come back. To take such an Event back, write a `relabeled` Event with `withdrawn`.
+can come back. To take such an Event back, write a `relabeled` Event with `withdrawn`,
+or use `take_back` of `mekoria_core` if the records are in its store.
 
 A copy can also have lost its Bcc header, and nothing tells of it. If it names someone
 outside in To or Cc, the Event lacks the recipients in Bcc. If it names only colleagues

@@ -92,6 +92,19 @@ def claim(
     return Draft(Edge, id, fields)
 
 
+def shared_reason(file: str, sent: str, who: str) -> list[Draft]:
+    """The two Decisions of a reason that a person shared."""
+    shared = decision(file, who)
+    labels: dict[str, dict[str, Any]] = {
+        file: {"x-shared-reason": True},
+        sent: {"x-shared-as": shared.id},
+    }
+    return [
+        replace(one, fields={**one.fields, "labels": labels[one.fields["subject_id"]]})
+        for one in (shared, decision(sent, who))
+    ]
+
+
 def seen_by(who: str, records: list[Record], lists: dict[str, list[str]]) -> set[str]:
     """The ids of the records that a person sees. lists has who can read each file."""
     documents = {document_of(name) for name, people in lists.items() if who in people}
@@ -141,8 +154,10 @@ def check_reader(
             id for id in everything if id in seen
         ]
         assert reader.get(principals, everything) == {one.id: one for one in valid}
+        reasons = [one for one in reversed(valid) if isinstance(one, Decision)]
+        shared = {one.labels.custom.get("x-shared-as") for one in reasons}
         assert list(reader.decisions(principals)) == [
-            one for one in reversed(valid) if isinstance(one, Decision)
+            one for one in reasons if one.id not in shared
         ]
         asked = set(rng.sample(everything, 9))
         fields = ("target_id", "subject_id", "object_id")
@@ -225,6 +240,13 @@ def test_a_reader_follows_the_rules(
                 withdrawn.append(rng.choice(claims + events))
                 one = event(who, withdrawn[-1], "relabeled", withdrawn=True)
                 names.append(one.id)
+            elif events and kind < 0.6:
+                # A reason that a person shared: about a file, and about an Event.
+                [shared, one] = shared_reason(
+                    rng.choice(files), rng.choice(events), who
+                )
+                waiting.append(shared)
+                claims += [shared.id, one.id]
             else:
                 named = names + events + claims
                 one = claim(rng, who, files, subjects + events, named)
