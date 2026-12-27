@@ -92,5 +92,6 @@ content, and destroyed with it. In memory, the index of 10,000 files takes 41 MB
 - If someone withdraws an Edge of `equal-text`, the rule does not write it again.
 - If the rule compares something else one day, it needs a new name, because the id of
   each Edge has the name.
-- An Edge of the rule is made from all the files of the cell. So an app must not show it
-  to a person who cannot see both files. `Reader` shows no Edge yet.
+- An Edge of the rule is made from all the files of the cell. So `Reader` shows it to
+  nobody: also a missing one would tell of a file that the person cannot open
+  ([0012](0012-claims-in-the-reader.md)).

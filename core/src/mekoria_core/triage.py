@@ -228,8 +228,14 @@ class ReasonQuestion(_Question):
         that, and there is always one. It opens the series again.
 
         reason is in the words of the person, and stays in the cell also if the file is
-        destroyed. person_id is the id of a Person of the cell. Raises ValueError if the
-        reason is empty, or if this question has another answer.
+        destroyed. Everyone who can read the message sees it with `Reader`, also people
+        who get access later. It can name what they cannot open. And there is a reason
+        only if another version was sent before, so it tells them of that send, also if
+        that one is in a mailbox that they cannot read. The app has to say both before
+        the person writes.
+
+        person_id is the id of a Person of the cell. Raises ValueError if the reason is
+        empty, or if this question has another answer.
         """
         if not reason.strip():
             raise ValueError("the reason is empty")
@@ -309,6 +315,15 @@ class SentFile:
     why: _Why | Literal["not kept", "destroyed"] | None = None
     """Why the text was not compared: the cell never kept the content, someone destroyed
     it, or as `Reading.skipped` says."""
+    files: tuple[Version, ...] = ()
+    """The known files, if the state is `known`: one version of each Document that the
+    person may read. The versions from before the send come first, then those with the
+    name of what was sent, then the one nearest to the send."""
+    events: tuple[Event, ...] = ()
+    """Every Event that the person may see and that says that a file with these bytes or
+    this text was sent, the last one last. The first ones can be from before the 14
+    days. A reason is about one of them: `Reader.about` finds the reasons with all their
+    ids."""
     question: FileQuestion | None = field(default=None, compare=False)
     """The question about the candidate, if the state is `open` or `answered`. A person
     who said no by mistake can answer it with `yes`, as long as it is about the same
@@ -409,7 +424,8 @@ class _Send:
     files: dict[str, _File]
     """The version of each Document: the last one with the content from before the send,
     or if there is none, the first one. If the Document had several names with this
-    content, those with the name of the sent copy come before the others."""
+    content, those with the name of the sent copy come before the others. The Documents
+    are in this order too, the best one first."""
     named: set[str]
     """The Documents that have this name too, or if there are none, all of them."""
 
@@ -459,8 +475,9 @@ class _Sent:
             # The nearest one to the send, on both sides of it.
             return is_before, _stem(one.filename) == name, at if is_before else -at
 
-        best_last = sorted(enumerate(self.files), key=fit)
-        files = {one.document_id: one for _, one in best_last}
+        files: dict[str, _File] = {}
+        for _, one in sorted(enumerate(self.files), key=fit, reverse=True):
+            files.setdefault(one.document_id, one)
         named = {one.document_id for one in self.files if _stem(one.filename) == name}
         return _Send(event, self.content, name, files, named or set(files))
 
@@ -847,6 +864,7 @@ class _Person:
             sent=tuple(
                 replace(
                     self._state(one, found.get(one.last.id)),
+                    events=tuple(one.events),
                     reason=reasons.get(one.keys("reason")[0]),
                 )
                 for one in sent
@@ -859,7 +877,9 @@ class _Person:
     def _state(self, one: _Sent, question: FileQuestion | None) -> SentFile:
         sent = one.last, self._store._version(one.last.target_id)
         if one.content.files:
-            return SentFile(*sent, "known")
+            best_first = one.send(one.last).files.values()
+            files = tuple(self._store._version(file.id) for file in best_first)
+            return SentFile(*sent, "known", files=files)
         if question:
             is_refused = one.content.is_refused(question.file)
             state = "answered" if is_refused else "open"
@@ -1052,9 +1072,8 @@ def _parent(folder: _Folder) -> _Folder:
 
 @_closing
 def _claims(store: Store) -> list[dict[str, Any]]:
-    """Return every Edge and every Decision of the cell. No column has what these are
-    about. To read them takes 0.1 seconds in a cell with 400,000 records, of which
-    20,000 are Edges."""
+    """Return every Edge and every Decision of the cell. To read them takes 0.1 seconds
+    in a cell with 400,000 records, of which 20,000 are Edges."""
     rows = store._connection.execute(
         "SELECT body FROM mekoria.record WHERE type IN ('edge', 'decision')"
     )

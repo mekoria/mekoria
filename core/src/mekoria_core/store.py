@@ -45,6 +45,7 @@ from mekoria.models import (
     Event,
     Fingerprint,
     Labels,
+    Person,
     Policy,
     Record,
     Tombstone,
@@ -72,7 +73,10 @@ from mekoria.values import timestamp
 from mekoria_core.content import Staged
 from mekoria_core.vault import NewContent, Vault, holding
 
-_TABLES_VERSION = 7
+_TABLES_VERSION = 8
+_SHOWN = ("display_name", "identifiers")
+"""The fields of a Person that a reader sees, if a record that they see names the
+Person."""
 _SECURED = ("record", "content", "content_key")
 """The tables with row-level security: what a reader sees of them depends on who
 reads."""
@@ -166,17 +170,18 @@ def _add_reader(connection: psycopg.Connection, role: str) -> None:
         "USAGE ON SCHEMA mekoria",
         "SELECT ON mekoria.cell, mekoria.content_store",
         "SELECT ON mekoria.record, mekoria.content, mekoria.content_key",
-        "EXECUTE ON FUNCTION mekoria.may_read",
+        "EXECUTE ON FUNCTION mekoria.may_read, mekoria.may_read_all",
+        "EXECUTE ON FUNCTION mekoria.may_read_record, mekoria.people",
     ):
         connection.execute(
             sql.SQL("GRANT {} TO {}").format(sql.SQL(permission), reader)
         )
-    may_read = "mekoria.may_read(document_id, mekoria.principals())"
+    named = "document_id, other_document_ids, mekoria.principals()"
     # A key is shown with its content, which this role sees with its own policy.
     has_content = "version_id IN (SELECT c.version_id FROM mekoria.content AS c)"
     for table, condition in (
-        ("record", may_read),
-        ("content", may_read),
+        ("record", f"mekoria.may_read_record({named})"),
+        ("content", "mekoria.may_read(document_id, mekoria.principals())"),
         ("content_key", has_content),
     ):
         connection.execute(
@@ -298,9 +303,12 @@ def create_store(
     reader_role is the role that `Reader` connects with, if there is one. Row-level
     security shows it a Document, its Versions, and the Events and Tombstones about
     them, also an Event about such an Event, only if the access list that the source
-    gave last for the Document names the person who reads. It sees no other record. A
-    Document is hidden if its source gave no access list, or if no run of its Source
-    has read all that the connector gave for longer than access_max_age.
+    gave last for the Document names the person who reads. An Edge that a person decided
+    and a Decision with a stated reason are shown only to someone who sees every record
+    that these name, apart from the Persons, and so are the Events about them. It shows
+    no other record. A Document is hidden if its source gave no access list, or if no
+    run of its Source has read all that the connector gave for longer than
+    access_max_age.
 
     Raises ValueError if cell_id is not a version 7 UUID, if the database does not
     store text as UTF-8, if app_role could change or remove a record, as the
@@ -1683,50 +1691,102 @@ class Store:
 def _insert(connection: psycopg.Connection, records: Sequence[Record]) -> set[str]:
     """Add records, which are in the order of their positions. Return the ids of the
     Documents through which a reader can see one of them."""
-    targets = [
-        UUID(record.target_id)
-        for record in records
-        if isinstance(record, Event | Tombstone)
-    ]
-    found = connection.execute(
-        "SELECT id, document_id FROM mekoria.record WHERE id = ANY(%s)", [targets]
-    )
-    documents: dict[str, str | None] = {
-        str(id): None if document is None else str(document) for id, document in found
-    }
-    """The Document of each target, and then of each record, by its id."""
+    bodies = [record.to_dict() for record in records]
+    named = _named(connection, bodies)
     rows = []
-    for record in records:
-        body = record.to_json()
+    for record, body, (documents, persons) in zip(records, bodies, named, strict=True):
+        text = record.to_json()
         # The records are read again with these limits.
-        read_record(body.encode("utf-8"))
-        leaf = leaf_hash(record.to_dict())
-        target = record.target_id if isinstance(record, Event | Tombstone) else None
-        if isinstance(record, Document):
-            document = record.id
-        elif isinstance(record, Version):
-            document = record.document_id
-        else:
-            # A target comes before the record, in the table or in records.
-            document = None if target is None else documents[target]
-        documents[record.id] = document
-        is_version = isinstance(record, Version)
-        digest = from_text(record.content.digest) if is_version else None
-        found_by = (target, document, digest)
-        rows.append((record.seq, record.id, record.type, body, leaf, *found_by))
+        read_record(text.encode("utf-8"))
+        target = body.get("target_id", body.get("subject_id"))
+        [document, *others] = documents or [None]
+        shown = digest = None
+        if isinstance(record, Person):
+            shown = json.dumps({name: body[name] for name in _SHOWN})
+        if isinstance(record, Version):
+            digest = from_text(record.content.digest)
+        row = (record.seq, record.id, record.type, text, leaf_hash(body))
+        row += (target, body.get("object_id"), document, others or None)
+        rows.append((*row, persons or None, shown, digest))
     with connection.cursor() as cursor:
         cursor.executemany(
             """
             INSERT INTO mekoria.record
-                (seq, id, type, body, leaf_hash, target_id, document_id, digest)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                (seq, id, type, body, leaf_hash, target_id, object_id, document_id,
+                other_document_ids, person_ids, shown, digest)
+            VALUES
+                (%s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s::uuid[], %s, %s)
             """,
             rows,
         )
         if rows and cursor.rowcount != len(rows):
             message = f"the database added {cursor.rowcount} of {len(rows)} records"
             raise RuntimeError(message)
-    return {document for document in documents.values() if document is not None}
+    return {document for documents, _ in named for document in documents}
+
+
+def _named(
+    connection: psycopg.Connection, bodies: Sequence[dict]
+) -> list[tuple[list[str], list[str]]]:
+    """Return two lists for each record: the ids of the Documents that a reader must be
+    able to read to see it, and those of the Persons that it names. The records that it
+    names come before it, in the table or in bodies.
+
+    Without a Document, nobody sees the record. That is so for a Source and a Person. It
+    is so for a claim of a rule or of other software too, because it can be made from
+    files that the reader may not see: such a claim, or a missing one, would tell of
+    them. And it is so for each record that is about one of these, or that a person
+    decided with one of these as evidence. Only a Person can be evidence without hiding
+    the claim.
+    """
+    named = [list(references(body)) for body in bodies]
+    wanted = {
+        UUID(id)
+        for body, names in zip(bodies, named, strict=True)
+        if body["type"] in ("event", "tombstone", "edge", "decision")
+        for path, id in names
+        if target_types(body, path) not in (("person",), ("source",))
+    }
+    rows = connection.execute(
+        """
+        SELECT id::text, type, document_id::text, other_document_ids::text[]
+        FROM mekoria.record WHERE id = ANY(%s)
+        """,
+        [list(wanted)],
+    )
+    types: dict[str, str] = {}
+    needed: dict[str, list[str]] = {}
+    """The Documents of each record that is named, and then of each new one."""
+    for id, type, document, others in rows:
+        types[id] = type
+        needed[id] = [] if document is None else [document, *(others or [])]
+    found = []
+    for body, names in zip(bodies, named, strict=True):
+        types[body["id"]] = body["type"]
+        # Each one once, in this order.
+        persons = dict.fromkeys(
+            id
+            for path, id in names
+            if target_types(body, path) == ("person",) or types.get(id) == "person"
+        )
+        match body:
+            case {"type": "document", "id": id}:
+                documents = [id]
+            case {"type": "version", "document_id": id}:
+                documents = [id]
+            case {"type": "event" | "tombstone", "target_id": id}:
+                documents = needed[id]
+            case {"decided_by": {"kind": "person"}} | {"reason": {"kind": "stated"}}:
+                # An Edge or a Decision. The subject is the first one.
+                of_each = [needed[id] for _, id in names if id not in persons]
+                if not all(of_each):
+                    of_each = []
+                documents = [id for of_one in of_each for id in of_one]
+            case _:
+                documents = []
+        needed[body["id"]] = documents = list(dict.fromkeys(documents))
+        found.append((documents, list(persons)))
+    return found
 
 
 def _embedded(record: Record) -> tuple[str, Embedded | None]:

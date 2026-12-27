@@ -1075,9 +1075,16 @@ def test_the_same_questions_without_what_is_hidden(two, seed):
             list(map(shown, questions(cell.texts, cell.reader, principals))),
             [
                 (one.event.id, one.state, one.why, shown(one.reason))
+                + ([file.id for file in one.files], [send.id for send in one.events])
                 for one in told.sent
             ],
             told.documents,
+            # The answers have other ids in each cell.
+            [
+                (one.subject_id, one.object_id if isinstance(one, Edge) else None)
+                for one in cell.reader.records(principals)
+                if isinstance(one, Edge | Decision)
+            ],
         )
 
     for turn in range(16):

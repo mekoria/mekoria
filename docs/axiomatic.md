@@ -70,7 +70,7 @@ one of these.
 | FR5 | Give all of it, or a part, to someone in a form that they can read without Mekoria. | DP5: exports, which are BagIt bags with JSON Lines and OCFL (spec 6 and 7) | CN2, CN4, CN6 | works from Python; there is no command |
 | FR6 | Let that person check it without trusting the one who gave it. | DP6: a validator that reads exports only, and checkpoints that the reader keeps elsewhere (spec 8 and 3.6) | CN2 | works; a checkpoint is not signed |
 | FR7 | Say which version was sent, and why. | DP7: rules that connect versions with events, and questions to a person for the rest | CN1 | the store finds the events about the same bytes, and the file of the cell that a sent copy was made from ([0009](decisions/0009-equal-text.md)), and works out the questions to a person ([0010](decisions/0010-questions.md)), also about two files whose names differ only in the version ([0011](decisions/0011-version-names.md)); no app shows them |
-| FR8 | Show each person only what the sources let them see. | DP8: the access list that each source gave last, kept by the store, and row-level security for the role of the readers ([0006](decisions/0006-access-lists.md)) | CN9 | works in the store; the connector for sent mail gives access lists, the one for a folder gives those that the caller writes, and no app gives principals |
+| FR8 | Show each person only what the sources let them see. | DP8: the access list that each source gave last, kept by the store, and row-level security for the role of the readers ([0006](decisions/0006-access-lists.md)), also for the links and the reasons of people ([0012](decisions/0012-claims-in-the-reader.md)) | CN9 | works in the store; the connector for sent mail gives access lists, the one for a folder gives those that the caller writes, and no app gives principals |
 | FR9 | Change the software only when the customer decides, and show which public source it was built from. | DP9: releases that the customer pulls, with an attestation ([releasing](releasing.md)) | CN7 | the Python package only |
 | FR10 | Continue a cell from a copy of it. | DP10: a series of exports, and a copy of the directory of the content, which also has the keys and a log of every record ([0007](decisions/0007-restore.md)) | CN6, CN10 | works from Python; there is no command, and nothing makes the copies |
 | FR11 | Take back a claim that was wrong. | DP11: the label `withdrawn`, which only a `relabeled` Event gives, and only to an Edge, a Decision or an Event (spec [3.4](../spec/spec.md#34-labels)) | CN1, CN2 | works in the format and the store |
@@ -131,7 +131,9 @@ FR7, because DP7 reads the label of DP11.
   the person can read, so also a missing one tells of no other file. The other parts of DP7
   use every Source: `Store.events` checks no access list, and the rule `equal-text`
   writes its Edges from all the files. So an answer can show a person only what the
-  role of the readers gives for that person. An export for one person needs a filter
+  role of the readers gives for that person. This role gives a link or a reason only with
+  everything that it names, and no claim that a rule or other software made
+  ([0012](decisions/0012-claims-in-the-reader.md)). An export for one person needs a filter
   that asks the access lists, and the store has none yet. A filtered export also holds
   each `relabeled` and `embedded` Event and each Tombstone of a record that it holds,
   whatever the filter says (spec [6.3](../spec/spec.md#63-scope)). It holds no other
@@ -187,8 +189,8 @@ and DP7: an answer can show a file. FR8 goes first here. Choose the access lists
 the questions, and after each change of DP7, compare the questions of a cell with those
 of one that never had the hidden files (`core/tests/test_triage.py`,
 `core/tests/test_series.py`). The answers of other people are the exception:
-[0010](decisions/0010-questions.md) and [0011](decisions/0011-version-names.md) say what
-a person can notice of them.
+[0010](decisions/0010-questions.md), [0011](decisions/0011-version-names.md) and
+[0012](decisions/0012-claims-in-the-reader.md) say what a person can notice of them.
 
 Version 0.2 of the spec removed two other couplings, of FR1 with DP3 and of FR1 with
 DP5: see [The format](#the-format).
@@ -268,37 +270,39 @@ The parts of FR1 to FR5, of FR7, of FR8, of FR10 and of FR11 that `core/` satisf
 | S20 | FR7, FR8 | A person gets the file that a sent copy was most likely made from, and learns nothing of a file that they cannot see. | A comparison with only the files that the role of the readers gives for that person, by their texts or by their names (`Texts.candidates`, `Reader.visible`) |
 | S21 | FR7, FR11 | What a person answers is a claim that others can check, counts once, and can be taken back. | An Edge decided by the person, an Edge of the rule that they withdraw in the same transaction, or a Decision with their reason; the question has the ids of these records ([0010](decisions/0010-questions.md); `FileQuestion`, `ReasonQuestion`) |
 | S22 | FR7, FR8 | A person is asked only what nothing that they can read answers, only about a file that was sent outside lately, and learns nothing of what they cannot see. | Questions that are worked out for each call from the Versions that the role of the readers gives for that person, from the Events and the Edges about these, and from the names and the folders of the files; and limits of 14 days and five questions (`questions`, `read_name`) |
+| S23 | FR7, FR8 | A person sees a link or a reason only if they see everything that it names. `get`, `about` and `decisions` never give a withdrawn one, and a missing one tells no more than [0012](decisions/0012-claims-in-the-reader.md) says. | The Documents that a reader must be able to read, written with each record; one function that asks for all of them, for the policy and for the names; no Document for a claim that a rule or other software made; one SQL statement in each of the three methods for a claim and the Events that withdraw it; and only the names and the identifiers of the Persons (`_named`, `may_read_record`, `people`, `Reader`) |
 
-| | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 | S14 | S15 | S16 | S17 | S18 | S19 | S20 | S21 | S22 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| S1 no change | X | | | | | | | | | | | | | | | | | | | | | |
-| S2 order | x | X | | | | | | | | | | | | | | | | | | | | |
-| S3 time | | | X | | | | | | | | | | | | | | | | | | | |
-| S4 follows the spec | | x | | X | | | | | | | | | | | | | | | | | | |
-| S5 change noticed | | x | | | X | | | | | | | | | | | | | | | | | |
-| S6 nothing twice | | x | | | | X | | | | | | | | | | | | | | | | |
-| S7 nothing left out | | | | | | x | X | | | | | | | | | | | | | | | |
-| S8 secret | | | | | | | | X | | | | | | | | | | | | | | |
-| S9 check without key | | | | | | | | x | X | | | | | | | | | | | | | |
-| S10 both or none | | x | | | | | | x | x | X | | | | | | | | | | | | |
-| S11 destroyed | | x | | | | | | x | | x | X | | (x) | | | | (x) | | | | | |
-| S12 held | | x | x | | | | | | | | | X | | | | | (x) | | | | | |
-| S13 complete | | x | | | x | | | x | x | | x | | X | | | | | | | | | |
-| S14 by the source | | x | | | | x | x | x | | | x | | | X | | | | | | | | |
-| S15 no hidden content | | | | x | | | | | | x | x | | x | | X | | | | | | | |
-| S16 log and keys | | x | | | x | | | x | | x | x | | | | | X | | | | | | |
-| S17 made again | | x | | | x | | | x | x | x | x | | x | | | x | X | | | | | |
-| S18 events by the bytes | | x | | | | | | | | | | | | | | | x | X | | | | |
-| S19 same text | | x | | | | x | | x | | | x | | | | | | | x | X | | | |
-| S20 candidate | | | x | | | | | x | | | x | | | x | | | | | x | X | | |
-| S21 answer | | x | | x | | x | | | | | | | | | | | | | | x | X | |
-| S22 question | | x | x | | | | | | | | x | | | x | | | | x | x | x | x | X |
+| | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 | S14 | S15 | S16 | S17 | S18 | S19 | S20 | S21 | S22 | S23 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| S1 no change | X | | | | | | | | | | | | | | | | | | | | | | |
+| S2 order | x | X | | | | | | | | | | | | | | | | | | | | | |
+| S3 time | | | X | | | | | | | | | | | | | | | | | | | | |
+| S4 follows the spec | | x | | X | | | | | | | | | | | | | | | | | | | |
+| S5 change noticed | | x | | | X | | | | | | | | | | | | | | | | | | |
+| S6 nothing twice | | x | | | | X | | | | | | | | | | | | | | | | | |
+| S7 nothing left out | | | | | | x | X | | | | | | | | | | | | | | | | |
+| S8 secret | | | | | | | | X | | | | | | | | | | | | | | | |
+| S9 check without key | | | | | | | | x | X | | | | | | | | | | | | | | |
+| S10 both or none | | x | | | | | | x | x | X | | | | | | | | | | | | | |
+| S11 destroyed | | x | | | | | | x | | x | X | | (x) | | | | (x) | | | | | | |
+| S12 held | | x | x | | | | | | | | | X | | | | | (x) | | | | | | |
+| S13 complete | | x | | | x | | | x | x | | x | | X | | | | | | | | | | |
+| S14 by the source | | x | | | | x | x | x | | | x | | | X | | | | | | | | | |
+| S15 no hidden content | | | | x | | | | | | x | x | | x | | X | | | | | | | | |
+| S16 log and keys | | x | | | x | | | x | | x | x | | | | | X | | | | | | | |
+| S17 made again | | x | | | x | | | x | x | x | x | | x | | | x | X | | | | | | |
+| S18 events by the bytes | | x | | | | | | | | | | | | | | | x | X | | | | | |
+| S19 same text | | x | | | | x | | x | | | x | | | | | | | x | X | | | | |
+| S20 candidate | | | x | | | | | x | | | x | | | x | | | | | x | X | | | |
+| S21 answer | | x | | x | | x | | | | | | | | | | | | | | x | X | | |
+| S22 question | | x | x | | | | | | | | x | | | x | | | | x | x | x | x | X | |
+| S23 link or reason | | x | | x | | | | | | | | | | x | | | x | | | | x | | X |
 
 The marks above the diagonal are the two couplings of FR4. S11 and S13: a destruction
 waits until an export with content has all its files. S11 and S12 with S17: a store that
 was made again from an older copy has a content that was destroyed since, and lacks a
 hold that was set since. The coupling of FR7 and FR8 has no such mark here: S14 comes
-before S20 and S22, which take what it gives.
+before S20, S22 and S23, which take what it gives.
 
 - **S14 and S6.** The id of a Document comes from the account and the id of the file
   in its source, so a run finds the list of a Document that the cell has, also when
@@ -380,6 +384,15 @@ before S20 and S22, which take what it gives.
   say which version was sent, and its text brings fewer questions from then on. So S21
   writes the sent version as the subject, and both Events in this order. If a second
   person gives the same answer, S6 leaves out the Edge, and no Edge names their sends.
+- **S23 and S21.** Everything that an answer names decides who sees it. So a record that
+  S21 adds to the evidence can hide the answer from someone who sees it today, and one
+  that it leaves out can show it to more people.
+- **S23, S2 and S4.** The Documents of a claim are taken from the records that it names. So
+  these have to come before it, in the tables or in the same call, as S4 checks.
+- **S23 and S17.** No export has these columns. The restore fills them with the same
+  function as a run (`_insert`).
+- **S23 and S14.** The store writes which Documents are needed, and S14 says for each read
+  who may read them. So a list that changes later counts for the older claims too.
 
 - **The column S2** is the widest one here. While a store has the lock, nothing that
   it read can change: a name that a record refers to, an id that exists, a label, the
@@ -465,6 +478,7 @@ one.
 | S21, S22 | The app asks whether two files are versions of one file, and not whether the second is a new version. | A person who sent an old version again says no, and nobody is asked about this file in the folder any more. |
 | S21 | The app gives the Person who logged in as the one who answers. | A claim or a reason has the name of someone who did not say it. |
 | S21 | A person knows that their reason stays in the cell before they write it. | It has something that a person can ask to have removed, and only the label `withdrawn` can be added. |
+| S21, S23 | The app says who will see a reason before the person writes it: everyone who can read the message, also later. It says too that a reason tells of an earlier send. | Someone learns of a file or of a send that the person did not mean to show. The reason can be withdrawn, and stays in the records. |
 | S22 | Someone looks at the questions within 14 days after a send. | Nobody is asked, and the cell never learns the file or the reason. |
 | S10, E6 | The disk keeps what it was told to flush. | After a power loss, a record can be there without its content, or an export without all of its files. |
 

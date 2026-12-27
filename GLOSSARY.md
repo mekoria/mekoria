@@ -40,6 +40,11 @@ A file that has the same bytes as a sent copy or equal text, or of which a perso
 that it is the right one.
 _Avoid_: original, source file
 
+**Link**:
+An Edge that a person decided: one file was made from the other, or has nearly the same
+text. The Edge of a rule is no link.
+_Avoid_: relation, connection
+
 **Version mark**:
 The part of a filename that says which version it is, such as `v2`, `第3版` or a date.
 _Avoid_: suffix, tag

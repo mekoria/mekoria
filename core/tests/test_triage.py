@@ -1317,6 +1317,76 @@ def test_a_text_that_is_too_large_to_be_compared(desk, monkeypatch):
     assert desk.states() == [(sent.id, "not compared", "too large")]
 
 
+@pytest.mark.parametrize(
+    ("sent_as", "order"),
+    [
+        ("q.xlsx", ["a/q.xlsx", "b/p.xlsx", "sent/more.xlsx", "sent/copy.xlsx"]),
+        ("copy.xlsx", ["b/p.xlsx", "a/q.xlsx", "sent/copy.xlsx", "sent/more.xlsx"]),
+        ("other.xlsx", ["b/p.xlsx", "a/q.xlsx", "sent/more.xlsx", "sent/copy.xlsx"]),
+    ],
+)
+def test_the_files_of_a_sent_copy(desk, sent_as, order):
+    desk.today(day(15))
+    desk.save("a/q.xlsx", quote(1), 5)
+    desk.save("b/p.xlsx", quote(1), 7)
+    desk.save("hidden.xlsx", quote(1), 8, who=("bob",))
+    desk.send(sent_as, quote(1), 9)
+    # Someone files what was sent. These are not the files that it was made from.
+    desk.save("sent/more.xlsx", quote(1), 11)
+    desk.save("sent/copy.xlsx", quote(1), 12)
+    # Another version of the same file is no second one.
+    desk.save("b/p.xlsx", quote(1, style=1), 13)
+    desk.texts.update()
+
+    [one] = report(desk.texts, desk.reader, desk.principals("alice")).sent
+    found = [f"{file.location}/{file.filename}"[1:] for file in one.files]
+    assert found == order
+    assert [file.occurred_at for file in one.files if file.filename == "p.xlsx"] == [
+        day(7)
+    ]
+
+
+def test_the_order_of_the_files_goes_by_the_last_send(desk):
+    desk.save("q.xlsx", quote(1), 5)
+    desk.save("p.xlsx", quote(1), 6)
+    desk.send("p.xlsx", quote(1), 7)
+    desk.send("q.xlsx", quote(1), 9)
+    desk.texts.update()
+
+    [one] = report(desk.texts, desk.reader, desk.principals("alice")).sent
+    assert [file.filename for file in one.files] == ["q.xlsx", "p.xlsx"]
+
+
+def test_every_send_of_a_content(desk):
+    """A reason is about one of them."""
+    desk.save("q.xlsx", quote(1), 2)
+    desk.send("q.xlsx", quote(1), 3)
+    desk.save("q.xlsx", quote(1, "x"), 5)
+    first = desk.send("q.xlsx", quote(1, "x"), 7)
+    [reason] = desk.store.append(
+        desk.ask_reason().because("New price.", desk.person("alice"))
+    )
+    # The first send is 18 days old then.
+    desk.today(day(25))
+    last = desk.send("final.xlsx", quote(1, "x", style=1), 20)
+    desk.withdraw(desk.send("q.xlsx", quote(1, "x"), 21))
+    desk.send("q.xlsx", quote(1, "x"), 22, owner="bob")
+    desk.texts.update()
+
+    alice = desk.principals("alice")
+    [one] = report(desk.texts, desk.reader, alice).sent
+    assert (one.event, one.events, one.reason) == (last, (first, last), None)
+    about = desk.reader.about(alice, [event.id for event in one.events])
+    assert about == [reason]
+
+
+def test_the_sends_of_an_unknown_file(desk):
+    sends = [desk.send("q.xlsx", quote(1), on) for on in (8, 9)]
+    desk.texts.update()
+    [one] = report(desk.texts, desk.reader, desk.principals("alice")).sent
+    assert (one.files, one.events) == ((), tuple(sends))
+
+
 # What the person may not read
 
 
@@ -1412,8 +1482,18 @@ def test_the_same_questions_without_what_is_hidden(two, seed, destroyed):
                 )
                 for one in asked
             ],
-            [(one.event.id, one.state, one.why) for one in told.sent],
+            [
+                (one.event.id, one.state, one.why)
+                + ([file.id for file in one.files], [send.id for send in one.events])
+                for one in told.sent
+            ],
             told.documents,
+            # The answers have other ids in each cell.
+            [
+                (one.subject_id, one.object_id if isinstance(one, Edge) else None)
+                for one in cell.reader.records(principals)
+                if isinstance(one, Edge | Decision)
+            ],
         )
 
     for turn in range(12):

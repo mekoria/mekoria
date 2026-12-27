@@ -758,6 +758,9 @@ def test_the_permissions_of_the_app_and_the_reader(owner):
         (READER, "content_store", "SELECT"),
         (READER, "content_key", "SELECT"),
         (READER, "may_read()", "EXECUTE"),
+        (READER, "may_read_all()", "EXECUTE"),
+        (READER, "may_read_record()", "EXECUTE"),
+        (READER, "people()", "EXECUTE"),
         # It gives the setting of the caller's own transaction.
         ("PUBLIC", "principals()", "EXECUTE"),
     }
@@ -772,6 +775,8 @@ def test_the_policies_of_row_level_security(owner):
         """
     )
     may_read = "mekoria.may_read(document_id, mekoria.principals())"
+    named = "document_id, other_document_ids, mekoria.principals()"
+    may_read_record = f"mekoria.may_read_record({named})"
     assert sorted(rows) == [
         ("mekoria.content", "app", "*", APP, "true"),
         ("mekoria.content", "reader", "r", READER, may_read),
@@ -784,7 +789,7 @@ def test_the_policies_of_row_level_security(owner):
             "(version_id IN ( SELECT c.version_id\n   FROM mekoria.content c))",
         ),
         ("mekoria.record", "app", "*", APP, "true"),
-        ("mekoria.record", "reader", "r", READER, may_read),
+        ("mekoria.record", "reader", "r", READER, may_read_record),
     ]
     [(secured,)] = owner.execute(
         """
@@ -793,6 +798,15 @@ def test_the_policies_of_row_level_security(owner):
         """
     ).fetchall()
     assert secured == ["content", "content_key", "record"]
+
+
+def test_the_policy_of_the_records_is_part_of_the_query(server, database):
+    """If PostgreSQL called the function for each row, a read would take six times as
+    long."""
+    with psycopg.connect(conninfo(server, database, READER)) as connection:
+        plan = connection.execute("EXPLAIN SELECT seq FROM mekoria.record").fetchall()
+    text = "\n".join(line for [line] in plan)
+    assert "mekoria.may_read(document_id" in text and "may_read_record" not in text
 
 
 # What makes a role able to change or remove a record, for the role app.
@@ -908,7 +922,7 @@ def test_no_search_reads_the_whole_table(store, owner):
 
 def test_a_store_does_not_open_tables_of_another_version(owner, app):
     owner.execute("UPDATE mekoria.cell SET tables_version = 3")
-    with pytest.raises(ValueError, match="version 3, not 7"):
+    with pytest.raises(ValueError, match="version 3, not 8"):
         Store(app)
 
 

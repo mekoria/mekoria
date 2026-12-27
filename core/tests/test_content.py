@@ -34,6 +34,7 @@ from mekoria.errors import ContentUnavailable
 from mekoria.export import Series, writer
 from mekoria.models import (
     AccessEntry,
+    Decision,
     Embedded,
     Event,
     Fingerprint,
@@ -2432,7 +2433,9 @@ def test_an_error_right_after_a_lock(
     assert check_content(keeping, tmp_path) == {one.id: b"one"}
 
 
-@pytest.mark.parametrize("work", ["records", "content"])
+@pytest.mark.parametrize(
+    "work", ["records", "content", "get", "about", "decisions", "people"]
+)
 def test_an_interrupt_closes_a_reader(work, keeping, app, server, database, tmp_path):
     """It comes at each moment in turn. A reader that stays open could keep the lock of
     the content, and every destruction would wait."""
@@ -2440,13 +2443,26 @@ def test_an_interrupt_closes_a_reader(work, keeping, app, server, database, tmp_
     anyone = AccessEntry.model_validate({"principal_kind": "anyone", "principal": None})
     connector.found = [found("a.txt", content=b"one", access=(anyone,))]
     keeping.run(connector, keeps=lambda one: True)
-    keeping.close()
     one = ids.version_id(ids.document_id(SOURCE, "a.txt"), "1")
+    reason = {"kind": "stated", "text": "Cheaper.", "stated_by": SOMEONE.id}
+    fields = {"subject_id": one, "statement": "Send it.", "reason": reason}
+    decision = Draft(Decision, ids.uuid7(), fields)
+    keeping.append([SHARE, SOMEONE, decision])
+    keeping.close()
 
     def use(reader: Reader) -> object:
-        if work == "records":
-            return len(list(reader.records([])))
-        return reader.read_content([], one)
+        match work:
+            case "records":
+                return len(list(reader.records([])))
+            case "content":
+                return reader.read_content([], one)
+            case "get":
+                return list(reader.get([], [one]))
+            case "about":
+                return [each.id for each in reader.about([], [one])]
+            case "decisions":
+                return [each.id for each in reader.decisions([])]
+        return list(reader.people([], [decision.id]))
 
     for number in itertools.count(1):
         reader = Reader(conninfo(server, database, READER), **directories(tmp_path))
@@ -2461,7 +2477,14 @@ def test_an_interrupt_closes_a_reader(work, keeping, app, server, database, tmp_
             use(reader)
         take_each_lock(app, tmp_path)
     assert number > 5
-    assert use(reader) == (2 if work == "records" else b"one")
+    assert use(reader) == {
+        "records": 3,
+        "content": b"one",
+        "get": [one],
+        "about": [decision.id],
+        "decisions": [decision.id],
+        "people": [SOMEONE.id],
+    }.get(work)
     reader.close()
 
 

@@ -1,4 +1,5 @@
-"""The examples of the README for the questions, as they are printed there."""
+"""The examples of the README for the files behind sent copies, the questions and their
+answers, as they are printed there."""
 
 import textwrap
 from pathlib import Path
@@ -7,11 +8,14 @@ from typing import Any
 import pytest
 import test_triage
 from conftest import CELL
+from test_access import decision, entry, event
+from test_run import Fixed, found, sent
 from test_series import send_next, send_two
-from test_texts import quote
+from test_texts import Mailbox, day, quote
 from test_triage import Desk
 
 from mekoria import ids
+from mekoria.models import Event
 from mekoria_core import Texts
 
 desk = test_triage.desk
@@ -121,6 +125,86 @@ def test_an_answer_ends_other_questions(desk, monkeypatch):
     send_next(desk)
     assert len(desk.ask_all()) == 2
     assert ask(desk, monkeypatch, "no") == (["edge", "event"], set())
+
+
+class Folder(Fixed):
+    kind = "fs"
+
+
+def test_candidates(desk, capsys):
+    code = example("from mekoria import ids\nfrom mekoria_core import Principal, Texts")
+    files, mail = Folder("sales-share"), Mailbox("tanaka@example.co.jp")
+    sales, tanaka = entry("group", "sales"), entry("user", "tanaka@example.co.jp")
+    names = {1: "a.xlsx", 2: "b.xlsx"}
+    files.found = [
+        found(name, content=quote(number), filename=name, access=(sales,))
+        for number, name in names.items()
+    ]
+    sends = (sent("x@out.example"),)
+    mail.found = [
+        found(
+            f"1 {name}",
+            content=quote(number, "x"),
+            filename=name,
+            access=(tanaka,),
+            events=sends,
+        )
+        for number, name in names.items()
+    ]
+
+    def shown() -> list[str]:
+        """What it prints about the sends, after a line about the texts."""
+        opened = {"store": desk.store, "reader": desk.reader}
+        exec(code, {"files": files, "mail": mail, **opened})
+        return capsys.readouterr().out.splitlines()[1:]
+
+    assert [line.split()[2] for line in shown()] == ["near-text"] * 2
+    [first, second] = [one for one in desk.store.records() if isinstance(one, Event)]
+    desk.store.append([event(first.actor_id, first.id, "relabeled", withdrawn=True)])
+    assert [line.split()[0] for line in shown()] == [second.id]
+
+
+def test_reasons(desk, capsys):
+    code = example("for decision in reader.decisions(tanaka)")
+    both = ("alice", "bob")
+    desk.save("q.xlsx", quote(1), 2, who=both)
+    desk.send("q.xlsx", quote(1), 3)
+    desk.save("q.xlsx", quote(1, "x"), 5, who=both)
+    sent = desk.send("見積.xlsx", quote(1, "x"), 6)
+    me = desk.person("alice")
+    desk.store.append(desk.ask_reason().because("New price.", me))
+
+    def shown(who: str) -> str:
+        exec(code, {"reader": desk.reader, "tanaka": desk.principals(who)})
+        return capsys.readouterr().out
+
+    wrote = "alice wrote: New price.\n"
+    about = f"about 見積.xlsx that was sent {day(6)}\n"
+    assert shown("alice") == f"{wrote}{about}to x@out.example\n"
+    # Bob can open the file, and not the mailbox.
+    assert shown("bob") == ""
+    desk.withdraw(sent)
+    assert shown("alice") == wrote
+
+
+def test_reasons_that_are_about_something_else(desk, capsys):
+    """Another app can write them."""
+    code = example("for decision in reader.decisions(tanaka)")
+    # The cell knows alice from this message.
+    desk.send("hello.txt", b"hello", 1, is_kept=False)
+    file, me = desk.save("q.xlsx", quote(1), 2), desk.person("alice")
+    alice = desk.principals("alice")
+    [version] = desk.reader.get(alice, [file]).values()
+    document = version.document_id
+    approved = event(me, file, "approved")
+    # No connector writes this one, and the format allows it.
+    sent = event(me, document, "sent_external")
+    desk.store.append([approved, sent])
+    subjects = (file, document, approved.id, sent.id)
+    desk.store.append(decision(one, me) for one in subjects)
+
+    exec(code, {"reader": desk.reader, "tanaka": alice})
+    assert capsys.readouterr().out == "alice wrote: Cheaper.\n" * 4
 
 
 def test_name_rules(desk):

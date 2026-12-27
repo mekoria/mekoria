@@ -24,8 +24,9 @@ contents and their keys. A reader role sees a Document, its Versions, and the Ev
 and Tombstones about them, also an Event about such an Event, if one of the person's
 principals, or `anyone`, is on the list of the Document, and if the lists of its
 Source are not older than a maximum age, 24 hours by default. The app gives the
-principals of the person at the start of each transaction. The reader role sees no
-other record.
+principals of the person at the start of each transaction. Of the other records, the
+reader role sees only some Edges and Decisions, and the Events about these, as
+[0012](0012-claims-in-the-reader.md) says.
 
 ## Considered options
 
@@ -103,8 +104,8 @@ one cursor and mostly read the same.
   stops a query that leaves out the condition, and not an app that gives the wrong
   principals. The app must give each principal as the source names it, because they
   are compared character for character.
-- A reader sees no Source, Person, Edge or Decision until a rule says who may see
-  them.
+- A reader sees no Source and no record of a Person. Who sees an Edge or a Decision, and
+  the names of the Persons, is a rule of its own: [0012](0012-claims-in-the-reader.md).
 - The current lists are not in the exports. An export cannot show who can read a
   Document now.
 - PostgreSQL refuses `COPY FROM` into a table with row-level security, so a

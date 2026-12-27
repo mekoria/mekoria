@@ -13,7 +13,7 @@ a copy of the directory of its content.
 """
 
 from mekoria_core.names import NameRule, full_date, version_number
-from mekoria_core.reader import Principal, Reader
+from mekoria_core.reader import NamedPerson, Principal, Reader
 from mekoria_core.restore import Restored, restore_store
 from mekoria_core.store import RunResult, Store, create_store
 from mekoria_core.texts import Candidate, Reading, Texts
@@ -30,6 +30,7 @@ __all__ = [
     "Candidate",
     "FileQuestion",
     "NameRule",
+    "NamedPerson",
     "Principal",
     "Reader",
     "Reading",

@@ -25,23 +25,39 @@ CREATE TABLE mekoria.record (
     -- refuses the escape \u0000 and does not keep every number as it is written.
     body text NOT NULL,
     leaf_hash bytea NOT NULL CHECK (octet_length(leaf_hash) = 64),
-    -- The target of an Event or a Tombstone, to find those of a record.
+    -- What the record is about, to find the records about another one: the target of
+    -- an Event or a Tombstone, or the subject of an Edge or a Decision.
     target_id uuid,
+    -- The object of an Edge.
+    object_id uuid,
     -- The Document that the record belongs to: a Document itself, the Document of
-    -- a Version, and that of the target of an Event or a Tombstone. NULL for the
-    -- other records. A reader sees a record only through its Document.
+    -- a Version, that of the target of an Event or a Tombstone, and that of the
+    -- subject of an Edge or a Decision that is what a person said. NULL for the other
+    -- records. A reader sees a record only through its Document.
     document_id uuid,
+    -- The Documents that a reader must be able to read too, as the record names them
+    -- or a record of them, or is about one that does. NULL if there is none.
+    other_document_ids uuid[],
+    -- The Persons that the record names. NULL if it names none.
+    person_ids uuid[],
+    -- What a reader sees of a Person: the name and the identifiers, as JSON. It is not
+    -- taken from the body when someone reads, because the functions of PostgreSQL for
+    -- JSON refuse the escape \u0000.
+    shown text,
     -- The digest of the bytes of a Version, to find the others with the same bytes.
     -- Only a Version has one here: that of an embedded Event is its target's.
     digest bytea CHECK (octet_length(digest) = 64),
     -- A row needs the one before it, so the positions have no gap.
     previous_seq bigint GENERATED ALWAYS AS (NULLIF(seq, 0) - 1) STORED
         REFERENCES mekoria.record (seq),
-    CHECK ((digest IS NOT NULL) = (type = 'version'))
+    CHECK ((digest IS NOT NULL) = (type = 'version')),
+    CHECK ((shown IS NOT NULL) = (type = 'person'))
 );
 CREATE INDEX ON mekoria.record (target_id, seq) WHERE target_id IS NOT NULL;
+CREATE INDEX ON mekoria.record (object_id) WHERE object_id IS NOT NULL;
 CREATE INDEX ON mekoria.record (document_id) WHERE document_id IS NOT NULL;
 CREATE INDEX ON mekoria.record (digest) WHERE digest IS NOT NULL;
+CREATE INDEX ON mekoria.record (type, seq) WHERE type IN ('edge', 'decision');
 ALTER TABLE mekoria.record ENABLE ROW LEVEL SECURITY;
 
 -- Every export that the store began to write. The app can add a row, and cannot
@@ -175,3 +191,49 @@ BEGIN ATOMIC
     );
 END;
 REVOKE ALL ON FUNCTION mekoria.may_read FROM PUBLIC;
+
+-- Whether principals may read every one of some Documents.
+CREATE FUNCTION mekoria.may_read_all(documents uuid[], principals jsonb) RETURNS boolean
+    LANGUAGE sql STABLE STRICT
+    SET search_path = pg_catalog, pg_temp
+BEGIN ATOMIC
+    SELECT NOT EXISTS (
+        SELECT FROM unnest(documents) AS document
+        WHERE mekoria.may_read(document, principals) IS NOT TRUE
+    );
+END;
+REVOKE ALL ON FUNCTION mekoria.may_read_all FROM PUBLIC;
+
+-- Whether principals may read a record with this document_id and these
+-- other_document_ids. The policy of the readers and `people` both ask this function, so
+-- they always agree.
+--
+-- It has no SET search_path, and must not get one. PostgreSQL writes a function without
+-- a setting into the query. One with a setting is called for each row, and to read all
+-- records then took six times as long. It is safe without: the names in its body were
+-- looked up when it was made, and it has only the rights of who calls it.
+CREATE FUNCTION mekoria.may_read_record(
+    document uuid, others uuid[], principals jsonb
+) RETURNS boolean
+    LANGUAGE sql STABLE
+BEGIN ATOMIC
+    SELECT mekoria.may_read(document, principals)
+        AND (others IS NULL OR mekoria.may_read_all(others, principals));
+END;
+REVOKE ALL ON FUNCTION mekoria.may_read_record FROM PUBLIC;
+
+-- What a reader sees of the Persons that some records name, if principals may read these
+-- records. A reader sees no Person itself: its record has the time and the Source of the
+-- first item that named them, which can be a hidden one.
+CREATE FUNCTION mekoria.people(records uuid[], principals jsonb)
+    RETURNS TABLE (id uuid, shown text)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
+BEGIN ATOMIC
+    SELECT p.id, p.shown FROM mekoria.record AS p WHERE p.id IN (
+        SELECT unnest(r.person_ids) FROM mekoria.record AS r
+        WHERE r.id = ANY(records)
+        AND mekoria.may_read_record(r.document_id, r.other_document_ids, principals)
+    );
+END;
+REVOKE ALL ON FUNCTION mekoria.people FROM PUBLIC;

@@ -123,7 +123,8 @@ asked about the same two files.
   the one about the same folder, because that answer closed the whole series there. If the
   other answer was wrong, `report` offers no way to correct it.
 - A Decision with no earlier version in a filtered export still tells a reader who knows
-  this rule that something was sent before.
+  this rule that something was sent before. The same is true for a person who sees the
+  Decision in the cell, and not the earlier send ([0012](0012-claims-in-the-reader.md)).
 - The Edge can be wrong in two ways. The file can have been made from an older state of the
   other one than the one that was sent. And if a rule pack finds the marks, the cell does
   not know their order.

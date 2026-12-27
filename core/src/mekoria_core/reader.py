@@ -14,14 +14,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Any, Concatenate, Literal, Self
+from typing import Any, Concatenate, Literal, LiteralString, Self
 from uuid import UUID
 
 import psycopg
 from psycopg import IsolationLevel
 from psycopg.pq import TransactionStatus
 
-from mekoria.models import Record, Version, read_record
+from mekoria.labels import Relabels
+from mekoria.models import Decision, Identifier, Record, Version, read_record
 from mekoria_core.store import (
     _PAGE,
     _TABLES_VERSION,
@@ -29,6 +30,9 @@ from mekoria_core.store import (
     _refuse_a_wide_reader,
 )
 from mekoria_core.vault import Vault
+
+_FEW = 100
+"""How many Decisions are read at a time. An app mostly shows the last ones."""
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,15 @@ class Principal:
             raise ValueError("a principal is a text of one character or more")
         if "\x00" in self.principal:
             raise ValueError("a principal has no character U+0000")
+
+
+@dataclass(frozen=True)
+class NamedPerson:
+    """What a reader sees of a Person whom a record names (section 4.6)."""
+
+    display_name: str
+    identifiers: tuple[Identifier, ...]
+    """How the sources identify them, such as by the address."""
 
 
 def _closing[**P, T](
@@ -88,8 +101,17 @@ class Reader:
     Versions, and the Events and Tombstones about them, also an Event about such an
     Event, if the access list of the Document names one of the person's principals, or
     `anyone`, and if a run of its Source has read all that the connector gave within
-    the maximum age of `create_store`. The person sees no other record: no Source,
-    Person, Edge or Decision, and no Event about one of these.
+    the maximum age of `create_store`.
+
+    A person sees an Edge if a person decided it, and a Decision if a person stated its
+    reason, and only if they see every record that it names: both Versions, the subject
+    and the evidence. The Persons that it names do not count. They see an Event about
+    an Edge or a Decision if they see this one.
+
+    They see no other record. An Edge of a rule, or a reason that software worked out,
+    can be made from files that they may not see, so nobody sees it: `report` says what
+    is known about a sent file, from what the person may read. `people` gives the names
+    of the Persons, and no method gives their records or a Source.
 
     The app tells the database the principals of the person with each call. The
     database cannot check them, so this stops a query that leaves out a condition, and
@@ -100,7 +122,7 @@ class Reader:
     raises psycopg.OperationalError. A method that ends with KeyboardInterrupt or the
     like closes the reader, so open a new one then. The driver can also report Ctrl-C
     as a psycopg.Error, which closes the reader too. Ctrl-C between two reads of
-    `records` leaves it open.
+    `records` or `decisions` leaves it open.
     """
 
     cell_id: str
@@ -213,7 +235,10 @@ class Reader:
         of `seq`.
 
         principals are those of the person. This reads up to 1,000 records at a time,
-        each time with the access lists of that moment, until it gets fewer.
+        each time with the access lists of that moment, until it gets fewer. So if a
+        list changes between two reads, an Edge, a Decision or an Event can come without
+        the later Event that withdraws it. To show one of these, take it from `get`,
+        `about` or `decisions`.
 
         Raises ValueError if start is negative.
         """
@@ -238,6 +263,132 @@ class Reader:
                 """,
                 [start, _PAGE],
             ).fetchall()
+
+    def get(
+        self, principals: Iterable[Principal], ids: Iterable[str]
+    ) -> dict[str, Record]:
+        """Return the records with some ids that a person may see, by their ids.
+
+        An id that is left out can be that of a hidden record, of a withdrawn one or of
+        none. Whoever sees a Decision can see the Event that it is about. So if this
+        leaves out that Event, someone has withdrawn it because the message never left,
+        or the person can no longer see either of the two. `about` with the id of the
+        Event tells which: it gives the Event that says who withdrew it, or nothing.
+        """
+        found = self._valid(
+            principals,
+            "SELECT id, seq, body FROM mekoria.record WHERE id = ANY(%(ids)s)",
+            {"ids": [UUID(id) for id in ids]},
+        )
+        return {one.id: one for one, is_withdrawn in found if not is_withdrawn}
+
+    def about(
+        self, principals: Iterable[Principal], ids: Iterable[str]
+    ) -> list[Record]:
+        """Return the records about some others that a person may see, in the order of
+        `seq`: the Versions of a Document, the Events and Tombstones about a record, the
+        Edges from and to a Version, and the Decisions about a Version, a Document or an
+        Event.
+
+        ids are those of the others. This leaves out the withdrawn records.
+        """
+        found = self._valid(
+            principals,
+            """
+            SELECT id, seq, body FROM mekoria.record
+            WHERE target_id = ANY(%(ids)s) OR object_id = ANY(%(ids)s)
+                OR (document_id = ANY(%(ids)s) AND type = 'version')
+            """,
+            {"ids": [UUID(id) for id in ids]},
+        )
+        return [one for one, is_withdrawn in found if not is_withdrawn]
+
+    def decisions(self, principals: Iterable[Principal]) -> Iterator[Decision]:
+        """Yield the Decisions that a person may see, the one that was written last
+        first. This leaves out the withdrawn ones.
+
+        The `recorded_at` of a Decision says when it was written. This reads up to 100
+        of them at a time, each time with the access lists of that moment.
+        """
+        given = list(principals)
+        before = 2**63 - 1
+        while True:
+            found = self._valid(
+                given,
+                """
+                SELECT id, seq, body FROM mekoria.record
+                WHERE type = 'decision' AND seq < %(before)s
+                ORDER BY seq DESC LIMIT %(size)s
+                """,
+                {"before": before, "size": _FEW},
+            )
+            for one, is_withdrawn in reversed(found):
+                if isinstance(one, Decision) and not is_withdrawn:
+                    yield one
+            if len(found) < _FEW:
+                return
+            before = found[0][0].seq
+
+    @_closing
+    def _valid(
+        self,
+        principals: Iterable[Principal],
+        query: LiteralString,
+        values: dict[str, Any],
+    ) -> list[tuple[Record, bool]]:
+        """Return the records of a query in the order of `seq`, each with whether it is
+        withdrawn.
+
+        One statement reads them and the Events that withdraw them, so both are read by
+        the access lists of one moment. Between two statements, a run could hide the
+        records and their Events, and a withdrawn record would look valid.
+        """
+        statement = (
+            "WITH found AS MATERIALIZED (" + query + ")"
+            """
+            SELECT seq, body, true FROM found
+            UNION ALL
+            SELECT seq, body, false FROM mekoria.record
+            WHERE type = 'event' AND target_id IN (SELECT id FROM found)
+            ORDER BY seq
+            """
+        )
+        with self._as(principals):
+            rows = self._connection.execute(statement, values).fetchall()
+        relabels = Relabels()
+        found = []
+        for _, body, is_found in rows:
+            record = read_record(body.encode("utf-8"))
+            if is_found:
+                found.append(record)
+            else:
+                relabels.add(record)
+        return [(one, bool(relabels.labels(one).withdrawn)) for one in found]
+
+    @_closing
+    def people(
+        self, principals: Iterable[Principal], ids: Iterable[str]
+    ) -> dict[str, NamedPerson]:
+        """Return the Persons that some records name, by their ids: who did something,
+        who received it, who gave a reason, who is on an access list.
+
+        ids are those of the records, and not of the Persons. A record that the person
+        may not see adds nobody. Nobody sees the record of a Person itself, because it
+        has the time of the first item that named them, which can be a hidden one. The
+        name and the identifiers are those of that item too.
+        """
+        wanted = [UUID(id) for id in ids]
+        with self._as(principals):
+            rows = self._connection.execute(
+                "SELECT id, shown FROM mekoria.people(%s, mekoria.principals())",
+                [wanted],
+            ).fetchall()
+        people = {}
+        for id, shown in rows:
+            fields = json.loads(shown)
+            identifiers = tuple(map(Identifier.model_validate, fields["identifiers"]))
+            people[str(id)] = NamedPerson(fields["display_name"], identifiers)
+        return people
 
     @_closing
     def visible(self, principals: Iterable[Principal], ids: Iterable[str]) -> set[str]:

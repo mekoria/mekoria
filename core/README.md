@@ -6,14 +6,16 @@ content of files in an encrypted directory. It writes both as exports, as versio
 
 **Status:** the store works on one computer with Linux or macOS, with the content on
 a local disk. This version does not open the tables of an older one, and cannot change
-them. A cell that keeps no content can move if the older version writes exports of spec
-0.2: export it there, and [restore](#restore-a-cell) it here. A cell that keeps content
-cannot move. The connector for a folder does not read who can open a file. A reader sees
-the files by the lists that you [give for each folder](../python/#write-a-connector).
-Of the triage, the store finds the [file behind a sent copy](#the-file-behind-a-sent-copy)
-and works out the [questions to a person](#questions-about-what-was-sent). No app shows
-them yet. The policy checks and the verification of update signatures are not
-implemented.
+them. To move a cell, stop all programs that write to it, export it with the older
+version, and [restore](#restore-a-cell) it here with its directories `content` and
+`keys`. This works if the older version writes exports of spec 0.2, and if `content`, in
+a cell that has it, has the file `records.jsonl`. The connector for a folder does not
+read who can open a file. A reader sees the files by the lists that you
+[give for each folder](../python/#write-a-connector). Of the triage, the store finds the
+[file behind a sent copy](#the-file-behind-a-sent-copy), works out the
+[questions to a person](#questions-about-what-was-sent), and shows the
+[answers](#links-reasons-and-people) to those who may see them. There is no app yet. The
+policy checks and the verification of update signatures are not implemented.
 
 ## Use
 
@@ -179,8 +181,8 @@ with Reader(
 
 - A person sees a Document, its Versions, and the Events and Tombstones about them,
   also an Event about such an Event, if the access list of the Document names one of
-  the person's principals, or `anyone`. The person sees no other record: no Source,
-  Person, Edge or Decision, and no Event about one of these.
+  the person's principals, or `anyone`. Of the other records, they see only the
+  [links and reasons](#links-reasons-and-people) of people, and the Events about these.
 - The app gives the principals with each call: the person, their groups and their
   domain, as each source names them. They are compared character for character.
   PostgreSQL cannot check them. Row-level security stops a query that forgets the
@@ -225,6 +227,72 @@ with Reader(
   the master key and the directory of the content, and with them it can read every
   content: row-level security limits the role, not the program.
 - `visible` tells which of some ids are those of records that the person may see.
+- `records` gives the whole history, also what was withdrawn. `get` returns the records
+  with some ids, and `about` those about some others: the Versions of a Document, the
+  Events and Tombstones about a record, the Edges of a Version, and the Decisions about a
+  Version, a Document or an Event. These two leave out what is withdrawn.
+- **To show an Edge, a Decision or an Event, take it from `get`, `about` or `decisions`.**
+  They read it and the Events that withdraw it at once. `records` reads 1,000 records at
+  a time. If an access list changes between two reads, a withdrawn record can come
+  without the later Event that withdraws it, and look valid.
+
+#### Links, reasons and people
+
+A person can say which file a sent copy was made from, and why it was sent (see
+[the questions](#questions-about-what-was-sent)). The first is an Edge, and the second a
+Decision. This example shows the reasons that `tanaka` may see, the last one first.
+`tanaka` has the principals of one person, as `alice` above:
+
+```python
+for decision in reader.decisions(tanaka):
+    for person in reader.people(tanaka, [decision.id]).values():
+        print(person.display_name, "wrote:", decision.reason.text)
+    for sent in reader.get(tanaka, [decision.subject_id]).values():
+        if sent.type != "event" or sent.action != "sent_external":
+            continue  # the reason is about something else, such as a Document
+        for copy in reader.get(tanaka, [sent.target_id]).values():
+            if copy.type == "version":
+                print("about", copy.filename, "that was sent", sent.occurred_at)
+        people = reader.people(tanaka, [sent.id])
+        for id in sent.recipients or ():
+            if id in people:
+                print("to", people[id].display_name)
+```
+
+- **A person sees an Edge or a Decision only if they see everything that it names:** both
+  Versions of the Edge, the subject of the Decision, and each record in the evidence. So
+  a colleague who can open the folder, and not the mailbox, sees the files and not the
+  reason. If the mailbox is shared, everyone who can read it sees the reasons.
+- **An Edge that a rule wrote is shown to nobody,** and neither is a reason that software
+  worked out. Both are made from all the files of the cell, so also a missing one would
+  tell of a hidden file. `report` says which files a sent copy is known to be.
+- `people` takes the ids of records, and gives the name and the identifiers of each Person
+  whom they name. For a send, these are the one who sent it and all recipients, also those
+  in Bcc. The record of a Person is shown to nobody, because it has the time of the first
+  item that named them, which can be a hidden one. The name and the identifiers are those
+  of that item too.
+- **A reason that answers a question is always about a send.** An app of yours can write a
+  Decision about a Version, a Document or another Event too, with `append`. So the example
+  looks at the type first.
+- `decisions` reads 100 at a time, so to show the last ones, stop when you have enough.
+  `recorded_at` says when a reason was written. The `occurred_at` of an answer is the time
+  of the send.
+- **An access list can change between two calls.** Then a later call leaves out something
+  that an earlier one named. So the example has a loop for each record, and no index.
+- **A reason can have no send.** If someone withdraws a send, because the message never
+  left, the reason stays, and `get` leaves out the send. `about` with the id of the send
+  gives the Event that says who withdrew it. Show such a reason as one for a send that was
+  taken back. If `about` gives no such Event, the person can no longer see the send, nor
+  the reason: the access list has changed since you read the reason, or is too old.
+- **If a file is moved, its Edges are gone.** They name the file at its old path, and nobody
+  can read that one any more. The reason stays. `report` finds the file at its new path if
+  its bytes are the same, for the sends of the last 14 days.
+- For the sends of a file with their reasons, take `files` and `events` of each line of
+  `report`, and call `about` with the ids of these events. This too has only the last 14
+  days.
+
+[Decision 0012](../docs/decisions/0012-claims-in-the-reader.md) has the reasons, and says
+what a person can still notice of what they cannot see.
 
 ### The file behind a sent copy
 
@@ -238,7 +306,6 @@ connector for a folder with its [access lists](../python/README.md#write-a-conne
 
 ```python
 from mekoria import ids
-from mekoria.labels import Relabels
 from mekoria_core import Principal, Texts
 
 for connector in (files, mail):
@@ -254,16 +321,12 @@ tanaka = [
     Principal(share, "group", "sales"),
     Principal(mailbox, "user", "tanaka@example.co.jp"),
 ]
-records = list(reader.records(tanaka))
-relabels = Relabels()
-for record in records:
-    relabels.add(record)
-sends = [
-    record
-    for record in records
+sent = [
+    record.id
+    for record in reader.records(tanaka)
     if record.type == "event" and record.action == "sent_external"
-    if not relabels.labels(record).withdrawn
 ]
+sends = reader.get(tanaka, sent).values()  # without those that were taken back
 for id, candidate in texts.candidates(reader, tanaka, sends).items():
     print(id, candidate.version_id, candidate.rule, candidate.similarity)
 ```
@@ -314,7 +377,8 @@ for id, candidate in texts.candidates(reader, tanaka, sends).items():
     one in both cases.
 - **A candidate is worked out only from the files that the person can read.** So neither a
   candidate nor a missing one tells of another file. An Edge of `equal-text` comes from
-  all files of the cell: do not show it to a person who may not see both.
+  all files of the cell, so `Reader` shows it to nobody. Do not show one that you read
+  with `Store`.
 - **If the right file is not there, the candidate can be a wrong one,** such as the
   invoice of the next month to the same customer. If the person can read only a few
   files, it can also be one that has only the template of the copy.
@@ -442,7 +506,13 @@ for _ in range(5):  # people stop answering if there are many
   another one with the same bytes.
 - **An answer stays in the cell.** That is who answered, the reason in their words, and
   how many values or paragraphs the two files have in common. To destroy the content of
-  the files does not remove it. Tell the person this before they write a reason.
+  the files does not remove it.
+- **Tell the person three things before they write a reason:**
+  - It stays in the cell, as above.
+  - Everyone who can read the message will see it, also people who get access later. So it
+    should not name a file that these people cannot open.
+  - It tells them that another version was sent before, also if that was from a mailbox
+    that they cannot read. The question comes only if there was one.
 - **To take back a `yes` or a reason,** add a `relabeled` Event that gives the Edge or the
   Decision the label `withdrawn`. **To take back a `no`, answer the question with `yes`:**
   `report` still has it, in the field `question` of the sent file. It is there for the 14
@@ -451,7 +521,7 @@ for _ in range(5):  # people stop answering if there are many
   Edge of the `no`. Then the cell would say that the copy was made from the file, as if
   the rule had decided it.
 - **The app says who answered.** The store does not check that the Person belongs to the
-  one who logged in. `Reader` shows no Edge and no Decision yet.
+  one who logged in.
 - **Keep the object of a question until its answer comes,** in memory or with `pickle`. A
   second call can return another version of the file or a later send under the same `key`,
   and the answer would be about something that the person never saw. If you look a question
@@ -467,6 +537,11 @@ for _ in range(5):  # people stop answering if there are many
   `question` has the question about the candidate. `reason` has the question about the
   reason, if there is one. If `documents` is 0, the person can read no Office file, and
   gets no question about a file.
+  - `files` has the known files, one version of each Document. The versions from before the
+    send come first, then those with the name of what was sent, then the nearest one.
+  - `events` has every send of the same bytes or the same text that the person can see, the
+    last one last. `report` has one line for all of them. The first ones can be from before
+    the 14 days. A reason is about one of them, so look for it with all their ids.
 - In a cell with 1,400 workbooks and 140 files that were sent in the 14 days,
   `questions` took 0.1 to 0.3 seconds on a laptop, and `report` 0.3 to 1.1 seconds.
 

@@ -639,16 +639,18 @@ def test_what_a_person_sees_of_the_other_records(app, reader, tmp_path):
         assert seen(store, reader, ALICE) == both("a.txt") | {
             ("event", "a.txt"),
             ("tombstone", "a.txt"),
+            ("decision", None),
         }
         # The approved Event, and the Event that withdraws it.
-        assert len(list(reader.records(ALICE))) == 5
+        assert len(list(reader.records(ALICE))) == 6
         # The approved Event, and the embedded one.
         assert seen(store, reader, BOB) == both("b.txt") | {("event", "b.txt")}
         assert len(list(reader.records(BOB))) == 4
+        # The Edge is that of a rule, so not even who sees both files sees it.
         everyone = ALICE + BOB
         types = sorted(record.type for record in reader.records(everyone))
         assert types == sorted(
-            ["document"] * 2 + ["version"] * 2 + ["event"] * 4 + ["tombstone"]
+            ["document", "version"] * 2 + ["event"] * 4 + ["tombstone", "decision"]
         )
 
 
@@ -987,7 +989,7 @@ def test_a_reader_goes_by_the_role_that_logs_in(owner, server, database):
 
 def test_a_reader_does_not_open_tables_of_another_version(owner, server, database):
     owner.execute("UPDATE mekoria.cell SET tables_version = 4")
-    with pytest.raises(ValueError, match="version 4, not 7"):
+    with pytest.raises(ValueError, match="version 4, not 8"):
         Reader(conninfo(server, database, READER))
 
 
