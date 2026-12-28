@@ -3,7 +3,7 @@ status: accepted
 date: 2026-12-25
 ---
 
-# A name decides only whether to ask if two files are versions of one
+# A name only suggests that two files are versions of one
 
 Many people save each version as a file of its own: `見積書_v2.xlsx`, then
 `見積書_v3.xlsx`. For the cell these are two Documents, so nobody was asked why v3 was
@@ -14,7 +14,8 @@ records.
 **The rule writes nothing by itself.** If a file is sent after another one whose name
 differs only in the version, the person gets one question: "Are these two versions of one
 file, and why did you send this one after that one?" Without a reason to ask, two such
-files stay unconnected.
+files stay unconnected. The timeline of a file shows both, and says that it knows this
+only by the name ([0014](0014-the-timeline.md)).
 
 **A series** is the files whose names are the same without their version marks, and not
 the same with them. All separators count as equal, and a letter has to be left. All are

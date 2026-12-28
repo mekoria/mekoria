@@ -20,7 +20,9 @@ about things that do not matter. An answer is a record, and a record is never de
   or a file whose name differs only in the version ([0011](0011-version-names.md)).
 
 They come for 14 days after the send, at most five at a time, the last send first.
-Several sends of the same bytes or the same text are one question.
+Several sends of the same bytes or the same text are one question. After that, nobody is
+asked. Someone who looks at the timeline of a file can still answer the first question
+there ([0014](0014-the-timeline.md)).
 
 **The questions are not stored.** They are worked out each time from the records, from
 the texts in memory, and from what the person can read at that moment. So an answer
@@ -99,7 +101,8 @@ nobody stated for this send.
 - A wrong no is corrected by a yes, which counts more. To remove the label from the Edge
   is no way to do it: the rule would then say that the copy was made from the file, and
   nobody decided that. So `report` still gives the question that was answered with no,
-  until the 14 days are over or a file of another Document is nearer.
+  until the 14 days are over or a file of another Document is nearer. After the 14 days,
+  the timeline gives it.
 - If the content of one of two files with equal text is destroyed, no record that is used
   here says that they were equal. Until the 14 days are over, a question about another
   file can come, and a question about a reason can go away.

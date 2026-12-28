@@ -247,7 +247,7 @@ def test_a_send_after_the_file_was_moved(desk):
     send_versions(desk)
     sent = desk.ask_reason().event
     share(desk)
-    remove(desk, "s/q.xlsx", 10)
+    remove(desk, "s/q.xlsx")
     back(desk, sent)
     desk.save("s/q.xlsx", quote(2), 12, who=("bob", "carol"))
     assert reasons(desk, "bob") == reasons(desk, "carol") == []

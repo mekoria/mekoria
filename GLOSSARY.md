@@ -84,3 +84,8 @@ _Avoid_: comment, note
 A reason that a person also shows to everyone who can open the file. The person chooses
 this with the answer, and cannot stop it later.
 _Avoid_: public reason, published reason
+
+**Timeline**:
+What one person may know of the history of a file, in the order of time: the versions that
+were saved, the sends and the reasons. It marks what is a guess, and it is no record.
+_Avoid_: version history, audit log

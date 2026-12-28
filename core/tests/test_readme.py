@@ -265,6 +265,53 @@ def test_a_shared_reason(desk, capsys):
     assert shown("bob") == [wrote, "about /s q_v3.xlsx", like_it]
 
 
+def test_a_timeline(desk, capsys):
+    code = example("from mekoria_core import timeline")
+    both = ("alice", "bob")
+    for path, on in (("s/q_v2.xlsx", 2), ("s/q_v3.xlsx", 5)):
+        desk.save(path, quote(1, path), on, who=both)
+        desk.send(path[2:], quote(1, path), on + 1)
+    me = desk.person("alice")
+    desk.store.append(desk.ask_reason().because("New price.", me, is_shared=True))
+    pdf = desk.send("q_v3.pdf", b"%PDF", 7)
+
+    def shown(version: str, who: str = "alice") -> list[str]:
+        desk.texts.update()
+        names = {"texts": desk.texts, "reader": desk.reader, "version_id": version}
+        exec(code, names | {"tanaka": desk.principals(who)})
+        return capsys.readouterr().out.splitlines()
+
+    file = desk.save("s/q_v4.xlsx", quote(1, "4"), 8, who=both)
+    by_name = "  is in this list only because of its name"
+    saved = [f"{day(2)} saved /s q_v2.xlsx version 1", by_name]
+    saved_next = [f"{day(5)} saved /s q_v3.xlsx version 2", by_name]
+    last = [f"{day(8)} saved /s q_v4.xlsx version 3"]
+    [to, why] = "  to x@out.example", "  why: New price."
+    assert shown(file) == [
+        *saved,
+        *(f"{day(3)} sent /s q_v2.xlsx version 1", by_name, to),
+        *saved_next,
+        *(f"{day(6)} sent /s q_v3.xlsx version 2", by_name, to, why),
+        *(f"{day(7)} maybe sent /s q_v3.xlsx version 2", by_name, to),
+        *("  Was q_v3.pdf made from q_v3.xlsx ?", f"  It was saved {day(5)}"),
+        *last,
+    ]
+    reason = [f"{day(6)} reason /s q_v3.xlsx version 2", by_name, why]
+    assert shown(file, "bob") == [*saved, *saved_next, *reason, *last]
+
+    # The sent copy whose file is not known, a file that nobody sent, and one that is
+    # left out.
+    unknown = f"{day(7)} sent q_v3.pdf (its file is not known)"
+    assert shown(pdf.target_id) == [unknown, to]
+    desk.save("t/a_v1.xlsx", quote(2), 8)
+    other = desk.save("t/x/a_v1.xlsx", quote(3), 9)
+    assert shown(other) == [
+        f"{day(9)} saved /t/x a_v1.xlsx version 1",
+        "No send is known.",
+        "Not in this list: /t a_v1.xlsx",
+    ]
+
+
 def test_taking_an_answer_back(desk):
     names: dict[str, Any] = {"person": desk.person("alice"), "store": desk.store}
     exec(example("from mekoria_core import take_back"), names)

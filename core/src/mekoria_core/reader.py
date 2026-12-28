@@ -69,6 +69,13 @@ class NamedPerson:
     """How the sources identify them, such as by the address."""
 
 
+def _named_person(shown: str) -> NamedPerson:
+    """Return a Person from what the tables keep for the readers."""
+    fields = json.loads(shown)
+    identifiers = tuple(map(Identifier.model_validate, fields["identifiers"]))
+    return NamedPerson(fields["display_name"], identifiers)
+
+
 def _closing[**P, T](
     method: Callable[Concatenate[Reader, P], T],
 ) -> Callable[Concatenate[Reader, P], T]:
@@ -396,12 +403,7 @@ class Reader:
                 "SELECT id, shown FROM mekoria.people(%s, mekoria.principals())",
                 [wanted],
             ).fetchall()
-        people = {}
-        for id, shown in rows:
-            fields = json.loads(shown)
-            identifiers = tuple(map(Identifier.model_validate, fields["identifiers"]))
-            people[str(id)] = NamedPerson(fields["display_name"], identifiers)
-        return people
+        return {str(id): _named_person(shown) for id, shown in rows}
 
     @_closing
     def visible(self, principals: Iterable[Principal], ids: Iterable[str]) -> set[str]:

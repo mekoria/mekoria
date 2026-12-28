@@ -172,7 +172,8 @@ class FileQuestion(_Question):
         Then nobody who can read this sent copy is asked again about it and the Document
         of the file, or a file with the same bytes. Do not take the label off again. The
         Edge would say that the copy was made from the file, and nobody decided that. If
-        the person was wrong, answer the question in `SentFile.question` with `yes`.
+        the person was wrong, answer the question in `SentFile.question` with `yes`, or
+        after the 14 days, the one in `TimelineEntry.question`.
 
         person_id is the id of a Person of the cell. Raises ValueError if this question
         has another answer.
@@ -1010,6 +1011,19 @@ class _Series:
             self._ended[one.id].add(pair)
             self._ended[send].add(pair)
 
+    def are_different(self, one: _File, other: _File) -> bool:
+        """Whether the last answer about two files says that they are different ones."""
+        if not one.name or not other.name or one.name.series != other.name.series:
+            return False
+        return (one.name.series, _names(one, other)) in self._closed
+
+    def is_closed(self, one: _File, other: _File) -> bool:
+        """Whether an answer about two files of a series, or about others in their
+        folders, says that such files are different ones."""
+        assert one.name
+        scopes = _folders(one.name.series, one.folder, other.folder)
+        return self.are_different(one, other) or not self._closed.isdisjoint(scopes)
+
     def add(self, sends: Mapping[str, list[_Send]]) -> None:
         """Add what was sent of each Document."""
         for document in self.documents:
@@ -1042,10 +1056,7 @@ class _Series:
                 near &= set() if len({folder for folder, _ in pair}) == 1 else {here}
         [sent_at, _] = _time(send.event)
         for there in near:
-            if any(
-                (key, frozenset(one)) in closed
-                for one in ((here,), (there,), (here, there))
-            ):
+            if not closed.isdisjoint(_folders(key, here, there)):
                 continue
             sends = self._sends.get((key, there), [])
             last = None
@@ -1064,6 +1075,11 @@ class _Series:
                 if pair.has_two_versions():
                     last = time
                     yield pair
+
+
+def _folders(key: str, here: _Folder, there: _Folder) -> set[_Scope]:
+    """Return what closes a series for all the files in two folders."""
+    return {(key, frozenset(one)) for one in ((here,), (there,), (here, there))}
 
 
 def _names(one: _File, other: _File) -> frozenset[Any]:

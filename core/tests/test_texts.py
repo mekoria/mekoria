@@ -57,11 +57,13 @@ class Office:
         *,
         who: tuple[str, ...] = ("alice",),
         is_kept: bool = True,
+        account: str = "a",
     ) -> str:
-        """Save a file at a path, and return the id of its Version."""
+        """Save a file at a path, and return the id of its Version. Another account is
+        another Source, which can have the same paths."""
         [folder, _, filename] = name.rpartition("/")
         return self._run(
-            Fixed(),
+            Fixed(account),
             is_kept,
             name,
             version=str(on),
@@ -120,7 +122,8 @@ class Office:
         return self.texts.candidates(self.reader, self.principals(who), sends)
 
     def principals(self, who: str) -> list[Principal]:
-        sources = [(Fixed.kind, "a"), ("imap", "alice"), ("imap", "bob")]
+        folders = [(Fixed.kind, "a"), (Fixed.kind, "b")]
+        sources = [*folders, ("imap", "alice"), ("imap", "bob")]
         return [
             Principal(ids.source_id(CELL, *source), "user", who) for source in sources
         ]

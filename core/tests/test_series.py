@@ -48,24 +48,43 @@ def send_next(desk: Desk, path: str = "s/q_v4.xlsx", on: int = 10) -> None:
 
 
 def keep_id(
-    desk: Desk, path: str, data: bytes, on: int, *, version: str | None = None
-) -> None:
+    desk: Desk,
+    path: str,
+    data: bytes,
+    on: int,
+    *,
+    version: str | None = None,
+    who: tuple[str, ...] = ("alice",),
+) -> str:
     """Save a version of one Document, which keeps its id in each folder and with each
-    name. Some sources do so. A folder of files does not."""
+    name, and return the id of the Version. Some sources do so. A folder of files does
+    not."""
     [folder, _, name] = path.rpartition("/")
     fields = {"location": f"/{folder}", "filename": name, "content": data}
     fields |= {"version": version or str(on), "occurred_at": day(on)}
-    desk._run(Fixed(), True, "one id", who=("alice",), **fields)
+    return desk._run(Fixed(), True, "one id", who=who, **fields)
 
 
-def remove(desk: Desk, path: str, on: int = 5) -> None:
-    """Nobody can read a file that is gone from its path."""
-    desk.save(path, b"gone", on, who=())
+class Without(Fixed):
+    """The folders without one file. A run finds nothing new in them."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self.path = path
+
+    def lists_of(self, documents: Any) -> Any:
+        return {self.path: None}
+
+
+def remove(desk: Desk, path: str) -> None:
+    """Delete a file, or move it away. The cell keeps its versions, and nobody can read
+    them any more."""
+    desk.store.run(Without(path))
 
 
 def move(desk: Desk, path: str, to: str, data: bytes, on: int = 5) -> None:
     desk.save(to, data, on, who=("alice",))
-    remove(desk, path, on)
+    remove(desk, path)
 
 
 def reasons(desk: Desk, who: str = "alice", **options: Any) -> list[tuple[str, str]]:
@@ -1001,7 +1020,7 @@ def test_two_people_who_sent_the_same_files(desk, has_answered):
         assert event.type == "event"
     assert desk.ask_all() == desk.ask_all("bob") == []
     desk.save("s/旧/q_v2.xlsx", quote(1), 1, who=both)
-    remove(desk, "s/q_v2.xlsx", 1)
+    remove(desk, "s/q_v2.xlsx")
     assert desk.ask_all() == [] and len(reasons(desk, "bob")) == 1
     say_no(desk, "bob")
     assert desk.ask_all("bob") == []
@@ -1048,7 +1067,7 @@ def test_the_same_questions_without_what_is_hidden(two, seed):
         elif kind < 0.6 and saved:
             path, old, who = saved[on % len(saved)]
             for cell in two if "alice" in who else two[:1]:
-                remove(cell, path, on)
+                remove(cell, path)
                 cell.save(f"s/old/{path.rpartition('/')[2]}", old, on, who=who)
         else:
             # A path has one list of readers here.

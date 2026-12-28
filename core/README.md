@@ -299,10 +299,10 @@ for decision in reader.decisions(tanaka):
   reason, or is too old.
 - **If a file is moved, its Edges are gone.** They name the file at its old path, and nobody
   can read that one any more. The reason stays. `report` finds the file at its new path if
-  its bytes are the same, for the sends of the last 14 days.
-- For the sends of a file with their reasons, take `files` and `events` of each line of
-  `report`, and call `about` with the ids of these events. This too has only the last 14
-  days.
+  its bytes are the same, for the sends of the last 14 days, and `timeline` also for older
+  ones.
+- **For the sends of a file with their reasons, use
+  [`timeline`](#the-timeline-of-a-file).**
 
 [Decision 0012](../docs/decisions/0012-claims-in-the-reader.md) has the reasons, and says
 what a person can still notice of what they cannot see.
@@ -548,9 +548,9 @@ for _ in range(5):  # people stop answering if there are many
   [below](#taking-an-answer-back).
 - **To take back a `no`, answer the question with `yes`:** `report` still has it, in the
   field `question` of the sent file. It is there for the 14 days, and as long as no file
-  of another Document is nearer. After that, the app has to write such an Edge itself,
-  `decided_by` the person. Do not remove the label from the Edge of the `no`. Then the
-  cell would say that the copy was made from the file, as if the rule had decided it.
+  of another Document is nearer. After the 14 days, the [timeline](#the-timeline-of-a-file)
+  has it. Do not remove the label from the Edge of the `no`. Then the cell would say that
+  the copy was made from the file, as if the rule had decided it.
 - **The app says who answered.** The store does not check that the Person belongs to the
   one who logged in.
 - **Keep the object of a question until its answer comes,** in memory or with `pickle`. A
@@ -559,12 +559,12 @@ for _ in range(5):  # people stop answering if there are many
   up again by its `key`, compare `event.id` and `file.id` with what you showed, and for a
   question about a reason also `earlier_file.id` and `is_closed`.
 - **Before you write a shared reason, get the question again,** as `is_right` does in the
-  example. Somebody can have taken back the `yes` or the send while it waited. Then no sent
-  file in `report` has this question in its field `reason`, or its `event.id` or `file.id`
-  is another one. Do not share the reason in that case: colleagues would read it at a wrong
-  file, or for a send that never happened, and `take_back` did not see it. Do this before
-  you call `because`, and not again after a lost connection: the question is also gone if
-  your own answer was written.
+  example. Somebody can have taken back the `yes` or the send while it waited, or given the
+  file a new name. Then no sent file in `report` has this question in its field `reason`,
+  or its `event.id` or `file.id` is another one. Do not share the reason in that case:
+  colleagues would read it at a wrong file, or for a send that never happened, and
+  `take_back` did not see it. Do this before you call `because`, and not again after a lost
+  connection: the question is also gone if your own answer was written.
 - One question takes one answer. If the connection was lost, give the drafts of the
   answer to `append` again: they keep their ids, so the answer is written once. Another
   answer to the same object raises `ValueError`. If `append` refuses the drafts with a
@@ -606,11 +606,11 @@ and its subject is `file`, the Version in the question.
   - Sharing cannot be stopped, and the words stay in the cell. The person can only take
     back a reason that is wrong.
 - `Reader` does not show a shared reason to those who can open only another file with the
-  same content. The person is told of them, because an app that follows a file after a move
-  can show it to them later.
+  same content. The person is told of them, because `timeline` can show it to them after
+  the file was moved.
 - **If the file is moved, its readers no longer see the shared reason with `Reader`.** It
   names the file at its old path. If the file is saved again at the same path, they still
-  see it.
+  see it. `timeline` finds it after a move to a folder directly below, such as `旧/`.
 - The Decision about the file has the label `x-shared-reason`, and the one about the send
   has `x-shared-as` with the `id` of the first one. So a program can tell a reason that a
   person shared from a Decision about a file that another program wrote.
@@ -760,6 +760,88 @@ that was sent before, and `different_files` is one more answer.
 
 [Decision 0011](../docs/decisions/0011-version-names.md) has the reasons, and says what
 other people can notice of an answer.
+
+### The timeline of a file
+
+`timeline` says what a person may know of the history of one file: which versions were
+saved, which of them were sent, when, to whom and why. It also has the sends from before
+the last 14 days. This goes on with the examples above. `version_id` is the id of any
+version of the file, or of a sent copy:
+
+```python
+from mekoria_core import timeline
+
+line = timeline(texts, reader, tanaka, version_id)
+for one in line.entries:
+    version = f"version {one.number}" if one.number else "version not known"
+    if one.file:
+        print(one.at, one.kind, one.file.location, one.file.filename, version)
+    else:
+        print(one.at, one.kind, one.copy.filename, "(its file is not known)")
+    if one.known_by == "name":
+        print("  is in this list only because of its name")
+    to = one.event.recipients if one.event else None
+    names = [line.people[id].display_name for id in to or () if id in line.people]
+    if names:
+        print("  to", ", ".join(names))
+    for reason in one.reasons:
+        print("  why:", reason.reason.text)
+    if one.question and one.file and not one.is_denied:
+        print("  Was", one.copy.filename, "made from", one.question.file.filename, "?")
+        print("  It was saved", one.question.file.occurred_at)
+if not any(one.kind in ("sent", "maybe sent", "reason") for one in line.entries):
+    print("No send is known.")
+if line.has_more:
+    print("There are other sent files with this name.")
+for other in line.others:
+    print("Not in this list:", other.location, other.filename)
+```
+
+- **Write "No send is known", and not "This was never sent".** The copy can be in a mailbox
+  that the person cannot read, or have another name and another text.
+- **`known_by` says why a file is in the timeline.** For `path`, it is the file that you
+  asked for. For `person`, somebody connected it with that file, or with another one that
+  somebody connected with it. **For `name`, it is a guess:** only the version in the name
+  differs, or somebody connected it with such a file.
+  For `content`, the file itself is not in the timeline, and one that is had the same
+  content as the copy.
+- `others` has the files with such a name that are left out. Somebody called them
+  different files, or connected them with a different one. Or they are in several folders
+  directly below, or only the folder differs.
+- **`maybe sent` is a guess too.** The copy has the name of the file, and the file is its
+  [candidate](#the-file-behind-a-sent-copy). If many files have one name, such as
+  `invoice.xlsx`, it is often the wrong one. This also comes for a PDF that was saved
+  beside its workbook. `question` has `yes` and `no`, as
+  [above](#questions-about-what-was-sent), and works also long after the send.
+  - At most ten of these come, the last ones, and at most ten to which someone said `no`.
+    These have `is_denied`. If the `no` was a mistake, answer the question with `yes`.
+  - `number` is a guess here: the version that the copy was most likely made from. It is
+    `None` if the file was saved only after the send, if the content of the copy or of an
+    earlier version was destroyed, or if the cell has the PDF as a file and the workbook
+    was saved again between the PDF and the send.
+  - A `yes` names the version `question.file`, so show when that one was saved.
+- `number` counts the contents of the files. The same number is the same content, also if
+  the file was saved again without a change, or got an old content back.
+- A person who can open the file, and not the mailbox, gets a [shared
+  reason](#sharing-a-reason) as an entry of the kind `reason`. If the file was moved after
+  it was shared, `is_moved` is `True`. `Reader` gives such a reason to nobody. `timeline`
+  finds it with the rights of the app, and only after a move to a folder directly below.
+  Do not show it to anybody else.
+- `people` has the names for the events and for the reasons. For a reason with `is_moved`,
+  `Reader.people` gives none.
+- **After a move, the older versions are gone.** The cell has one Document for each path.
+  The version that was moved keeps its sends. A send of an older one is missing, or comes
+  as `maybe sent`, mostly without a number.
+- Two files with the same bytes and the same name cannot be told apart. If both were there
+  before the send, both timelines have it.
+- `timeline` raises `ValueError` if the person may not read the version. It does not say
+  whether the cell has one with this id.
+- In a cell with 1,400 workbooks and 2,080 sent copies, a timeline took up to 0.1 seconds
+  on a laptop, and 0.1 to 0.4 seconds with entries `maybe sent`. With 200 sent copies of
+  one name, it took 0.4 seconds.
+
+[Decision 0014](../docs/decisions/0014-the-timeline.md) has the reasons, and says what a
+person can notice of what they cannot see.
 
 ### The directories and their backup
 

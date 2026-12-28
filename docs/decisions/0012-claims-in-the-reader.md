@@ -90,14 +90,16 @@ package that was never released. Export the cell with the older version, and res
   path, and nobody can read that one any more. The reason stays, because it is about the
   send, and a shared one is gone too. `report` finds the file at its new path by its
   bytes, for the sends of the last 14 days, and only if it was not changed before the
-  move. An app that shows older sends has to find the files in the same way.
+  move. `timeline` does so for older sends. After some moves it also finds a shared
+  reason, and 0014 says [who sees that one](0014-the-timeline.md).
 - **A reason can have no send.** If someone takes back a send, because the message never
   left, the reason stays. Whoever sees a reason about a send can see the send. So one that
   is missing was taken back, or the person can no longer see either of the two. Those who
   see only a shared reason cannot notice this. So `take_back` withdraws that one with the
   send ([0013](0013-shared-reasons.md)).
 - **The "no" of a person is not shown.** It is an Edge of a rule that the person withdrew. An
-  app that forgets the label would show it as a link. `report` has it for 14 days.
+  app that forgets the label would show it as a link. `report` has it for 14 days,
+  and the timeline of a file has the last ten.
 - **The positions tell of hidden records.** Each record shows its `seq`, so a gap says that
   records were written there that the person may not see. In most cases, a reason about two
   files comes with a link, which has the next position. So if only one position is missing

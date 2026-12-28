@@ -146,7 +146,7 @@ def test_a_file_that_was_moved(desk):
     send_versions(desk)
     share(desk)
     desk.save("s/旧/q.xlsx", quote(1, "x"), 8, who=BOTH)
-    remove(desk, "s/q.xlsx", 10)
+    remove(desk, "s/q.xlsx")
     assert reasons(desk, "bob") == []
     assert reasons(desk, "alice") == [("New price.", "event")]
 

@@ -86,10 +86,10 @@ folder which this person cannot open. The wrong words would stay for those who c
 
 ## Consequences
 
-- **If the file is moved, its readers no longer see the shared reason.** It names the file
-  at its old path, and nobody can read that one any more (0012). An app that shows older
-  sends has to find it by the bytes of the file, and must check itself who may see it.
-  Who may see it then is not decided yet.
+- **If the file is moved, `Reader` no longer shows the shared reason.** It names the file
+  at its old path, and nobody can read that one any more (0012). The timeline of a file
+  finds it by the bytes, and [0014](0014-the-timeline.md) says who sees it then. That is
+  after few moves only, such as one to `旧/`.
 - **A later file at the same path brings it back.** The cell has one Document for each
   path, and one access list for all its Versions ([0006](0006-access-lists.md)). So
   whoever can open the later file sees the reason for the earlier one. The person is told
